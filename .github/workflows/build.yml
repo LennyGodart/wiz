@@ -22,12 +22,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
+      - name: Installer bauen
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.0.6
+          wix extension add -g WixToolset.UI.wixext/4.0.6
+          wix extension add -g WixToolset.Util.wixext/4.0.6
+          ./installer/bauen.ps1
+      - name: Installer ausprobieren
+        shell: pwsh
+        run: ./installer/pruefen.ps1
       - uses: actions/upload-artifact@v7
         with:
           name: wiz-windows-x86_64
           path: |
             target/release/wizgui.exe
             target/release/wiz.exe
+            target/installer/*.msi
           if-no-files-found: error
       - name: GitHub-Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -36,5 +47,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" target/release/wizgui.exe target/release/wiz.exe \
+          gh release create "$GITHUB_REF_NAME" target/installer/*.msi target/release/wizgui.exe target/release/wiz.exe \
             --title "wiz $version" --notes-file ".github/release-notes/$version.md"

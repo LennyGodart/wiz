@@ -9,11 +9,15 @@
 [![Tests](https://github.com/LennyGodart/wiz/actions/workflows/tests.yml/badge.svg?branch=main&event=push)](https://github.com/LennyGodart/wiz/actions/workflows/tests.yml)
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 
-[Tempo](#tempo) · [Bedienung](#bedienung) · [Kommandozeile](#kommandozeile) · [Für Entwickler](#für-entwickler)
+[Installieren](#installieren) · [Tempo](#tempo) · [Bedienung](#bedienung) · [Kommandozeile](#kommandozeile) · [Für Entwickler](#für-entwickler)
 
 </div>
 
 ![wiz mit einem gescannten Ordner](docs/screenshots/karte.png)
+
+## Installieren
+
+`wiz-<Version>.msi` starten und durchklicken. wiz liegt danach auf dem Desktop und im Startmenü, entfernen geht über die Windows-Einstellungen unter „Apps“. Eine neuere Version einfach darüber installieren. Der Installer ist nicht signiert, deshalb kann Windows beim ersten Start warnen: „Weitere Informationen“, dann „Trotzdem ausführen“.
 
 ## Tempo
 
@@ -89,6 +93,7 @@ Auf einer vollen, lange benutzten Platte liegt die Dateiliste (MFT) oft verstreu
 
 ```
 cargo build --release       target/release/wizgui.exe und wiz.exe
+installer/bauen.ps1         target/installer/wiz-<Version>.msi (braucht WiX 4)
 cargo test
 ```
 

@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Installer für wiz. Gebaut mit installer/bauen.ps1 -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="wiz" Manufacturer="wiz contributors" Version="$(Version)" UpgradeCode="7B0E6C1D-4A52-4E0B-9C57-2F3D86A1B9E4" Language="1031" Codepage="1252" Scope="perMachine">
+    <SummaryInformation Description="Zeigt, was auf der Platte Platz braucht" />
+    <!-- eine neuere oder gleiche Version ersetzt die alte ohne Nachfrage -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="Es ist schon eine neuere Version von wiz installiert." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="wiz.ico" SourceFile="assets\wiz.ico" />
+    <Property Id="ARPPRODUCTICON" Value="wiz.ico" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="wiz" />
+    </StandardDirectory>
+
+    <Feature Id="Alles" Title="wiz">
+      <ComponentGroupRef Id="Programme" />
+      <ComponentGroupRef Id="Verknuepfungen" />
+    </Feature>
+
+    <ComponentGroup Id="Programme" Directory="INSTALLFOLDER">
+      <Component>
+        <File Id="wizgui.exe" Source="target\release\wizgui.exe" KeyPath="yes" />
+      </Component>
+      <Component>
+        <File Id="wiz.exe" Source="target\release\wiz.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="Verknuepfungen">
+      <Component Id="Startmenue" Directory="ProgramMenuFolder" Guid="B5B3D1E2-6F0C-4D5E-8A43-0C9E1D7F2A61">
+        <Shortcut Id="StartmenueWiz" Name="wiz" Description="Zeigt, was auf der Platte Platz braucht" Target="[INSTALLFOLDER]wizgui.exe" WorkingDirectory="INSTALLFOLDER" Icon="wiz.ico" />
+        <RegistryValue Root="HKLM" Key="Software\wiz" Name="Startmenue" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="Desktop" Directory="DesktopFolder" Guid="E1A7C0F4-93B8-4B7C-B1D6-5E20C4F8A973">
+        <Shortcut Id="DesktopWiz" Name="wiz" Description="Zeigt, was auf der Platte Platz braucht" Target="[INSTALLFOLDER]wizgui.exe" WorkingDirectory="INSTALLFOLDER" Icon="wiz.ico" />
+        <RegistryValue Root="HKLM" Key="Software\wiz" Name="Desktop" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- Fenster: Willkommen, Ordner, Fertig. Die Lizenzseite fällt weg. -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUIDialogBmp" Value="installer\seite.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="installer\kopf.bmp" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="wiz jetzt starten" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#wizgui.exe]" />
+    <CustomAction Id="Starten" BinaryRef="Wix4UtilCA_X64" DllEntry="WixShellExec" Impersonate="yes" />
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="9" Condition="NOT Installed" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="9" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="Starten" Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
+  </Package>
+</Wix>
