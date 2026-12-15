@@ -1402,7 +1402,8 @@ mod tests {
         fn step(&mut self, events: Vec<Event>) {
             self.time += 0.05;
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(self.time), events, ..Default::default() };
-            let _ = self.ctx.run_ui(raw, |ui| self.app.frame(ui));
+            let mut out = self.ctx.run_ui(raw, |ui| self.app.frame(ui));
+            out.textures_delta.clear(); // im Test malt niemand
         }
         /// Warten, bis Scan und Animation fertig sind.
         fn settle(&mut self) {
