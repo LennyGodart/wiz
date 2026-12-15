@@ -52,7 +52,10 @@ Beim Start fragt wiz nach Adminrechten. Nur damit lässt Windows das direkte Les
 | Pfeile | durch den Ordnerbaum |
 | Rücktaste | Karte eine Ebene höher |
 | Entf | Auswahl in den Papierkorb, mit Rückfrage |
+| Umschalt+Entf | Auswahl endgültig löschen, mit Rückfrage |
 | Esc | Suche oder Filter aufheben |
+
+Ist eine Datei noch geöffnet, nennt wiz das Programm und bietet an, es zu beenden. Beim endgültigen Löschen werden Verknüpfungen auf andere Ordner nur selbst entfernt, ihr Ziel bleibt unberührt. Die Grundordner von Windows und das eigene Benutzerprofil lassen sich nicht als Ganzes löschen.
 
 ## Linux-Server
 
@@ -105,6 +108,7 @@ Bei BitLocker und in anderen Sonderfällen liest wiz über das Laufwerk von Wind
 | `src/live.rs` | Änderungsjournal |
 | `src/relocate.rs` | Dateiliste frisch ablegen |
 | `src/remote.rs` | Server über Shellport |
+| `src/remove.rs` | Löschen mit und ohne Papierkorb |
 | `src/tree.rs`, `src/names.rs` | Baum, Summen, Namen |
 | `src/walk.rs` | Scan ohne Adminrechte |
 | `src/bin/wizgui.rs`, `src/gui/` | Oberfläche |

@@ -58,9 +58,103 @@ pub fn recycle(path: &str) -> Result<(), String> {
     let mut op = ShFileOp { hwnd: 0, func: 3, from: from.as_ptr(), to: null(), flags: 0x40 | 0x10 | 0x4000, aborted: 0, mappings: std::ptr::null_mut(), title: null() };
     match unsafe { SHFileOperationW(&mut op) } {
         0 if op.aborted == 0 => Ok(()),
-        0 => Err("cancelled".into()),
-        code => Err(format!("delete failed (code {code:#x})")),
+        // im Fenster von Windows abgebrochen: kein Fehler, also kein Text
+        0 | 0x4C7 | 0x75 => Err(String::new()),
+        0x20 | 0x21 => Err("wird gerade benutzt".into()),
+        5 | 0x78 => Err("Windows erlaubt das Löschen nicht".into()),
+        code => Err(format!("Windows meldet Fehler {code:#x}")),
     }
+}
+
+/// Ein Programm, das eine Datei offen hat.
+#[derive(Clone, Debug, PartialEq)]
+pub struct User {
+    pub pid: u32,
+    /// Startzeit: Nummern von Prozessen werden wiederverwendet
+    start: u64,
+    pub name: String,
+    /// darf wiz es auf Wunsch beenden?
+    pub closable: bool,
+}
+
+/// RM_PROCESS_INFO
+#[repr(C)]
+#[derive(Clone)]
+struct RmProcess {
+    pid: u32,
+    start: [u32; 2],
+    app: [u16; 256],
+    service: [u16; 64],
+    kind: u32,
+    status: u32,
+    session: u32,
+    restartable: i32,
+}
+
+#[link(name = "rstrtmgr")]
+extern "system" {
+    fn RmStartSession(h: *mut u32, flags: u32, key: *mut u16) -> u32;
+    fn RmEndSession(h: u32) -> u32;
+    fn RmRegisterResources(h: u32, nf: u32, files: *const *const u16, na: u32, apps: *const c_void, ns: u32, services: *const c_void) -> u32;
+    fn RmGetList(h: u32, need: *mut u32, n: *mut u32, out: *mut RmProcess, why: *mut u32) -> u32;
+    fn RmShutdown(h: u32, flags: u32, progress: *const c_void) -> u32;
+}
+
+/// Neustart-Manager von Windows: wer hat diese Datei offen? Danach `then` in derselben Sitzung.
+fn with_users<T>(path: &str, then: impl FnOnce(u32, Vec<User>) -> T) -> Option<T> {
+    let (mut h, mut key) = (0u32, [0u16; 33]);
+    if unsafe { RmStartSession(&mut h, 0, key.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let w = wide(path);
+    let mut list: Vec<RmProcess> = Vec::new();
+    let mut rc = unsafe { RmRegisterResources(h, 1, &w.as_ptr(), 0, null(), 0, null()) };
+    if rc == 0 {
+        for _ in 0..4 {
+            let (mut need, mut n, mut why) = (0u32, list.len() as u32, 0u32);
+            rc = unsafe { RmGetList(h, &mut need, &mut n, list.as_mut_ptr(), &mut why) };
+            if rc != 234 {
+                list.truncate(n as usize);
+                break;
+            }
+            // ERROR_MORE_DATA: mehr Platz schaffen, es können inzwischen noch welche dazukommen
+            let empty = RmProcess { pid: 0, start: [0; 2], app: [0; 256], service: [0; 64], kind: 0, status: 0, session: 0, restartable: 0 };
+            list = vec![empty; need as usize + 4];
+        }
+    }
+    let out = (rc == 0).then(|| {
+        let users = list.iter().map(|p| {
+            let name = String::from_utf16_lossy(&p.app[..p.app.iter().position(|&c| c == 0).unwrap_or(0)]);
+            // 3 Dienst, 4 Explorer, 1000 für Windows nötig: nie beenden, uns selbst auch nicht
+            let closable = !matches!(p.kind, 3 | 4 | 1000) && p.pid > 4 && p.pid != std::process::id();
+            User { pid: p.pid, start: (p.start[1] as u64) << 32 | p.start[0] as u64, name, closable }
+        });
+        then(h, users.collect())
+    });
+    unsafe { RmEndSession(h) };
+    out
+}
+
+pub fn users(path: &str) -> Vec<User> {
+    with_users(path, |_, u| u).unwrap_or_default()
+}
+
+/// Die genannten Programme beenden: erst bitten, nach 30 s erzwingen. Hat inzwischen ein anderes
+/// Programm die Datei offen, passiert nichts.
+pub fn close_users(path: &str, agreed: &[User]) -> Result<(), String> {
+    with_users(path, |h, now| {
+        if let Some(u) = now.iter().find(|u| !u.closable || !agreed.contains(u)) {
+            return Err(format!("{} hat die Datei inzwischen auch geöffnet", u.name));
+        }
+        if now.is_empty() {
+            return Ok(());
+        }
+        match unsafe { RmShutdown(h, 1, null()) } {
+            0 => Ok(()),
+            code => Err(format!("Das Programm ließ sich nicht beenden (Fehler {code})")),
+        }
+    })
+    .unwrap_or_else(|| Err("Windows konnte die Programme nicht ermitteln".into()))
 }
 
 /// Open a file with its default app.

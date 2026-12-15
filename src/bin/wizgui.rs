@@ -15,6 +15,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use theme::{bytes, font, ic, icons, kind_of, num, percent, secs, strong, Theme, KINDS, OTHER};
+use wiz::remove::{self, Job, Trouble};
 use wiz::sys::{self, DriveInfo};
 use wiz::{Metric, Progress, Tree, NONE};
 
@@ -103,8 +104,12 @@ enum Act {
     Open(u32),
     Explorer(u32),
     Copy(u32),
-    Ask(u32),
-    Delete(u32),
+    /// Rückfrage; `true` heißt ohne Papierkorb
+    Ask(u32, bool),
+    Delete(u32, bool),
+    /// gescheitertes Löschen wiederholen; `true` beendet vorher die genannten Programme
+    Again(bool),
+    Halt,
     Focus(Focus),
     Metric(Metric),
     Dark(bool),
@@ -123,6 +128,29 @@ struct Anim {
     area: Rect,
     into: bool,
     since: Instant,
+}
+
+/// Ein Löschwunsch. Der Pfad zählt, die Nummer gilt nur für den Stand `version`.
+struct Wish {
+    id: u32,
+    version: u64,
+    path: String,
+    name: String,
+    dir: bool,
+    files: u64,
+    size: u64,
+    forever: bool,
+}
+
+struct Deleting {
+    wish: Wish,
+    job: Arc<Job>,
+    rx: Receiver<Result<(), Trouble>>,
+}
+
+struct Stuck {
+    wish: Wish,
+    trouble: Trouble,
 }
 
 struct App {
@@ -151,8 +179,9 @@ struct App {
     anim: Option<Anim>,
     wheel: f32,
     hover: Option<u32>,
-    ask: Option<u32>,
-    bin: Option<(u32, String, Receiver<Result<(), String>>)>,
+    ask: Option<(u32, bool)>,
+    bin: Option<Deleting>,
+    stuck: Option<Stuck>,
     note: Option<(String, bool, Instant)>,
 }
 
@@ -251,13 +280,53 @@ fn menu(ui: &mut Ui, t: &Tree, id: u32, acts: &mut Vec<Act>) {
     item(ui, "Pfad kopieren", Act::Copy(id));
     if removable(t, id) {
         ui.separator();
-        item(ui, "In den Papierkorb …", Act::Ask(id));
+        item(ui, "In den Papierkorb …", Act::Ask(id, false));
+        item(ui, "Endgültig löschen …", Act::Ask(id, true));
     }
 }
 
 /// Wurzel und Verwaltungsdateien von NTFS ($MFT, $LogFile …) lassen sich nicht löschen, auf Servern nichts.
+/// Die Grundordner von Windows und das eigene Benutzerprofil sind als Ganzes tabu.
 fn removable(t: &Tree, id: u32) -> bool {
-    !t.is_remote() && id != t.root && !(t.nodes[id as usize].parent == t.root && t.name(id).starts_with('$'))
+    if t.is_remote() || id == t.root || t.nodes[id as usize].parent == t.root && t.name(id).starts_with('$') {
+        return false;
+    }
+    let p = t.label(id).to_lowercase();
+    let env = |k: &str| std::env::var(k).unwrap_or_default().to_lowercase();
+    let disk = env("SystemDrive");
+    let base = ["windows", "users", "program files", "program files (x86)", "programdata", "recovery", "boot", "efi"];
+    p != env("USERPROFILE") && p.strip_prefix(&disk).and_then(|r| r.strip_prefix('\\')).is_none_or(|r| !base.contains(&r))
+}
+
+/// Fenster in der Mitte. Wahr, wenn es zugehen soll.
+fn dialog(ctx: &egui::Context, th: &Theme, body: impl FnOnce(&mut Ui, &mut bool)) -> bool {
+    let frame = egui::Frame::new().fill(th.panel).stroke(Stroke::new(1.0, th.line)).corner_radius(10).inner_margin(24);
+    let mut close = false;
+    let m = egui::Modal::new(egui::Id::unique("loeschen")).frame(frame).show(ctx, |ui| {
+        ui.set_width(480.0);
+        body(ui, &mut close);
+    });
+    close | m.should_close()
+}
+
+fn cancel(ui: &mut Ui, th: &Theme, close: &mut bool) {
+    let no = main_button(ui, th, "Abbrechen", th.raised, th.text);
+    if ui.memory(|m| m.focused().is_none()) {
+        no.request_focus(); // Enter löscht nicht aus Versehen
+    }
+    *close |= no.clicked();
+}
+
+/// „VLC, Runtime Broker (gehört zu Windows)“
+fn who(users: &[sys::User]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for u in users {
+        let n = if u.name.eq_ignore_ascii_case("Runtime Broker") { "Runtime Broker (gehört zu Windows)".into() } else { u.name.clone() };
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    names.join(", ")
 }
 
 /// Läuft über den Explorer, damit nichts unsere Adminrechte erbt.
@@ -325,6 +394,7 @@ impl App {
             hover: None,
             ask: None,
             bin: None,
+            stuck: None,
             note: None,
         }
     }
@@ -346,15 +416,9 @@ impl App {
                 Err(e) => self.say(e, true),
             }
         }
-        if let Some(res) = self.bin.as_ref().and_then(|b| b.2.try_recv().ok()) {
-            let (id, name, _) = self.bin.take().unwrap();
-            match res {
-                Ok(()) => {
-                    self.forget(id);
-                    self.say(format!("{name} liegt im Papierkorb"), false);
-                }
-                Err(e) => self.say(format!("{name} wurde nicht gelöscht: {e}"), true),
-            }
+        if let Some(res) = self.bin.as_ref().and_then(|b| b.rx.try_recv().ok()) {
+            let w = self.bin.take().unwrap().wish;
+            self.removed(w, res);
         }
     }
 
@@ -466,7 +530,7 @@ impl App {
     fn act(&mut self, ctx: &egui::Context, a: Act) {
         let path = |s: &Self, id: u32| s.data.as_ref().map(|d| d.tree.label(id)).unwrap_or_default();
         // auf Servern wird nur angeschaut
-        if matches!(a, Act::Open(_) | Act::Explorer(_) | Act::Ask(_) | Act::Delete(_)) && self.data.as_ref().is_some_and(|d| d.tree.is_remote()) {
+        if matches!(a, Act::Open(_) | Act::Explorer(_) | Act::Ask(..) | Act::Delete(..)) && self.data.as_ref().is_some_and(|d| d.tree.is_remote()) {
             return self.say("Auf Servern zeigt wiz nur an. Den Pfad kannst du kopieren", false);
         }
         match a {
@@ -492,17 +556,24 @@ impl App {
                 ctx.copy_text(path(self, id));
                 self.say("Pfad kopiert", false);
             }
-            Act::Ask(id) => self.ask = Some(id),
-            Act::Delete(id) => {
-                let p = path(self, id);
-                let name = self.data.as_ref().map(|d| d.tree.name(id).to_owned()).unwrap_or_default();
-                let ((tx, rx), c) = (channel(), ctx.clone());
-                std::thread::spawn(move || {
-                    let _ = tx.send(sys::recycle(&p));
-                    c.request_repaint();
-                });
-                self.bin = Some((id, name, rx));
-                self.ask = None;
+            Act::Ask(id, forever) => self.ask = Some((id, forever)),
+            Act::Delete(id, forever) => {
+                let Some(d) = self.data.clone().filter(|d| d.tree.exists(id) && removable(&d.tree, id)) else { return };
+                let t = &d.tree;
+                let w = Wish { id, version: self.version, path: t.label(id), name: t.name(id).to_owned(), dir: t.is_dir(id), files: t.dir(id).map_or(1, |x| x.files as u64), size: t.alloc(id), forever };
+                self.remove(ctx, w, None);
+            }
+            Act::Again(close) => {
+                if self.run.is_none() {
+                    if let Some(s) = self.stuck.take() {
+                        self.remove(ctx, s.wish, close.then_some(s.trouble));
+                    }
+                }
+            }
+            Act::Halt => {
+                if let Some(b) = &self.bin {
+                    b.job.stop.store(true, Relaxed);
+                }
             }
             Act::Focus(f) => {
                 self.focus = if self.focus == f { Focus::All } else { f };
@@ -1138,8 +1209,22 @@ impl App {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
                 return;
             }
-            if let Some((_, name, _)) = &self.bin {
-                ui.label(egui::RichText::new(format!("{name} wird in den Papierkorb gelegt")).color(th.soft));
+            if let Some(b) = &self.bin {
+                let (w, done) = (&b.wish, b.job.done.load(Relaxed));
+                let s = match (w.forever, w.dir) {
+                    (false, _) => format!("{} wird in den Papierkorb gelegt", w.name),
+                    (true, false) => format!("{} wird gelöscht", w.name),
+                    (true, true) => format!("{} wird gelöscht: {} von {} Dateien", w.name, num(done), num(w.files)),
+                };
+                ui.label(egui::RichText::new(s).color(th.soft));
+                if w.forever && w.dir {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if main_button(ui, &th, "Anhalten", th.raised, th.text).clicked() {
+                            acts.push(Act::Halt);
+                        }
+                    });
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 return;
             }
             let Some(d) = d else { return };
@@ -1152,7 +1237,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if let Some(s) = self.sel.filter(|&s| t.exists(s)) {
                     if icon_button(ui, &th, ic::TRASH, "Auswahl in den Papierkorb (Entf)", removable(t, s)).clicked() {
-                        acts.push(Act::Ask(s));
+                        acts.push(Act::Ask(s, false));
                     }
                     if icon_button(ui, &th, ic::COPY, "Pfad der Auswahl kopieren", true).clicked() {
                         acts.push(Act::Copy(s));
@@ -1213,14 +1298,14 @@ impl App {
         }
     }
 
+    /// Rückfrage vor dem Löschen.
     fn confirm(&mut self, ctx: &egui::Context, d: &Data, acts: &mut Vec<Act>) {
-        let Some(id) = self.ask.filter(|&i| d.tree.exists(i)) else { return };
+        let Some((id, forever)) = self.ask.filter(|a| d.tree.exists(a.0)) else { return };
         let th = self.th;
         let t = &d.tree;
-        let frame = egui::Frame::new().fill(th.panel).stroke(Stroke::new(1.0, th.line)).corner_radius(10).inner_margin(24);
-        let m = egui::Modal::new(egui::Id::unique("loeschen")).frame(frame).show(ctx, |ui| {
-            ui.set_width(440.0);
-            ui.label(egui::RichText::new(if t.is_dir(id) { "Ordner in den Papierkorb legen?" } else { "Datei in den Papierkorb legen?" }).font(strong(18.0)));
+        let close = dialog(ctx, &th, |ui, close| {
+            let what = if t.is_dir(id) { "Ordner" } else { "Datei" };
+            ui.label(egui::RichText::new(if forever { format!("{what} endgültig löschen?") } else { format!("{what} in den Papierkorb legen?") }).font(strong(18.0)));
             ui.add_space(8.0);
             ui.add(egui::Label::new(egui::RichText::new(t.label(id)).color(th.soft)).wrap_mode(egui::TextWrapMode::Wrap));
             ui.add_space(4.0);
@@ -1228,24 +1313,109 @@ impl App {
             if let Some(x) = t.dir(id) {
                 s += &format!(" in {} Dateien", num(x.files as u64));
             }
-            ui.label(egui::RichText::new(s + ". Platz wird erst frei, wenn der Papierkorb geleert ist.").color(th.soft));
+            s += if forever { ". Das lässt sich nicht rückgängig machen." } else { ". Platz wird erst frei, wenn der Papierkorb geleert ist." };
+            ui.label(egui::RichText::new(s).color(th.soft));
             ui.add_space(20.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ink = if th.dark { th.on_accent } else { Color32::WHITE };
-                if main_button(ui, &th, "In den Papierkorb", th.danger, ink).clicked() {
-                    acts.push(Act::Delete(id));
+                if main_button(ui, &th, if forever { "Endgültig löschen" } else { "In den Papierkorb" }, th.danger, ink).clicked() {
+                    acts.push(Act::Delete(id, forever));
                 }
-                let no = main_button(ui, &th, "Abbrechen", th.raised, th.text);
-                if ui.memory(|m| m.focused().is_none()) {
-                    no.request_focus(); // Enter löscht nicht aus Versehen
-                }
-                if no.clicked() {
-                    self.ask = None;
+                cancel(ui, &th, close);
+                if !forever {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if main_button(ui, &th, "Endgültig löschen …", th.panel, th.danger).clicked() {
+                            acts.push(Act::Ask(id, true));
+                        }
+                    });
                 }
             });
         });
-        if m.should_close() {
+        if close {
             self.ask = None;
+        }
+    }
+
+    /// Etwas ließ sich nicht löschen: sagen warum, und was jetzt geht.
+    fn explain(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let Some(s) = &self.stuck else { return };
+        let th = self.th;
+        let names = who(&s.trouble.users);
+        let close = dialog(ctx, &th, |ui, close| {
+            ui.label(egui::RichText::new(if names.is_empty() { "Nicht alles ließ sich löschen" } else { "Datei ist noch geöffnet" }).font(strong(18.0)));
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(egui::RichText::new(&s.trouble.path).color(th.soft)).wrap_mode(egui::TextWrapMode::Wrap));
+            ui.add_space(4.0);
+            let mut text = if names.is_empty() { format!("Grund: {}.", s.trouble.why) } else { format!("Geöffnet in: {names}.") };
+            if s.trouble.left > 1 {
+                text += &format!(" Insgesamt blieben {} Einträge übrig.", num(s.trouble.left));
+            }
+            let can = !names.is_empty() && s.trouble.users.iter().all(|u| u.closable);
+            if can {
+                text += " Beim Beenden kann dort nicht Gespeichertes verloren gehen.";
+            }
+            ui.label(egui::RichText::new(text).color(th.soft));
+            ui.add_space(20.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ink = if th.dark { th.on_accent } else { Color32::WHITE };
+                if can && main_button(ui, &th, "Beenden und löschen", th.danger, ink).clicked() {
+                    acts.push(Act::Again(true));
+                }
+                if main_button(ui, &th, "Nochmal versuchen", th.raised, th.text).clicked() {
+                    acts.push(Act::Again(false));
+                }
+                cancel(ui, &th, close);
+            });
+        });
+        if close {
+            self.stuck = None;
+        }
+    }
+
+    /// Löschen im Hintergrund starten. `close` nennt Programme, die vorher beendet werden sollen.
+    fn remove(&mut self, ctx: &egui::Context, w: Wish, close: Option<Trouble>) {
+        (self.ask, self.stuck) = (None, None);
+        if self.bin.is_some() || self.run.is_some() {
+            return self.say("Erst fertig werden lassen, dann löschen", false);
+        }
+        self.note = None;
+        let job = Arc::new(Job::default());
+        let ((tx, rx), c, j, path, forever) = (channel(), ctx.clone(), job.clone(), w.path.clone(), w.forever);
+        std::thread::spawn(move || {
+            let closed = close.map_or(Ok(()), |t| {
+                sys::close_users(&t.path, &t.users).map_err(|why| Trouble { why, users: sys::users(&t.path), ..t })
+            });
+            let _ = tx.send(closed.and_then(|()| if forever { remove::forever(&path, &j) } else { remove::to_bin(&path) }));
+            c.request_repaint();
+        });
+        self.bin = Some(Deleting { wish: w, job, rx });
+    }
+
+    fn removed(&mut self, w: Wish, res: Result<(), Trouble>) {
+        let fresh = w.version == self.version;
+        match res {
+            Ok(()) => {
+                // Wurde zwischendurch neu gelesen, gilt die alte Nummer nicht mehr
+                if fresh { self.forget(w.id) } else { self.reload() }
+                self.say(if w.forever { format!("{} gelöscht, {}", w.name, bytes(w.size)) } else { format!("{} liegt im Papierkorb", w.name) }, false);
+            }
+            Err(t) => {
+                // ein Teil des Ordners kann schon weg sein
+                if w.forever && w.dir {
+                    self.reload();
+                }
+                if t.stopped {
+                    self.say(format!("{}: Löschen abgebrochen", w.name), false);
+                } else {
+                    self.stuck = Some(Stuck { wish: w, trouble: t });
+                }
+            }
+        }
+    }
+
+    fn reload(&mut self) {
+        if let Some(p) = self.data.as_ref().map(|d| d.path.clone()) {
+            self.scan(p, false);
         }
     }
 
@@ -1254,7 +1424,7 @@ impl App {
             let p = if p.is_dir() { p } else { p.parent().map(Into::into).unwrap_or(p) };
             acts.push(Act::Scan(p.display().to_string()));
         }
-        if self.ask.is_some() {
+        if self.ask.is_some() || self.stuck.is_some() {
             return;
         }
         let find = egui::Id::unique("suche");
@@ -1283,8 +1453,10 @@ impl App {
             acts.push(Act::Zoom(t.nodes[self.root as usize].parent));
         }
         let Some(s) = self.sel.filter(|&s| t.exists(s)) else { return };
-        if hit(K::Delete) && removable(t, s) {
-            acts.push(Act::Ask(s));
+        // Umschalt+Entf kommt unter Windows als „Ausschneiden“ an, Strg+X aber auch
+        let (cut, shift) = ctx.input(|i| (i.events.contains(&egui::Event::Cut), i.modifiers.shift && !i.modifiers.command));
+        if (hit(K::Delete) || cut && shift) && removable(t, s) && self.bin.is_none() {
+            acts.push(Act::Ask(s, shift));
         }
         if self.tab != Tab::Folders {
             return;
@@ -1347,6 +1519,7 @@ impl App {
             egui::Panel::left("listen").resizable(true).default_size(560.0).size_range(400.0..=900.0).frame(egui::Frame::new().fill(th.panel).inner_margin(egui::Margin { left: 16, right: 8, top: 12, bottom: 0 })).show(ui, |ui| self.side(ui, d, &mut acts));
             egui::CentralPanel::default().frame(egui::Frame::new().fill(th.panel).inner_margin(egui::Margin { left: 12, right: 16, top: 12, bottom: 4 })).show(ui, |ui| self.chart(ui, d, &mut acts));
             self.confirm(&ctx, d, &mut acts);
+            self.explain(&ctx, &mut acts);
         } else {
             egui::CentralPanel::default().frame(frame(0, 0)).show(ui, |ui| self.waiting(ui, &mut acts));
         }
@@ -1521,7 +1694,7 @@ mod tests {
         let gross = s.id("gross");
         s.app.sel = Some(gross);
         s.key(K::Delete);
-        assert_eq!(s.app.ask, Some(gross));
+        assert_eq!(s.app.ask, Some((gross, false)));
         s.key(K::Escape);
         assert_eq!(s.app.ask, None);
         assert!(s.dir.join("gross").exists());
@@ -1533,5 +1706,61 @@ mod tests {
         // die Wurzel selbst lässt sich nicht löschen
         s.key(K::Delete);
         assert_eq!(s.app.ask, None);
+    }
+
+    /// Löschen und danach wieder Ruhe abwarten.
+    fn finish_delete(s: &mut Stage) {
+        for _ in 0..1000 {
+            s.step(vec![]);
+            if s.app.bin.is_none() {
+                return s.settle();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("Löschen wird nicht fertig");
+    }
+
+    #[test]
+    fn endgueltig_loeschen_mit_umschalt_entf() {
+        let mut s = Stage::new("endgueltig");
+        let gross = s.id("gross");
+        s.app.sel = Some(gross);
+        // Strg+X darf nichts auslösen, Umschalt+Entf kommt als dasselbe Ereignis an
+        s.step(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Cut]);
+        assert_eq!(s.app.ask, None);
+        s.step(vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::Cut]);
+        assert_eq!(s.app.ask, Some((gross, true)));
+        s.step(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        s.key(K::Enter); // der Fokus liegt auf Abbrechen
+        assert_eq!(s.app.ask, None);
+        assert!(s.dir.join("gross").exists());
+
+        s.app.act(&s.ctx.clone(), Act::Delete(gross, true));
+        finish_delete(&mut s);
+        assert!(!s.dir.join("gross").exists() && s.dir.join("klein/text.txt").exists());
+        let t = &s.app.data.as_ref().unwrap().tree;
+        assert_eq!(t.dir(t.root).unwrap().files, 1);
+    }
+
+    #[test]
+    fn gesperrte_datei_erklaeren_und_wiederholen() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut s = Stage::new("gesperrt");
+        let film = s.dir.join("gross/innen/film.mp4");
+        let hold = std::fs::OpenOptions::new().read(true).share_mode(1).open(&film).unwrap();
+        let gross = s.id("gross");
+        s.app.act(&s.ctx.clone(), Act::Delete(gross, true));
+        finish_delete(&mut s);
+        let t = &s.app.stuck.as_ref().expect("muss erklärt werden").trouble;
+        assert!(t.path.ends_with("film.mp4") && !t.users.is_empty());
+        // der Rest des Ordners ist weg, die Anzeige stimmt wieder
+        let t = &s.app.data.as_ref().unwrap().tree;
+        assert_eq!(t.dir(t.root).unwrap().files, 2);
+        drop(hold);
+        s.app.act(&s.ctx.clone(), Act::Again(false));
+        finish_delete(&mut s);
+        assert!(s.app.stuck.is_none() && !s.dir.join("gross").exists());
+        let t = &s.app.data.as_ref().unwrap().tree;
+        assert_eq!(t.dir(t.root).unwrap().files, 1);
     }
 }

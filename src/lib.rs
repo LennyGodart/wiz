@@ -6,6 +6,7 @@ pub mod names;
 pub mod ntfs;
 pub mod relocate;
 pub mod remote;
+pub mod remove;
 pub mod sys;
 pub mod tree;
 pub mod walk;
