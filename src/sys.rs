@@ -19,6 +19,10 @@ extern "system" {
     fn GetFileInformationByHandleEx(h: Handle, class: u32, out: *mut c_void, len: u32) -> i32;
     fn GetVolumeInformationW(root: *const u16, name: *mut u16, nlen: u32, serial: *mut u32, maxc: *mut u32, flags: *mut u32, fs: *mut u16, fslen: u32) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+    fn GetProcessTimes(h: Handle, start: *mut u64, end: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    fn TerminateProcess(h: Handle, code: u32) -> i32;
+    fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
     fn FileTimeToLocalFileTime(ft: *const u64, out: *mut u64) -> i32;
     fn FileTimeToSystemTime(ft: *const u64, st: *mut u16) -> i32;
 }
@@ -75,6 +79,8 @@ pub struct User {
     pub name: String,
     /// darf wiz es auf Wunsch beenden?
     pub closable: bool,
+    /// ohne eigenes Fenster (Konsole, Hintergrund): lässt sich nicht höflich bitten
+    bare: bool,
 }
 
 /// RM_PROCESS_INFO
@@ -127,7 +133,7 @@ fn with_users<T>(path: &str, then: impl FnOnce(u32, Vec<User>) -> T) -> Option<T
             let name = String::from_utf16_lossy(&p.app[..p.app.iter().position(|&c| c == 0).unwrap_or(0)]);
             // 3 Dienst, 4 Explorer, 1000 für Windows nötig: nie beenden, uns selbst auch nicht
             let closable = !matches!(p.kind, 3 | 4 | 1000) && p.pid > 4 && p.pid != std::process::id();
-            User { pid: p.pid, start: (p.start[1] as u64) << 32 | p.start[0] as u64, name, closable }
+            User { pid: p.pid, start: (p.start[1] as u64) << 32 | p.start[0] as u64, name, closable, bare: matches!(p.kind, 0 | 5) }
         });
         then(h, users.collect())
     });
@@ -139,12 +145,37 @@ pub fn users(path: &str) -> Vec<User> {
     with_users(path, |_, u| u).unwrap_or_default()
 }
 
-/// Die genannten Programme beenden: erst bitten, nach 30 s erzwingen. Hat inzwischen ein anderes
-/// Programm die Datei offen, passiert nichts.
+/// Genau diesen einen Prozess beenden.
+fn end(u: &User) -> Result<(), String> {
+    // PROCESS_TERMINATE, PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE
+    let h = unsafe { OpenProcess(0x10_1001, 0, u.pid) };
+    if h == 0 {
+        return Err(format!("{} ließ sich nicht beenden", u.name));
+    }
+    let mut t = [0u64; 4];
+    let [a, b, c, d] = &mut t;
+    // Nummer inzwischen an ein anderes Programm vergeben? Dann ist das gemeinte schon zu
+    let same = unsafe { GetProcessTimes(h, a, b, c, d) } != 0 && t[0] == u.start;
+    let ok = !same || unsafe { TerminateProcess(h, 1) != 0 && WaitForSingleObject(h, 5000) == 0 };
+    unsafe { CloseHandle(h) };
+    if ok { Ok(()) } else { Err(format!("{} ließ sich nicht beenden", u.name)) }
+}
+
+/// Die genannten Programme beenden: Fenster erst bitten, nach 30 s erzwingen. Hat inzwischen ein
+/// anderes Programm die Datei offen, passiert nichts.
 pub fn close_users(path: &str, agreed: &[User]) -> Result<(), String> {
+    let other = |now: &[User]| match now.iter().find(|u| !u.closable || !agreed.contains(u)) {
+        Some(u) => Err(format!("{} hat die Datei inzwischen auch geöffnet", u.name)),
+        None => Ok(()),
+    };
+    let now = users(path);
+    other(&now)?;
+    // RmShutdown schickt Konsolenprogrammen Strg+C, und das trifft alles im selben Fenster
+    now.iter().filter(|u| u.bare).try_for_each(end)?;
     with_users(path, |h, now| {
-        if let Some(u) = now.iter().find(|u| !u.closable || !agreed.contains(u)) {
-            return Err(format!("{} hat die Datei inzwischen auch geöffnet", u.name));
+        other(&now)?;
+        if let Some(u) = now.iter().find(|u| u.bare) {
+            return Err(format!("{} hat die Datei noch offen", u.name));
         }
         if now.is_empty() {
             return Ok(());
