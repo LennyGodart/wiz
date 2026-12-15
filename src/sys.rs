@@ -16,111 +16,11 @@ extern "system" {
     fn CloseHandle(h: Handle) -> i32;
     fn GetDiskFreeSpaceExW(root: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
     fn GetLogicalDrives() -> u32;
+    fn GetFileInformationByHandleEx(h: Handle, class: u32, out: *mut c_void, len: u32) -> i32;
+    fn GetVolumeInformationW(root: *const u16, name: *mut u16, nlen: u32, serial: *mut u32, maxc: *mut u32, flags: *mut u32, fs: *mut u16, fslen: u32) -> i32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
     fn FileTimeToLocalFileTime(ft: *const u64, out: *mut u64) -> i32;
     fn FileTimeToSystemTime(ft: *const u64, st: *mut u16) -> i32;
-}
-
-#[repr(C)]
-pub struct Overlapped {
-    internal: usize,
-    internal_high: usize,
-    offset: u32,
-    offset_high: u32,
-    event: Handle,
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn ReadFile(h: Handle, buf: *mut c_void, n: u32, read: *mut u32, ov: *mut Overlapped) -> i32;
-    fn GetOverlappedResult(h: Handle, ov: *mut Overlapped, n: *mut u32, wait: i32) -> i32;
-    fn CreateEventW(sa: *const c_void, manual: i32, initial: i32, name: *const u16) -> Handle;
-    fn WaitForMultipleObjects(n: u32, handles: *const Handle, all: i32, ms: u32) -> u32;
-    fn GetLastError() -> u32;
-    fn CancelIoEx(h: Handle, ov: *mut Overlapped) -> i32;
-}
-
-/// Uncached, overlapped read handle on a whole volume (\\.\C:): many reads in flight from one thread.
-pub struct AsyncVolume {
-    h: Handle,
-    slots: Vec<Box<Overlapped>>, // boxed: the kernel writes to it while a read is pending
-    events: Vec<Handle>,
-}
-
-impl AsyncVolume {
-    /// `cached`: go through the Windows file cache (repeat scans read RAM) instead of straight from disk.
-    pub fn open(letter: char, depth: usize, cached: bool) -> Result<Self, String> {
-        let w = wide(&format!(r"\\.\{letter}:"));
-        // GENERIC_READ, share read|write, OPEN_EXISTING, FILE_FLAG_OVERLAPPED [| FILE_FLAG_NO_BUFFERING]
-        let flags = 0x4000_0000 | if cached { 0x0800_0000 /* SEQUENTIAL_SCAN */ } else { 0x2000_0000 };
-        let h = unsafe { CreateFileW(w.as_ptr(), 0x8000_0000, 3, null(), 3, flags, 0) };
-        if h == INVALID {
-            return Err(format!("open volume (error {})", unsafe { GetLastError() }));
-        }
-        let mut v = AsyncVolume { h, slots: Vec::new(), events: Vec::new() };
-        for _ in 0..depth.clamp(1, 64) {
-            let e = unsafe { CreateEventW(null(), 1, 0, null()) };
-            if e == 0 {
-                return Err("CreateEvent failed".into());
-            }
-            v.events.push(e);
-            v.slots.push(Box::new(Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: e }));
-        }
-        Ok(v)
-    }
-
-    pub fn depth(&self) -> usize {
-        self.slots.len()
-    }
-
-    /// Start reading `len` bytes at `off` into `buf` on slot `s`.
-    /// Safety: `buf` must stay alive and untouched until `wait` returns this slot.
-    pub unsafe fn start(&mut self, s: usize, buf: *mut u8, len: usize, off: u64) -> Result<(), String> {
-        let ov = &mut *self.slots[s];
-        ov.internal = 0;
-        ov.internal_high = 0;
-        ov.offset = off as u32;
-        ov.offset_high = (off >> 32) as u32;
-        if ReadFile(self.h, buf.cast(), len as u32, std::ptr::null_mut(), ov) == 0 {
-            let e = GetLastError();
-            if e != 997 {
-                return Err(format!("ReadFile failed (error {e})")); // 997 = ERROR_IO_PENDING
-            }
-        }
-        Ok(())
-    }
-
-    /// Wait for any of the given busy slots; returns (slot, bytes read).
-    pub fn wait(&mut self, busy: &[usize]) -> Result<(usize, usize), String> {
-        let hs: Vec<Handle> = busy.iter().map(|&s| self.events[s]).collect();
-        let r = unsafe { WaitForMultipleObjects(hs.len() as u32, hs.as_ptr(), 0, 0xFFFF_FFFF) };
-        let k = r as usize;
-        if k >= hs.len() {
-            return Err(format!("wait failed ({r:#x})"));
-        }
-        let s = busy[k];
-        let mut n = 0u32;
-        if unsafe { GetOverlappedResult(self.h, &mut *self.slots[s], &mut n, 1) } == 0 {
-            return Err(format!("read failed (error {})", unsafe { GetLastError() }));
-        }
-        Ok((s, n as usize))
-    }
-}
-
-impl Drop for AsyncVolume {
-    fn drop(&mut self) {
-        unsafe {
-            // reads may still be writing into caller buffers: cancel, then wait for each to finish
-            CancelIoEx(self.h, std::ptr::null_mut());
-            let mut n = 0u32;
-            for ov in &mut self.slots {
-                GetOverlappedResult(self.h, &mut **ov, &mut n, 1);
-            }
-            CloseHandle(self.h);
-            for &e in &self.events {
-                CloseHandle(e);
-            }
-        }
-    }
 }
 
 #[link(name = "ntdll")]
@@ -196,18 +96,71 @@ pub fn drives() -> Vec<String> {
     (0..26u8).filter(|i| m & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i) as char)).collect()
 }
 
-/// FILETIME -> local "YYYY-MM-DD HH:MM".
-pub fn fmt_time(ft: u64) -> String {
-    if ft == 0 {
+/// FILE_STANDARD_INFO: belegt, Größe, Anzahl Hardlinks.
+fn standard_info(path: &str) -> Option<(u64, u64, u32)> {
+    let w = wide(&format!(r"\\?\{path}"));
+    // ohne Datenzugriff; Verknüpfungen nicht folgen
+    let h = unsafe { CreateFileW(w.as_ptr(), 0x80, 7, null(), 3, 0x0220_0000, 0) };
+    if h == INVALID {
+        return None;
+    }
+    let mut o = [0u64; 3];
+    let ok = unsafe { GetFileInformationByHandleEx(h, 1, o.as_mut_ptr().cast(), 24) };
+    unsafe { CloseHandle(h) };
+    (ok != 0).then_some((o[0], o[1], o[2] as u32))
+}
+/// (Größe, belegt)
+pub fn file_size(path: &str) -> Option<(u64, u64)> {
+    standard_info(path).map(|x| (x.1, x.0))
+}
+pub fn link_count(path: &str) -> Option<u32> {
+    standard_info(path).map(|x| x.2)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DriveInfo {
+    pub letter: char,
+    pub label: String,
+    pub fs: String,
+    pub total: u64,
+    pub free: u64,
+    /// 2 = Wechsellaufwerk, 3 = fest, 4 = Netzwerk, 5 = CD
+    pub kind: u32,
+}
+
+pub fn drive_info(letter: char) -> Option<DriveInfo> {
+    let root = format!("{letter}:\\");
+    let w = wide(&root);
+    let kind = unsafe { GetDriveTypeW(w.as_ptr()) };
+    let (mut label, mut fs, mut z) = ([0u16; 261], [0u16; 261], [0u32; 3]);
+    let [a, b, c] = &mut z;
+    unsafe { GetVolumeInformationW(w.as_ptr(), label.as_mut_ptr(), 261, a, b, c, fs.as_mut_ptr(), 261) };
+    let (total, free) = disk_space(&root)?;
+    let text = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(0)]);
+    Some(DriveInfo { letter, label: text(&label), fs: text(&fs), total, free, kind })
+}
+
+/// Seriennummer des Volumes (untere 32 Bit), um ein physisches Laufwerk sicher zuzuordnen.
+pub fn volume_serial(letter: char) -> Option<u32> {
+    let w = wide(&format!("{letter}:\\"));
+    let mut s = 0u32;
+    let nul = std::ptr::null_mut();
+    (unsafe { GetVolumeInformationW(w.as_ptr(), nul, 0, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), nul, 0) } != 0).then_some(s)
+}
+
+/// Unix-Sekunden -> Ortszeit „TT.MM.JJJJ HH:MM“.
+pub fn fmt_time(unix: u32) -> String {
+    if unix == 0 {
         return String::new();
     }
+    let ft = (unix as u64 + 11_644_473_600) * 10_000_000;
     let (mut local, mut st) = (0u64, [0u16; 8]);
     unsafe {
         if FileTimeToLocalFileTime(&ft, &mut local) == 0 || FileTimeToSystemTime(&local, st.as_mut_ptr()) == 0 {
             return String::new();
         }
     }
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", st[0], st[1], st[3], st[4], st[5])
+    format!("{:02}.{:02}.{:04} {:02}:{:02}", st[3], st[1], st[0], st[4], st[5])
 }
 
 thread_local! {

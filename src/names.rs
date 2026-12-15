@@ -1,0 +1,287 @@
+//! Speicher für Millionen Dateinamen und die Tabelle der Endungen.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+    fn VirtualFree(addr: *mut u8, size: usize, kind: u32) -> i32;
+}
+
+/// 4 GB reservierter Adressraum, Speicher wird erst blockweise belegt. Viele Threads schreiben
+/// gleichzeitig, jeder in seinen eigenen Block. Eintrag = u16 Länge + UTF-8.
+pub struct Arena {
+    base: *mut u8,
+    next: AtomicUsize,
+}
+unsafe impl Send for Arena {}
+unsafe impl Sync for Arena {}
+
+const CAP: usize = 0xFFF0_0000;
+const BLOCK: usize = 1 << 20;
+
+impl Default for Arena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Arena {
+    pub fn new() -> Self {
+        let base = unsafe { VirtualAlloc(std::ptr::null_mut(), CAP, 0x2000, 1) }; // MEM_RESERVE, PAGE_NOACCESS
+        assert!(!base.is_null(), "kein Adressraum für Namen");
+        Arena { base, next: AtomicUsize::new(0) }
+    }
+
+    /// `len` Bytes (auf volle Blöcke gerundet) belegen; liefert die Position.
+    pub fn grab(&self, len: usize) -> usize {
+        let len = len.next_multiple_of(BLOCK);
+        let at = self.next.fetch_add(len, Relaxed);
+        assert!(at + len <= CAP, "zu viele Namen");
+        let p = unsafe { VirtualAlloc(self.base.add(at), len, 0x1000, 4) }; // MEM_COMMIT, PAGE_READWRITE
+        assert!(!p.is_null(), "Speicher voll");
+        at
+    }
+
+    /// Alles bisher Belegte. Nur aufrufen, wenn kein Thread mehr schreibt.
+    pub fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.base, self.next.load(Relaxed)) }
+    }
+
+    /// # Safety
+    /// Nur für einen Bereich, den der Aufrufer selbst per `grab` geholt hat.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slice_mut(&self, at: usize, len: usize) -> &mut [u8] {
+        std::slice::from_raw_parts_mut(self.base.add(at), len)
+    }
+
+    /// Name an einer Position; unsinnige Positionen liefern einen Platzhalter statt eines Absturzes.
+    pub fn get(&self, at: u32) -> &str {
+        let (b, at) = (self.bytes(), at as usize);
+        let Some(h) = b.get(at..at + 2) else { return "?" };
+        let len = u16::from_le_bytes([h[0], h[1]]) as usize;
+        b.get(at + 2..at + 2 + len).and_then(|s| std::str::from_utf8(s).ok()).unwrap_or("?")
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        unsafe { VirtualFree(self.base, 0, 0x8000) };
+    }
+}
+
+/// Ein abgelegter Name: Position, Hash der Endung (0 = keine), Länge der Endung.
+#[derive(Clone, Copy)]
+pub struct Stored {
+    pub at: u32,
+    pub ext: u64,
+    pub ext_len: usize,
+}
+
+/// Schreibkopf eines Threads in der Arena.
+pub struct NameWriter<'a> {
+    arena: &'a Arena,
+    pos: usize,
+    end: usize,
+}
+
+impl<'a> NameWriter<'a> {
+    const ROOM: usize = 800; // 255 UTF-16-Zeichen sind höchstens 765 Byte
+
+    pub fn new(arena: &'a Arena) -> Self {
+        NameWriter { arena, pos: 0, end: 0 }
+    }
+
+    /// An einer Stelle weiterschreiben, die vorher `position` geliefert hat.
+    pub fn resume(arena: &'a Arena, pos: usize, end: usize) -> Self {
+        NameWriter { arena, pos, end }
+    }
+    pub fn position(&self) -> (usize, usize) {
+        (self.pos, self.end)
+    }
+
+    #[inline]
+    fn room(&mut self) -> &'a mut [u8] {
+        if self.pos + Self::ROOM > self.end {
+            let at = self.arena.grab(BLOCK);
+            self.pos = at.max(2); // Position 0 heißt „kein Name“
+            self.end = at + BLOCK;
+        }
+        unsafe { self.arena.slice_mut(self.pos, Self::ROOM) }
+    }
+
+    #[inline]
+    fn done(&mut self, room: &mut [u8], len: usize) -> Stored {
+        room[..2].copy_from_slice(&(len as u16).to_le_bytes());
+        let (ext, ext_len) = ext_hash(&room[2..2 + len]);
+        let at = self.pos as u32;
+        self.pos += 2 + len;
+        Stored { at, ext, ext_len }
+    }
+
+    /// Name aus UTF-16LE-Rohbytes (höchstens 255 Zeichen).
+    #[inline]
+    pub fn push_utf16(&mut self, raw: &[u8]) -> Stored {
+        let raw = &raw[..raw.len().min(510)];
+        let n = raw.len() / 2;
+        let room = self.room();
+        let out = &mut room[2..];
+        let mut i = 0;
+        // Normalfall ASCII: 8 Zeichen auf einmal
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::*;
+            let high = _mm_set1_epi16(0xFF80u16 as i16);
+            while i + 8 <= n {
+                let v = _mm_loadu_si128(raw.as_ptr().add(i * 2).cast());
+                if _mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(v, high), _mm_setzero_si128())) != 0xFFFF {
+                    break;
+                }
+                _mm_storel_epi64(out.as_mut_ptr().add(i).cast(), _mm_packus_epi16(v, v));
+                i += 8;
+            }
+        }
+        while i < n && raw[2 * i + 1] == 0 && raw[2 * i] < 0x80 {
+            out[i] = raw[2 * i];
+            i += 1;
+        }
+        let mut len = i;
+        if i < n {
+            let units = raw[2 * i..2 * n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+            for c in char::decode_utf16(units) {
+                len += c.unwrap_or('\u{FFFD}').encode_utf8(&mut out[len..]).len();
+            }
+        }
+        self.done(room, len)
+    }
+
+    pub fn push_str(&mut self, s: &str) -> Stored {
+        let mut l = s.len().min(Self::ROOM - 2);
+        while !s.is_char_boundary(l) {
+            l -= 1;
+        }
+        let room = self.room();
+        room[2..2 + l].copy_from_slice(&s.as_bytes()[..l]);
+        self.done(room, l)
+    }
+}
+
+/// Endung = alles nach dem letzten Punkt, höchstens 16 Byte, ohne Leerzeichen, davor nicht leer.
+#[inline]
+fn ext_hash(name: &[u8]) -> (u64, usize) {
+    let lo = name.len().saturating_sub(17);
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut i = name.len();
+    while i > lo {
+        i -= 1;
+        match name[i] {
+            b'.' => {
+                let l = name.len() - i - 1;
+                return if l == 0 || i == 0 { (0, 0) } else { (h | 1, l) };
+            }
+            b' ' => break,
+            c => h = (h ^ c.to_ascii_lowercase() as u64).wrapping_mul(0x100_0000_01b3),
+        }
+    }
+    (0, 0)
+}
+
+/// Endung -> feste Nummer. Nummer 0 = ohne Endung.
+pub struct ExtTable {
+    inner: Mutex<(HashMap<u64, u32>, Vec<String>)>,
+}
+
+impl Default for ExtTable {
+    fn default() -> Self {
+        Self::from_names(Vec::new())
+    }
+}
+
+impl ExtTable {
+    pub fn from_names(mut names: Vec<String>) -> Self {
+        if names.is_empty() {
+            names.push(String::new());
+        }
+        let map = names.iter().enumerate().skip(1).map(|(i, n)| (ext_hash(format!("x.{n}").as_bytes()).0, i as u32)).collect();
+        ExtTable { inner: Mutex::new((map, names)) }
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.inner.lock().unwrap().1.clone()
+    }
+}
+
+/// Zwischenspeicher je Thread, damit die gemeinsame Tabelle fast nie gesperrt wird.
+pub struct ExtCache<'a> {
+    table: &'a ExtTable,
+    arena: &'a Arena,
+    slots: Vec<(u64, u32)>,
+}
+
+impl<'a> ExtCache<'a> {
+    pub fn new(table: &'a ExtTable, arena: &'a Arena) -> Self {
+        ExtCache { table, arena, slots: vec![(0, 0); 4096] }
+    }
+    /// Für wenige Namen auf einmal.
+    pub fn small(table: &'a ExtTable, arena: &'a Arena) -> Self {
+        ExtCache { table, arena, slots: vec![(0, 0); 16] }
+    }
+
+    #[inline]
+    pub fn id(&mut self, s: Stored) -> u32 {
+        if s.ext == 0 {
+            return 0;
+        }
+        let slot = (s.ext >> 20) as usize & (self.slots.len() - 1);
+        if self.slots[slot].0 != s.ext {
+            self.slots[slot] = (s.ext, self.lookup(s));
+        }
+        self.slots[slot].1
+    }
+
+    #[cold]
+    fn lookup(&self, s: Stored) -> u32 {
+        let mut g = self.table.inner.lock().unwrap();
+        let (map, names) = &mut *g;
+        *map.entry(s.ext).or_insert_with(|| {
+            // die eigenen, gerade geschriebenen Bytes; `get` würde auch fremde Blöcke umfassen
+            let end = unsafe {
+                let l = self.arena.slice_mut(s.at as usize, 2);
+                s.at as usize + 2 + u16::from_le_bytes([l[0], l[1]]) as usize
+            };
+            let t = unsafe { self.arena.slice_mut(end - s.ext_len, s.ext_len) };
+            names.push(String::from_utf8_lossy(t).to_ascii_lowercase());
+            names.len() as u32 - 1
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn namen_und_endungen() {
+        let (a, t) = (Arena::new(), ExtTable::default());
+        let (mut w, mut c) = (NameWriter::new(&a), ExtCache::new(&t, &a));
+        let mut ids = vec![];
+        for n in ["Film.MKV", "film2.mkv", "Überraschung für Zoë 🎁.Pdf", ".gitignore", "ohne", "a.b c", "x.", "lang.abcdefghijklmnopq", "1234567890123456.txt"] {
+            let u: Vec<u8> = n.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let s = w.push_utf16(&u);
+            assert_eq!(a.get(s.at), n);
+            assert_eq!(a.get(w.push_str(n).at), n);
+            ids.push(c.id(s));
+        }
+        assert_eq!(ids, vec![1, 1, 2, 0, 0, 0, 0, 0, 3]);
+        assert_eq!(t.names(), vec!["", "mkv", "pdf", "txt"]);
+        // aus gespeicherten Namen wieder aufgebaut: gleiche Nummern
+        let t2 = ExtTable::from_names(t.names());
+        assert_eq!(ExtCache::new(&t2, &a).id(w.push_str("neu.PDF")), 2);
+    }
+
+    #[test]
+    fn unsinnige_position() {
+        assert_eq!(Arena::new().get(12345), "?");
+    }
+}

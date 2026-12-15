@@ -1,462 +1,420 @@
-//! Read the NTFS Master File Table straight off the volume (needs admin), like WizTree.
-//! One sequential read of $MFT, records parsed in parallel, tree built from parent references.
-use crate::{finish, Node, Progress, Tree, NONE};
-use rayon::prelude::*;
-use std::fs::File;
-use std::os::windows::fs::FileExt;
+//! Ganzes Laufwerk über die MFT (das Inhaltsverzeichnis von NTFS) lesen. Braucht Adminrechte.
+//!
+//! Vollscan: 1. Lage der MFT bestimmen, 2. alle Threads lesen und zerlegen gleichzeitig, jeder mit
+//! mehreren Anfragen in der Luft, 3. `Tree::finish`. Nebenher holt ein Thread über das
+//! Änderungsjournal, was Windows noch nicht auf die Platte geschrieben hat (`live`).
+use crate::disk::{Buf, Device, Event, Lane};
+use crate::live::{self, Live};
+use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
+use crate::ntfs::{self, u32le, u64le, Geometry};
+use crate::tree::{Node, Ptr, Tree, DIR};
+use crate::{prof, Progress};
 use std::path::Path;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::sync_channel;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
 use std::time::Instant;
 
-const ROOT: u32 = 5; // NTFS root directory record number
+/// Nummer des Wurzelordners in jeder MFT.
+pub const ROOT: u32 = 5;
+/// Kleinste Einheit beim Überspringen unbenutzter Bereiche.
+const GRAIN: u64 = 64 << 10;
 
-fn u16le(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-fn u32le(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-fn u64le(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+/// Messknöpfe über Umgebungsvariablen; die Vorgaben sind die gemessenen Bestwerte.
+fn knob(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-fn read_at(f: &File, buf: &mut [u8], mut off: u64) -> Result<(), String> {
-    let mut done = 0;
-    while done < buf.len() {
-        let n = f.seek_read(&mut buf[done..], off).map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("unexpected end of volume".into());
+pub struct Volume {
+    pub dev: Device,
+    pub geo: Geometry,
+    pub way: &'static str,
+}
+
+impl Volume {
+    /// Möglichst direkt vom physischen Laufwerk (10–15 % schneller), sonst über das Volume.
+    /// Bei BitLocker, Speicherplätzen und Spiegelungen passt der Bootsektor nicht: dann Volume.
+    pub fn open(letter: char) -> Result<Self, String> {
+        if knob("WIZ_WEG", 0) != 1 {
+            if let Ok(v) = Self::physical(letter) {
+                return Ok(v);
+            }
         }
-        done += n;
-        off += n as u64;
+        let dev = Device::direct(&format!(r"\\.\{letter}:"), 0)?;
+        let geo = ntfs::geometry(&dev.read(0, 4096)?)?;
+        Ok(Volume { dev, geo, way: "Volume" })
     }
-    Ok(())
-}
 
-/// Heap buffer aligned to 4096 (uncached I/O needs sector alignment; 4096 covers 512e and 4Kn disks).
-struct AlignedBuf {
-    ptr: *mut u8,
-    cap: usize,
-    len: usize,
-}
-unsafe impl Send for AlignedBuf {}
-impl AlignedBuf {
-    const ALIGN: usize = 4096;
-    fn new(cap: usize) -> Self {
-        let cap = cap.max(1);
-        let layout = std::alloc::Layout::from_size_align(cap, Self::ALIGN).unwrap();
-        let ptr = unsafe { std::alloc::alloc(layout) };
-        if ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
+    fn physical(letter: char) -> Result<Self, String> {
+        let q = Device::query(&format!(r"\\.\{letter}:"))?;
+        let ev = Event::new()?;
+        let mut o = [0u8; 256];
+        // IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS
+        q.ioctl(&ev, 0x0056_0000, &[], &mut o).map_err(|e| format!("Lage unbekannt ({e})"))?;
+        if u32le(&o, 0) != 1 {
+            return Err("Volume liegt auf mehreren Laufwerken".into());
         }
-        AlignedBuf { ptr, cap, len: cap }
-    }
-}
-impl Drop for AlignedBuf {
-    fn drop(&mut self) {
-        unsafe { std::alloc::dealloc(self.ptr, std::alloc::Layout::from_size_align(self.cap, Self::ALIGN).unwrap()) }
-    }
-}
-impl std::ops::Deref for AlignedBuf {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-impl std::ops::DerefMut for AlignedBuf {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
-    }
-}
-
-/// Undo NTFS "update sequence" protection: the last 2 bytes of every stride were swapped out.
-fn fixup(rec: &mut [u8]) -> bool {
-    let (usa_off, usa_cnt) = (u16le(rec, 4) as usize, u16le(rec, 6) as usize);
-    if usa_cnt < 2 || usa_off + usa_cnt * 2 > rec.len() {
-        return false;
-    }
-    let stride = rec.len() / (usa_cnt - 1);
-    let usn = [rec[usa_off], rec[usa_off + 1]];
-    for i in 1..usa_cnt {
-        let end = i * stride - 2;
-        if rec[end..end + 2] != usn {
-            return false; // torn record
+        let dev = Device::direct(&format!(r"\\.\PhysicalDrive{}", u32le(&o, 8)), u64le(&o, 16))?;
+        let geo = ntfs::geometry(&dev.read(0, 4096)?)?;
+        if Some(geo.serial as u32) != crate::sys::volume_serial(letter) {
+            return Err("andere Seriennummer".into());
         }
-        rec[end] = rec[usa_off + i * 2];
-        rec[end + 1] = rec[usa_off + i * 2 + 1];
+        Ok(Volume { dev, geo, way: "Laufwerk" })
     }
-    true
-}
 
-/// Iterate attributes: (type, offset, length).
-fn attrs(rec: &[u8]) -> impl Iterator<Item = (u32, usize, usize)> + '_ {
-    let mut off = u16le(rec, 0x14) as usize;
-    std::iter::from_fn(move || {
-        if off + 16 > rec.len() {
-            return None;
+    /// Eine Kopie der MFT als Datei (zum Testen ohne Adminrechte).
+    pub fn image(path: &Path) -> Result<Self, String> {
+        let dev = Device::direct(&path.to_string_lossy(), 0)?;
+        Ok(Volume { dev, geo: Geometry { cluster: 4096, record: 1024, mft_lcn: 0, serial: 0, sector: 512 }, way: "Datei" })
+    }
+
+    /// Datenläufe von der Platte holen.
+    pub fn read_runs(&self, runs: &[(u64, u64)], size: usize) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(size);
+        for &(lcn, n) in runs {
+            let want = ((n * self.geo.cluster) as usize).min(size - out.len());
+            if want == 0 {
+                break;
+            }
+            if lcn == u64::MAX {
+                out.resize(out.len() + want, 0);
+            } else {
+                out.extend_from_slice(&self.dev.read(lcn * self.geo.cluster, want)?);
+            }
         }
-        let ty = u32le(rec, off);
-        let len = u32le(rec, off + 4) as usize;
-        if ty == 0xFFFF_FFFF || len < 16 || off + len > rec.len() {
-            return None;
+        Ok(out)
+    }
+}
+
+pub struct Layout {
+    /// (Position auf dem Volume, Bytes), lückenlos in Reihenfolge der Einträge
+    segs: Vec<(u64, u64)>,
+    pub records: usize,
+    /// ein Bit je Eintrag: benutzt?
+    bitmap: Vec<u8>,
+}
+
+impl Layout {
+    /// Wo liegt die MFT? Steht in ihrem eigenen ersten Eintrag; bei stark zerstückelter MFT
+    /// zusätzlich in Fortsetzungs-Einträgen, auf die eine $ATTRIBUTE_LIST verweist.
+    pub fn read(v: &Volume) -> Result<Self, String> {
+        let (cl, rs) = (v.geo.cluster, v.geo.record);
+        let load = |off: u64| -> Result<Buf, String> {
+            // ungepuffert: Position muss auf 4096 liegen, ein Eintrag kann kleiner sein
+            let start = off & !4095;
+            let b = v.dev.read(start, (off - start) as usize + rs)?;
+            let mut r = Buf::new(rs);
+            r.copy_from_slice(&b[(off - start) as usize..]);
+            if &r[..4] != b"FILE" || !ntfs::fixup(&mut r) {
+                return Err("MFT-Eintrag beschädigt".into());
+            }
+            Ok(r)
+        };
+        let first = load(v.geo.mft_lcn * cl)?;
+        let mut more: Vec<u64> = Vec::new();
+        for (_, o, l) in ntfs::attrs(&first).filter(|a| a.0 == 0x20) {
+            let list = if first[o + 8] == 0 {
+                ntfs::resident(&first, o, l).ok_or("MFT-Liste beschädigt")?.to_vec()
+            } else {
+                v.read_runs(&ntfs::attr_runs(&first, o, l).ok_or("MFT-Liste beschädigt")?, u64le(&first, o + 0x30) as usize)?
+            };
+            for (t, named, r) in ntfs::attr_list(&list) {
+                if (t == 0x80 || t == 0xB0) && !named && r != 0 && !more.contains(&r) {
+                    more.push(r);
+                }
+            }
         }
-        let r = (ty, off, len);
-        off += len;
-        Some(r)
-    })
-}
-
-/// Resident attribute value range.
-fn value(rec: &[u8], off: usize, len: usize) -> Option<(usize, usize)> {
-    let vlen = u32le(rec, off + 0x10) as usize;
-    let v = off + u16le(rec, off + 0x14) as usize;
-    (v + vlen <= off + len).then_some((v, vlen))
-}
-
-struct Parsed {
-    base: u32, // NONE for a base record, else the base record it extends
-    is_dir: bool,
-    name: Option<(u32, Box<str>)>,
-    data: Option<(u64, u64)>, // (size, allocated)
-    mtime: u64,
-    attrs: u32,
-}
-
-fn parse(rec: &mut [u8]) -> Option<Parsed> {
-    if &rec[0..4] != b"FILE" || !fixup(rec) {
-        return None;
+        let (mut data, mut bits, mut bitmap) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut size, mut bits_size) = (0u64, 0u64);
+        let mut queue = more.into_iter();
+        let mut cur = first;
+        loop {
+            for (ty, o, l) in ntfs::attrs(&cur) {
+                if (ty != 0x80 && ty != 0xB0) || cur[o + 9] != 0 {
+                    continue;
+                }
+                if cur[o + 8] == 0 {
+                    if ty == 0xB0 {
+                        bitmap = ntfs::resident(&cur, o, l).unwrap_or_default().to_vec();
+                    }
+                    continue;
+                }
+                let vcn = u64le(&cur, o + 0x10);
+                let runs = ntfs::attr_runs(&cur, o, l).ok_or("Datenläufe der MFT beschädigt")?;
+                let (list, total) = if ty == 0x80 { (&mut data, &mut size) } else { (&mut bits, &mut bits_size) };
+                if vcn == 0 {
+                    *total = u64le(&cur, o + 0x30);
+                }
+                list.push((vcn, runs));
+            }
+            let Some(r) = queue.next() else { break };
+            cur = load(locate(&data, r * rs as u64, cl).ok_or("Fortsetzung der MFT nicht gefunden")?)?;
+        }
+        data.sort_by_key(|x| x.0);
+        let mut left = size;
+        let mut segs = Vec::new();
+        for &(lcn, n) in data.iter().flat_map(|d| &d.1) {
+            let b = (n * cl).min(left);
+            if lcn == u64::MAX {
+                return Err("MFT mit Lücke".into());
+            }
+            if b > 0 {
+                segs.push((lcn * cl, b));
+            }
+            left -= b;
+        }
+        if left > 0 || size == 0 {
+            return Err("Lage der MFT unvollständig".into());
+        }
+        if !bits.is_empty() {
+            bits.sort_by_key(|x| x.0);
+            let runs: Vec<_> = bits.into_iter().flat_map(|b| b.1).collect();
+            bitmap = v.read_runs(&runs, bits_size as usize)?;
+        }
+        Ok(Layout { segs, records: (size / rs as u64) as usize, bitmap })
     }
-    let flags = u16le(rec, 0x16);
-    if flags & 1 == 0 {
-        return None; // record not in use
+
+    /// Leseaufträge: (Position, erster Eintrag, Bytes). Überspringt Bereiche ohne benutzte Einträge.
+    fn plan(&self, rs: u64, chunk: u64) -> Vec<(u64, u32, u32)> {
+        let (mut out, mut done) = (Vec::new(), 0u64);
+        let used = |byte: u64, len: u64| {
+            let (a, b) = (byte / rs / 8, (byte + len).div_ceil(rs * 8));
+            self.bitmap.get(a as usize..b as usize).is_none_or(|s| s.iter().any(|&x| x != 0))
+        };
+        for &(off, len) in &self.segs {
+            let mut p = 0;
+            while p < len {
+                let g = GRAIN.min(len - p);
+                if used(done + p, g) {
+                    let rec = ((done + p) / rs) as u32;
+                    match out.last_mut() {
+                        Some((o, _, l)) if *o + *l as u64 == off + p && *l as u64 + g <= chunk => *l += g as u32,
+                        _ => out.push((off + p, rec, g as u32)),
+                    }
+                }
+                p += g;
+            }
+            done += len;
+        }
+        out
     }
-    let base = u64le(rec, 0x20) & 0xFFFF_FFFF_FFFF;
-    let mut p = Parsed {
-        base: if base == 0 { NONE } else { base as u32 },
-        is_dir: flags & 2 != 0,
-        name: None,
-        data: None,
-        mtime: 0,
-        attrs: 0,
+}
+
+/// Position im MFT-Datenstrom -> Position auf dem Volume.
+fn locate(data: &[(u64, Vec<(u64, u64)>)], pos: u64, cluster: u64) -> Option<u64> {
+    for (vcn, runs) in data {
+        let mut at = vcn * cluster;
+        for &(lcn, n) in runs {
+            if lcn != u64::MAX && (at..at + n * cluster).contains(&pos) {
+                return Some(lcn * cluster + pos - at);
+            }
+            at += n * cluster;
+        }
+    }
+    None
+}
+
+/// Genullter Speicher direkt vom System: kostet erst beim Beschreiben etwas, und das tun alle Threads.
+pub fn zeroed(n: usize) -> Vec<Node> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let l = std::alloc::Layout::array::<Node>(n).unwrap();
+    unsafe {
+        let p = std::alloc::alloc_zeroed(l);
+        if p.is_null() {
+            std::alloc::handle_alloc_error(l);
+        }
+        Vec::from_raw_parts(p.cast(), n, n) // Node besteht nur aus Zahlen, 0 ist gültig
+    }
+}
+
+/// Teil einer Datei, der nicht in ihren Haupteintrag passte.
+struct Rest {
+    rec: u32,
+    base: u32,
+    name: Option<(u32, u32, u32)>, // (Eltern, Name, Endung)
+    size: Option<u64>,
+    alloc: u64,
+}
+
+fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Progress, t0: Instant) -> Result<Vec<Node>, String> {
+    let rs = v.geo.record;
+    let chunk = (knob("WIZ_BLOCK_KB", 512) as u64) << 10;
+    let threads = knob("WIZ_THREADS", std::thread::available_parallelism().map_or(8, |n| n.get()));
+    let depth = knob("WIZ_TIEFE", (48usize).div_ceil(threads).max(2));
+    let plan = lay.plan(rs as u64, chunk);
+    prog.total.store(plan.iter().map(|p| p.2 as u64).sum::<u64>() / rs as u64, Relaxed);
+    prof(&format!("{} Einträge, {} Aufträge, {} MB, {threads} Threads x {depth}, Weg: {}", lay.records, plan.len(), plan.iter().map(|p| p.2 as u64).sum::<u64>() >> 20, v.way), t0.elapsed());
+
+    let mut nodes = zeroed(lay.records);
+    let out = Ptr(nodes.as_mut_ptr());
+    let next = AtomicUsize::new(0);
+    let rests = Mutex::new(Vec::<Rest>::new());
+    let fail = Mutex::new(None::<String>);
+    let work = || -> Result<(), String> {
+        let mut lane = Lane::new(&v.dev, depth, chunk as usize)?;
+        let (mut w, mut ec) = (NameWriter::new(arena), ExtCache::new(table, arena));
+        let mut rest = Vec::new();
+        loop {
+            while lane.has_room() {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(&(off, _, len)) = plan.get(i) else { break };
+                lane.start(off, (len as usize).next_multiple_of(4096), i)?;
+            }
+            let Some((i, got, buf)) = lane.finish()? else { break };
+            let (_, first, len) = plan[i];
+            if got < len as usize {
+                return Err("zu wenig gelesen".into());
+            }
+            for (j, rec) in buf[..len as usize].chunks_exact_mut(rs).enumerate() {
+                if &rec[..4] != b"FILE" || !ntfs::fixup(rec) {
+                    continue;
+                }
+                let Some(p) = ntfs::parse(rec) else { continue };
+                let name = p.name.map(|(parent, s, l)| {
+                    let st = w.push_utf16(&rec[s..s + l]);
+                    (parent as u32, st.at, if p.is_dir { 0 } else { ec.id(st) })
+                });
+                let id = first + j as u32;
+                if p.base != 0 {
+                    rest.push(Rest { rec: id, base: p.base as u32, name, size: p.size, alloc: p.alloc });
+                    continue;
+                }
+                let (parent, name, ext) = name.unwrap_or_default();
+                let node = Node {
+                    size: if p.is_dir { 0 } else { p.size.unwrap_or(0) },
+                    alloc: p.alloc,
+                    parent,
+                    name,
+                    mtime: p.mtime,
+                    attrs: p.attrs | if p.is_dir { DIR } else { 0 },
+                    ext,
+                    pad: 0,
+                };
+                // jeder Auftrag deckt eigene Einträge ab, also schreibt hier nur ein Thread
+                unsafe { out.at(id as usize).write(node) };
+            }
+            prog.done.fetch_add(len as u64 / rs as u64, Relaxed);
+        }
+        rests.lock().unwrap().append(&mut rest);
+        Ok(())
     };
-    for (ty, off, len) in attrs(rec) {
-        let nonres = rec[off + 8] != 0;
-        let name_len = rec[off + 9];
-        match ty {
-            0x10 if !nonres => {
-                if let Some((v, vlen)) = value(rec, off, len) {
-                    if vlen >= 0x24 {
-                        p.mtime = u64le(rec, v + 8);
-                        p.attrs = u32le(rec, v + 0x20);
-                    }
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                if let Err(e) = work() {
+                    next.store(usize::MAX / 2, Relaxed); // die anderen hören auch auf
+                    *fail.lock().unwrap() = Some(e);
                 }
-            }
-            0x30 if !nonres && p.name.is_none() => {
-                if let Some((v, vlen)) = value(rec, off, len) {
-                    if vlen >= 0x42 {
-                        let nl = rec[v + 0x40] as usize;
-                        let ns = rec[v + 0x41];
-                        if ns != 2 && vlen >= 0x42 + nl * 2 {
-                            // 2 = DOS 8.3 alias, skip it; the long name is another $FILE_NAME
-                            let parent = (u64le(rec, v) & 0xFFFF_FFFF_FFFF) as u32;
-                            let units: Vec<u16> = (0..nl).map(|i| u16le(rec, v + 0x42 + 2 * i)).collect();
-                            p.name = Some((parent, String::from_utf16_lossy(&units).into()));
-                        }
-                    }
-                }
-            }
-            0x80 if name_len == 0 => {
-                // unnamed $DATA = file contents (named ones are alternate streams)
-                if nonres {
-                    if len >= 0x40 && u64le(rec, off + 0x10) == 0 {
-                        // only the first extent (lowest VCN 0) carries the sizes
-                        let aflags = u16le(rec, off + 0x0C);
-                        let alloc = if aflags & 0x8001 != 0 && len >= 0x48 {
-                            u64le(rec, off + 0x40) // compressed/sparse: real on-disk size
-                        } else {
-                            u64le(rec, off + 0x28)
-                        };
-                        p.data = Some((u64le(rec, off + 0x30), alloc));
-                    }
-                } else {
-                    p.data = Some((u32le(rec, off + 0x10) as u64, 0));
-                }
-            }
-            _ => {}
+            });
         }
+    });
+    if let Some(e) = fail.into_inner().unwrap() {
+        return Err(e);
     }
-    Some(p)
-}
+    prof("gelesen und zerlegt", t0.elapsed());
 
-/// $MFT's own data runs from record 0: [(lcn, clusters)], and $MFT size in bytes.
-fn mft_runs(r0: &[u8], cluster: u64) -> Result<(Vec<(u64, u64)>, u64), String> {
-    for (ty, off, len) in attrs(r0) {
-        if ty != 0x80 || r0[off + 8] == 0 || r0[off + 9] != 0 || len < 0x40 || u64le(r0, off + 0x10) != 0 {
-            continue;
+    let mut rests = rests.into_inner().unwrap();
+    rests.sort_unstable_by_key(|r| r.rec);
+    for r in rests {
+        let Some(n) = nodes.get_mut(r.base as usize) else { continue };
+        n.alloc += r.alloc;
+        if let Some(s) = r.size.filter(|_| !n.is_dir()) {
+            n.size = s;
         }
-        let size = u64le(r0, off + 0x30);
-        let (mut p, end) = (off + u16le(r0, off + 0x20) as usize, off + len);
-        let (mut lcn, mut runs, mut total) = (0i64, Vec::new(), 0u64);
-        while p < end && r0[p] != 0 {
-            let (ls, os) = ((r0[p] & 0xF) as usize, (r0[p] >> 4) as usize);
-            p += 1;
-            if ls == 0 || ls > 8 || os == 0 || os > 8 || p + ls + os > end {
-                return Err("bad $MFT run list".into());
-            }
-            let mut n = [0u8; 8];
-            n[..ls].copy_from_slice(&r0[p..p + ls]);
-            let count = u64::from_le_bytes(n);
-            p += ls;
-            let mut d = [if r0[p + os - 1] & 0x80 != 0 { 0xFF } else { 0 }; 8]; // sign-extend
-            d[..os].copy_from_slice(&r0[p..p + os]);
-            lcn += i64::from_le_bytes(d);
-            p += os;
-            runs.push((lcn as u64, count));
-            total += count * cluster;
+        if let (0, Some((parent, name, ext))) = (n.name, r.name) {
+            (n.parent, n.name, n.ext) = (parent, name, ext);
         }
-        if total < size {
-            // ponytail: $MFT so fragmented its run list spills into an extension record; fall back to walk
-            return Err("$MFT run list incomplete".into());
-        }
-        return Ok((runs, size));
     }
-    Err("$MFT $DATA not found".into())
+    prof("Fortsetzungen", t0.elapsed());
+    Ok(nodes)
 }
 
 pub fn scan(letter: char, root_path: &Path, prog: &Progress, t0: Instant) -> Result<Tree, String> {
-    let vol = File::open(format!(r"\\.\{letter}:")).map_err(|e| format!("open volume: {e}"))?;
-    let mut boot = [0u8; 512];
-    read_at(&vol, &mut boot, 0)?;
-    if &boot[3..11] != b"NTFS    " {
-        return Err("not NTFS".into());
-    }
-    let bps = u16le(&boot, 0x0B) as u64;
-    let spc = match boot[0x0D] {
-        x if x > 0x80 => 1u64 << (256 - x as u32),
-        x => x as u64,
-    };
-    let cluster = bps * spc;
-    let cpr = boot[0x40] as i8;
-    let rec_size = if cpr < 0 { 1u64 << (-(cpr as i32)) } else { cpr as u64 * cluster } as usize;
-    if cluster == 0 || rec_size < 512 || cluster as usize % rec_size != 0 {
-        return Err(format!("unsupported geometry (cluster {cluster}, record {rec_size})"));
-    }
-
-    let mut r0 = vec![0u8; rec_size];
-    read_at(&vol, &mut r0, u64le(&boot, 0x30) * cluster)?;
-    if &r0[0..4] != b"FILE" || !fixup(&mut r0) {
-        return Err("bad $MFT record 0".into());
-    }
-    let (runs, mft_size) = mft_runs(&r0, cluster)?;
-    let n = (mft_size / rec_size as u64) as usize;
-    prog.total.store(n as u64, Relaxed);
-    prog.done.store(0, Relaxed);
-
-    let ext = std::sync::Mutex::new(Vec::<Parsed>::new());
-    let mut err = None;
-
-    // split $MFT into chunks: (volume offset, first record, bytes). Chunks are consecutive
-    // record ranges, so each one owns a disjoint slice of `nodes`.
-    // benchmarking knobs (env); defaults = measured best
-    let knob = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(d);
-    let chunk: u64 = knob("WIZ_CHUNK_KB", 4096) << 10;
-    let readers = knob("WIZ_READERS", 8) as usize;
-    let no_parse = knob("WIZ_NOPARSE", 0) != 0;
-    let mut chunks = Vec::new();
-    let mut consumed = 0u64;
-    for &(lcn, count) in &runs {
-        let (mut off, mut left) = (lcn * cluster, count * cluster);
-        while left > 0 && consumed < mft_size {
-            let take = left.min(chunk).min(mft_size - consumed);
-            chunks.push((off, (consumed / rec_size as u64) as usize, take));
-            off += take;
-            left -= take;
-            consumed += take;
-        }
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    // Reused read buffers. Fresh 4 MB buffers per chunk meant faulting in + zeroing 2.7 GB of new
-    // pages, which serializes on the process memory lock and got *slower* with more threads.
-    let pool = std::sync::Mutex::new(Vec::<AlignedBuf>::new());
-    let buf_cap = chunk.div_ceil(bps).saturating_mul(bps) as usize;
-    crate::prof(&format!("mft: {n} records, {} chunks, {} MB", chunks.len(), mft_size >> 20), t0.elapsed());
-
-    let mut nodes: Vec<Node> = Vec::new();
-    // READERS threads read chunks (each its own handle: a synchronous handle serializes reads).
-    // Uncached (NO_BUFFERING): straight DMA from the SSD, so cold scans run as fast as warm ones.
-    // Each chunk is then parsed straight into its own node slice as a rayon task: all cores, no merge step.
-    let (tx, rx) = sync_channel::<Result<(usize, AlignedBuf), String>>(64);
-    let ovl = knob("WIZ_OVL", 1) != 0;
-    let qd = knob("WIZ_QD", 16) as usize;
-    let cached = knob("WIZ_CACHED", 0) != 0;
-    std::thread::scope(|s| {
-        if ovl {
-            // one thread, one overlapped handle, `qd` reads in flight
-            let (tx, chunks, pool) = (tx.clone(), &chunks, &pool);
-            s.spawn(move || {
-                let res = (|| -> Result<(), String> {
-                    // declared before `vol` so `vol` drops first (its Drop waits out pending reads)
-                    let mut bufs: Vec<Option<AlignedBuf>> = (0..qd.clamp(1, 64)).map(|_| None).collect();
-                    let mut vol = crate::sys::AsyncVolume::open(letter, qd, cached)?;
-                    let depth = vol.depth();
-                    let mut slot_chunk = vec![0usize; depth];
-                    let mut busy: Vec<usize> = Vec::with_capacity(depth);
-                    let mut next_chunk = 0usize;
-                    let start = |s: usize, i: usize, vol: &mut crate::sys::AsyncVolume, bufs: &mut Vec<Option<AlignedBuf>>| -> Result<(), String> {
-                        let (off, _, take) = chunks[i];
-                        let mut b = pool.lock().unwrap().pop().unwrap_or_else(|| AlignedBuf::new(buf_cap));
-                        b.len = take.div_ceil(bps).saturating_mul(bps) as usize; // sector-aligned length
-                        let p = b.as_mut_ptr();
-                        unsafe { vol.start(s, p, b.len, off)? };
-                        bufs[s] = Some(b);
-                        Ok(())
-                    };
-                    for sl in 0..depth {
-                        if next_chunk < chunks.len() {
-                            start(sl, next_chunk, &mut vol, &mut bufs)?;
-                            slot_chunk[sl] = next_chunk;
-                            busy.push(sl);
-                            next_chunk += 1;
-                        }
-                    }
-                    while !busy.is_empty() {
-                        let (sl, got) = vol.wait(&busy)?;
-                        busy.retain(|&x| x != sl);
-                        let i = slot_chunk[sl];
-                        let take = chunks[i].2 as usize;
-                        let mut b = bufs[sl].take().ok_or("internal: empty slot")?;
-                        if got < take {
-                            return Err(format!("short read ({got} of {take} bytes)"));
-                        }
-                        b.len = take;
-                        if tx.send(Ok((i, b))).is_err() {
-                            return Ok(());
-                        }
-                        if next_chunk < chunks.len() {
-                            start(sl, next_chunk, &mut vol, &mut bufs)?;
-                            slot_chunk[sl] = next_chunk;
-                            busy.push(sl);
-                            next_chunk += 1;
-                        }
-                    }
-                    Ok(())
-                })();
-                if let Err(e) = res {
-                    let _ = tx.send(Err(e));
-                }
-            });
-        }
-        for _ in 0..if ovl { 0 } else { readers } {
-            let (tx, chunks, next, pool) = (tx.clone(), &chunks, &next, &pool);
-            s.spawn(move || {
-                use std::os::windows::fs::OpenOptionsExt;
-                const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
-                let f = match std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(format!(r"\\.\{letter}:")) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = tx.send(Err(format!("open volume: {e}")));
-                        return;
-                    }
-                };
-                loop {
-                    let i = next.fetch_add(1, Relaxed);
-                    let Some(&(off, _, take)) = chunks.get(i) else { return };
-                    let mut buf = pool.lock().unwrap().pop().unwrap_or_else(|| AlignedBuf::new(buf_cap));
-                    // uncached reads need sector-aligned offset, length and buffer address
-                    buf.len = take.div_ceil(bps).saturating_mul(bps) as usize;
-                    if let Err(e) = read_at(&f, &mut buf, off) {
-                        let _ = tx.send(Err(e));
-                        return;
-                    }
-                    buf.len = take as usize;
-                    if tx.send(Ok((i, buf))).is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-        drop(tx);
-        // allocate the ~250 MB node table while the first reads are in flight
-        nodes = (0..n).into_par_iter().map(|_| Node::empty()).collect();
-        crate::prof("mft nodes allocated", t0.elapsed());
-        let mut slices: Vec<Option<&mut [Node]>> = Vec::with_capacity(chunks.len());
-        let mut rest: &mut [Node] = &mut nodes;
-        for &(_, _, take) in &chunks {
-            let r = std::mem::take(&mut rest);
-            let k = ((take / rec_size as u64) as usize).min(r.len());
-            let (a, b) = r.split_at_mut(k);
-            slices.push(Some(a));
-            rest = b;
-        }
-        rayon::scope(|rs| {
-            for msg in rx {
-                let (i, mut buf) = match msg {
-                    Ok(m) => m,
-                    Err(e) => {
-                        err = Some(e);
-                        break;
-                    }
-                };
-                let Some(slice) = slices[i].take() else { continue };
-                let (ext, pool) = (&ext, &pool);
-                rs.spawn(move |_| {
-                    let mut local_ext = Vec::new();
-                    for (nd, rec) in slice.iter_mut().zip(buf.chunks_exact_mut(rec_size)) {
-                        if no_parse {
-                            break;
-                        }
-                        let Some(p) = parse(rec) else { continue };
-                        if p.base != NONE {
-                            local_ext.push(p);
-                            continue;
-                        }
-                        nd.is_dir = p.is_dir;
-                        nd.mtime = p.mtime;
-                        nd.attrs = p.attrs;
-                        if let Some((s, a)) = p.data {
-                            nd.size = s;
-                            nd.alloc = a;
-                        }
-                        if let Some((parent, name)) = p.name {
-                            nd.parent = parent;
-                            nd.name = name;
-                        }
-                    }
-                    if !local_ext.is_empty() {
-                        ext.lock().unwrap().append(&mut local_ext);
-                    }
-                    prog.done.fetch_add(slice.len() as u64, Relaxed);
-                    pool.lock().unwrap().push(buf);
-                });
-            }
+    let (arena, table) = (Arena::new(), ExtTable::default());
+    let opened = std::sync::OnceLock::<Volume>::new();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (nodes, fresh) = std::thread::scope(|s| {
+        let fresh = s.spawn(|| {
+            let mut live = Live::open(letter)?; // dauert, deshalb gleichzeitig mit dem Laufwerk
+            prof("  Journal offen", t0.elapsed());
+            rx.into_iter().next();
+            let v = opened.get().ok_or("Laufwerk nicht offen")?;
+            let ups = live.pull(v, &arena, &table)?;
+            prof(&format!("  Journal: {} Einträge aktuell geholt", ups.len()), t0.elapsed());
+            Ok::<_, String>((live, ups))
         });
+        let nodes = (|| {
+            let v = Volume::open(letter)?;
+            prof("Laufwerk offen", t0.elapsed());
+            let v = opened.get_or_init(|| v);
+            drop(tx);
+            let lay = Layout::read(v)?;
+            read_all(v, &lay, &arena, &table, prog, t0)
+        })();
+        (nodes, fresh.join().unwrap_or(Err("abgestürzt".into())))
     });
-    if let Some(e) = err {
-        return Err(e);
-    }
-    crate::prof("mft read+parse", t0.elapsed());
-    let ext = ext.into_inner().unwrap();
-    // extension records: sizes / names that didn't fit in the base record
-    for p in ext {
-        let Some(b) = nodes.get_mut(p.base as usize) else { continue };
-        if let Some((s, a)) = p.data {
-            b.size = s;
-            b.alloc = a;
+    let mut nodes = nodes?;
+    let v = opened.get().ok_or("Laufwerk nicht offen")?;
+    let mut note = "";
+    match fresh.and_then(|(mut live, ups)| {
+        live::apply(&mut nodes, ups);
+        live.pull(v, &arena, &table) // was sich während des Lesens geändert hat
+    }) {
+        Ok(ups) => {
+            prof(&format!("{} Änderungen während des Scans", ups.len()), t0.elapsed());
+            live::apply(&mut nodes, ups);
         }
-        if let Some((parent, name)) = p.name {
-            if b.name.is_empty() {
-                b.parent = parent;
-                b.name = name;
-            }
+        Err(e) => {
+            prof(&format!("ohne Journal: {e}"), t0.elapsed());
+            note = ", ohne Journal";
         }
     }
-    let root = nodes.get_mut(ROOT as usize).ok_or("no root record")?;
-    if !root.is_dir {
-        return Err("root record is not a directory".into());
+    if !nodes.get(ROOT as usize).is_some_and(Node::is_dir) {
+        return Err("kein Wurzelordner in der MFT".into());
     }
-    root.parent = ROOT;
-    root.name = root_path.to_string_lossy().into();
-    crate::prof("mft ext records", t0.elapsed());
-    Ok(finish(nodes, ROOT, root_path.to_path_buf(), 0, "MFT".into(), t0))
+    let mut t = Tree::new(nodes, arena, table, ROOT, root_path.to_path_buf());
+    t.finish();
+    t.method = format!("MFT über {}{note}", v.way);
+    t.secs = t0.elapsed().as_secs_f64();
+    prof("Baum fertig", t0.elapsed());
+    Ok(t)
+}
+
+/// Eine MFT-Kopie auswerten (Entwicklung).
+pub fn scan_image(path: &Path, prog: &Progress) -> Result<Tree, String> {
+    let t0 = Instant::now();
+    let v = Volume::image(path)?;
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    let lay = Layout { segs: vec![(0, size)], records: (size / 1024) as usize, bitmap: Vec::new() };
+    let (arena, table) = (Arena::new(), ExtTable::default());
+    let nodes = read_all(&v, &lay, &arena, &table, prog, t0)?;
+    let mut t = Tree::new(nodes, arena, table, ROOT, "C:\\".into());
+    t.finish();
+    t.method = "MFT-Kopie".into();
+    t.secs = t0.elapsed().as_secs_f64();
+    prof("Baum fertig", t0.elapsed());
+    Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_ueberspringt_leeres_und_trennt_fragmente() {
+        // 2 Fragmente zu 256 KB; Einträge 64..128 (2. Block) und der letzte Block unbenutzt
+        let mut bitmap = vec![0xFFu8; 64];
+        bitmap[8..16].fill(0);
+        bitmap[56..64].fill(0);
+        let l = Layout { segs: vec![(1 << 20, 256 << 10), (8 << 20, 256 << 10)], records: 512, bitmap };
+        let p = l.plan(1024, 128 << 10);
+        let k = 1u64 << 10;
+        assert_eq!(p, vec![
+            (1024 * k, 0, 65536),
+            (1152 * k, 128, 131072),
+            (8192 * k, 256, 131072),
+            (8320 * k, 384, 65536),
+        ]);
+    }
 }
