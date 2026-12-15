@@ -77,7 +77,7 @@ fn fetch(d: &Device, ev: &Event, v: &Volume, id: u32, w: &mut NameWriter, ec: &m
     let Some(rec) = record(d, ev, id as u64, &mut buf) else { return Node::default() };
     let Some(p) = ntfs::parse(rec).filter(|p| p.base == 0) else { return Node::default() };
     let mut name = p.name.map(|(parent, s, l)| (parent as u32, w.push_utf16(&rec[s..s + l])));
-    let (mut size, mut alloc) = (p.size, p.alloc);
+    let (mut size, mut alloc, mut short) = (p.size, p.alloc, p.short);
     let mut more: Vec<u64> = Vec::new();
     for (ty, o, l) in ntfs::attrs(rec).filter(|a| a.0 == 0x20) {
         debug_assert_eq!(ty, 0x20);
@@ -99,20 +99,21 @@ fn fetch(d: &Device, ev: &Event, v: &Volume, id: u32, w: &mut NameWriter, ec: &m
         let Some(q) = ntfs::parse(x).filter(|q| q.base == id as u64) else { continue };
         size = q.size.or(size);
         alloc += q.alloc;
-        if name.is_none() {
+        if q.name.is_some() && (name.is_none() || short && !q.short) {
+            short = q.short;
             name = q.name.map(|(parent, s, l)| (parent as u32, w.push_utf16(&x[s..s + l])));
         }
     }
     let Some((parent, st)) = name else { return Node::default() };
     Node {
         size: if p.is_dir { 0 } else { size.unwrap_or(0) },
-        alloc,
+        alloc: if id == crate::mft::BAD { 0 } else { alloc },
         parent,
         name: st.at,
         mtime: p.mtime,
         attrs: p.attrs | if p.is_dir { DIR } else { 0 },
         ext: if p.is_dir { 0 } else { ec.id(st) },
-        pad: 0,
+        short: short as u32,
     }
 }
 

@@ -1,0 +1,36 @@
+name: Sicherheit
+
+# Prüft Abhängigkeiten auf bekannte Lücken und sucht nach versehentlich
+# eingecheckten Geheimnissen.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Abhängigkeiten auf Sicherheitslücken prüfen
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          cargo install cargo-audit --locked
+          cargo audit
+
+  secrets:
+    name: Nach Geheimnissen suchen (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

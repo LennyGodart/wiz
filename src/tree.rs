@@ -11,7 +11,7 @@ pub const DIR: u32 = 1 << 31;
 /// So viele größte Dateien merkt sich der Baum.
 pub const BIGGEST: usize = 1000;
 
-/// Nur Zahlen: wird als Rohbytes im Schnappschuss gespeichert. Alles 0 = leerer Platz.
+/// Nur Zahlen. Alles 0 = leerer Platz.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Node {
@@ -27,7 +27,8 @@ pub struct Node {
     pub attrs: u32,
     /// Index in `Tree::exts` (nur Dateien)
     pub ext: u32,
-    pub pad: u32,
+    /// 1 = Name ist nur der DOS-Kurzname
+    pub short: u32,
 }
 
 impl Node {
@@ -59,7 +60,18 @@ pub struct ExtStat {
     pub files: u64,
 }
 
+/// Wonach sortiert und gezeichnet wird.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Metric {
+    /// wirklich belegter Platz auf der Platte
+    #[default]
+    Alloc,
+    /// Größe des Inhalts (kann bei komprimierten und Cloud-Dateien viel größer sein)
+    Size,
+}
+
 pub struct Tree {
+    pub metric: Metric,
     pub nodes: Vec<Node>,
     pub arena: Arena,
     pub table: ExtTable,
@@ -113,6 +125,7 @@ fn cut(big: &mut Vec<(u64, u32)>) {
 impl Tree {
     pub fn new(nodes: Vec<Node>, arena: Arena, table: ExtTable, root: u32, root_path: PathBuf) -> Self {
         Tree {
+            metric: Metric::default(),
             nodes,
             arena,
             table,
@@ -148,6 +161,10 @@ impl Tree {
     }
     pub fn alloc(&self, i: u32) -> u64 {
         self.dir(i).map_or_else(|| self.nodes[i as usize].alloc, |d| d.alloc)
+    }
+    /// Wert im gewählten Maßstab.
+    pub fn weight(&self, i: u32) -> u64 {
+        if self.metric == Metric::Alloc { self.alloc(i) } else { self.size(i) }
     }
     pub fn mtime(&self, i: u32) -> u32 {
         self.dir(i).map_or_else(|| self.nodes[i as usize].mtime, |d| d.mtime)
@@ -195,6 +212,7 @@ impl Tree {
         const CH: usize = 1 << 15;
         let t0 = std::time::Instant::now();
         let root = self.root;
+        let by_alloc = self.metric == Metric::Alloc;
         let n = self.nodes.len();
         let nodes = &self.nodes[..];
 
@@ -313,8 +331,9 @@ impl Tree {
                         e.1 = e.1.wrapping_add(x.alloc);
                         e.2 += 1;
                     }
-                    if x.size >= floor {
-                        p.big.push((x.size, i));
+                    let w = if by_alloc { x.alloc } else { x.size };
+                    if w >= floor {
+                        p.big.push((w, i));
                         if p.big.len() == BIGGEST * 4 {
                             cut(&mut p.big);
                             floor = p.big.iter().map(|b| b.0).min().unwrap_or(0);
@@ -376,7 +395,12 @@ impl Tree {
                     continue;
                 }
                 let Some(&d) = dir_ix.get(x.parent as usize).filter(|&&d| d != NONE) else { continue };
-                let size = if x.is_dir() { dirs[dir_ix[i as usize] as usize].size } else { x.size };
+                let size = match (x.is_dir(), by_alloc) {
+                    (true, true) => dirs[dir_ix[i as usize] as usize].alloc,
+                    (true, false) => dirs[dir_ix[i as usize] as usize].size,
+                    (false, true) => x.alloc,
+                    (false, false) => x.size,
+                };
                 let slot = dirs[d as usize].kid_start + acc[d as usize].kids.fetch_add(1, Relaxed);
                 unsafe { kp.at(slot as usize).write((size, i)) };
             }
@@ -422,8 +446,9 @@ impl Tree {
 
     fn sort_exts(&mut self) {
         let e = &self.exts;
+        let key = |i: u32| if self.metric == Metric::Alloc { e[i as usize].alloc } else { e[i as usize].size };
         let mut o: Vec<u32> = (0..e.len() as u32).filter(|&i| e[i as usize].files > 0).collect();
-        o.sort_unstable_by(|&a, &b| e[b as usize].size.cmp(&e[a as usize].size).then(a.cmp(&b)));
+        o.sort_unstable_by(|&a, &b| key(b).cmp(&key(a)).then(a.cmp(&b)));
         self.ext_order = o;
     }
 
@@ -494,7 +519,7 @@ mod tests {
             let (mut w, mut c) = (NameWriter::new(&arena), ExtCache::new(&table, &arena));
             for &(id, parent, name, dir, size) in list {
                 let s = w.push_str(name);
-                nodes[id as usize] = Node { size, alloc: size * 2, parent, name: s.at, mtime: id, attrs: if dir { DIR } else { 0 }, ext: if dir { 0 } else { c.id(s) }, pad: 0 };
+                nodes[id as usize] = Node { size, alloc: size * 2, parent, name: s.at, mtime: id, attrs: if dir { DIR } else { 0 }, ext: if dir { 0 } else { c.id(s) }, short: 0 };
             }
         }
         let mut t = Tree::new(nodes, arena, table, 5, "C:\\".into());

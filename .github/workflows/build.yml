@@ -1,0 +1,40 @@
+name: Build
+
+# Baut die Programme und legt sie als Download (Artifact) bereit.
+# Ein Tag v<Version> erzeugt zusätzlich ein GitHub-Release mit dem Text aus
+# .github/release-notes/<Version>.md.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Windows-Programm bauen
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wiz-windows-x86_64
+          path: |
+            target/release/wizgui.exe
+            target/release/wiz.exe
+          if-no-files-found: error
+      - name: GitHub-Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" target/release/wizgui.exe target/release/wiz.exe \
+            --title "wiz $version" --notes-file ".github/release-notes/$version.md"

@@ -8,7 +8,7 @@ pub mod sys;
 pub mod tree;
 pub mod walk;
 
-pub use tree::{Node, Tree, NONE};
+pub use tree::{Metric, Node, Tree, NONE};
 
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -118,12 +118,12 @@ fn print_tree(out: &mut String, t: &Tree, id: u32, indent: &str, depth: usize, k
     if depth == 0 {
         return;
     }
-    let (total, kids) = (t.size(id), t.kids(id));
+    let (total, kids) = (t.weight(id), t.kids(id));
     for &c in kids.iter().take(k) {
-        let pct = if total == 0 { 0.0 } else { t.size(c) as f64 * 100.0 / total as f64 };
+        let pct = if total == 0 { 0.0 } else { t.weight(c) as f64 * 100.0 / total as f64 };
         let bar = "#".repeat((pct / 5.0).round() as usize);
         let slash = if t.is_dir(c) { "\\" } else { "" };
-        let _ = writeln!(out, "{indent}{:>10} {pct:5.1}% {bar:<20} {}{slash}", human(t.size(c)), t.name(c));
+        let _ = writeln!(out, "{indent}{:>10} {pct:5.1}% {bar:<20} {}{slash}", human(t.weight(c)), t.name(c));
         print_tree(out, t, c, &format!("{indent}  "), depth - 1, k);
     }
     if kids.len() > k {
@@ -135,12 +135,12 @@ fn print_tree(out: &mut String, t: &Tree, id: u32, indent: &str, depth: usize, k
 pub fn report(t: &Tree, depth: usize, k: usize, nfiles: usize) -> String {
     let mut out = String::new();
     let r = t.dir(t.root).copied().unwrap_or_default();
-    let _ = writeln!(out, "{}  {}  {} Dateien  {} Ordner  {:.3} s  {}  ({} nicht lesbar)\n", t.root_path.display(), human(r.size), r.files, r.folders, t.secs, t.method, t.errors);
+    let _ = writeln!(out, "{}  {} belegt  {} Dateien  {} Ordner  {:.3} s  {}  ({} nicht lesbar)\n", t.root_path.display(), human(r.alloc), r.files, r.folders, t.secs, t.method, t.errors);
     print_tree(&mut out, t, t.root, "", depth, k);
     if nfiles > 0 {
         let _ = writeln!(out, "\nGrößte Dateien:");
         for &i in t.biggest.iter().take(nfiles) {
-            let _ = writeln!(out, "{:>10}  {}", human(t.size(i)), t.path_of(i).display());
+            let _ = writeln!(out, "{:>10}  {}", human(t.weight(i)), t.path_of(i).display());
         }
     }
     out
@@ -168,6 +168,9 @@ mod tests {
         let a = t.kids(t.root)[0];
         assert_eq!((t.name(a), t.size(a)), ("a", 2030));
         assert!(t.path_of(a).ends_with("a"));
+        let mut t = t;
+        t.metric = Metric::Size;
+        t.finish();
         assert_eq!(t.biggest.iter().map(|&i| t.size(i)).collect::<Vec<_>>(), vec![2000, 100, 30, 0]);
         assert_eq!(t.exts[t.ext_order[0] as usize].name, "bin");
         assert_eq!(human(1536), "1.5 KB");

@@ -136,6 +136,8 @@ pub struct Parsed {
     pub is_dir: bool,
     /// (Elternordner, Anfang, Bytes) des Namens im Eintrag
     pub name: Option<(u64, usize, usize)>,
+    /// Name ist nur der DOS-Kurzname (PROGRA~1); der richtige steht in einer Fortsetzung
+    pub short: bool,
     pub size: Option<u64>,
     pub alloc: u64,
     pub mtime: u32,
@@ -196,8 +198,8 @@ pub fn parse(rec: &[u8]) -> Option<Parsed> {
             _ => {}
         }
     }
-    if p.base == 0 {
-        p.name = p.name.or(dos);
+    if p.name.is_none() {
+        (p.name, p.short) = (dos, dos.is_some());
     }
     Some(p)
 }
@@ -259,6 +261,42 @@ mod tests {
                 attr_runs(&r, o, l);
             }
         }
+    }
+
+    /// Eintrag nur mit Kurznamen: als solcher markiert; mit beiden Namen gewinnt der lange.
+    #[test]
+    fn kurzname() {
+        let name = |kind: u8, text: &str| {
+            let mut v = vec![0u8; 0x42];
+            v[0] = 5;
+            v[0x40] = text.len() as u8;
+            v[0x41] = kind;
+            v.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            let len = (0x18 + v.len()).next_multiple_of(8);
+            let mut a = vec![0u8; len];
+            a[0] = 0x30;
+            a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+            a[0x10..0x14].copy_from_slice(&(v.len() as u32).to_le_bytes());
+            a[0x14] = 0x18;
+            a[0x18..0x18 + v.len()].copy_from_slice(&v);
+            a
+        };
+        let rec = |names: &[Vec<u8>]| {
+            let mut r = vec![0u8; 0x38];
+            r[0x14] = 0x38;
+            r[0x16] = 1;
+            names.iter().for_each(|n| r.extend(n));
+            r.extend([0xFF; 4]);
+            r.resize(1024, 0);
+            r
+        };
+        let (dos, lang) = (name(2, "ACMIGR~1.DLL"), name(1, "acmigration.dll"));
+        let p = parse(&rec(&[dos.clone()])).unwrap();
+        assert!(p.short && p.name.is_some());
+        let r = rec(&[dos, lang]);
+        let p = parse(&r).unwrap();
+        let (parent, s, l) = p.name.unwrap();
+        assert!(!p.short && parent == 5 && r[s] == b'a' && l == 30);
     }
 
     #[test]

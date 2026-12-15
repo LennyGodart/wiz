@@ -1,0 +1,273 @@
+//! Die Karte: jede Datei ein Grundstück, Fläche = Platzbedarf, Ordner liegen ineinander.
+use crate::theme::{bytes, Theme, KINDS};
+use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect};
+use wiz::Tree;
+
+/// Höhe der Namenszeile eines Ordners in Punkten.
+const HEAD: f32 = 18.0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Focus {
+    All,
+    Kind(u8),
+    Ext(u32),
+}
+
+pub struct Label {
+    /// in Pixeln der Karte
+    pub area: Rect,
+    pub name: String,
+    pub size: String,
+    pub dir: bool,
+    pub ink: Color32,
+}
+
+/// Alles, wovon das Bild abhängt. Ändert sich etwas, wird neu gezeichnet.
+#[derive(Clone, PartialEq)]
+pub struct Key {
+    pub root: u32,
+    pub px: [usize; 2],
+    pub focus: Focus,
+    pub dark: bool,
+    pub version: u64,
+}
+
+pub struct Map {
+    pub key: Key,
+    pub tex: egui::TextureHandle,
+    /// Eltern stehen vor ihren Kindern
+    pub hits: Vec<(Rect, u32)>,
+    pub labels: Vec<Label>,
+}
+
+impl Map {
+    /// Oberstes Element unter einem Punkt (in Kartenpixeln).
+    pub fn at(&self, p: Pos2) -> Option<u32> {
+        self.hits.iter().rev().find(|h| h.0.contains(p)).map(|h| h.1)
+    }
+    pub fn area(&self, id: u32) -> Option<Rect> {
+        self.hits.iter().find(|h| h.1 == id).map(|h| h.0)
+    }
+}
+
+struct Canvas {
+    w: usize,
+    h: usize,
+    px: Vec<Color32>,
+}
+
+impl Canvas {
+    fn fill(&mut self, r: Rect, c: Color32) {
+        let clamp = |v: f32, m: usize| (v.round().max(0.0) as usize).min(m);
+        let (x0, x1) = (clamp(r.min.x, self.w), clamp(r.max.x, self.w));
+        let (y0, y1) = (clamp(r.min.y, self.h), clamp(r.max.y, self.h));
+        // auch schmale Streifen bekommen mindestens ein Pixel
+        let (x1, y1) = (x1.max((x0 + 1).min(self.w)), y1.max((y0 + 1).min(self.h)));
+        for y in y0..y1 {
+            self.px[y * self.w + x0..y * self.w + x1].fill(c);
+        }
+    }
+}
+
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// Dunkle oder helle Schrift, je nachdem was auf der Fläche besser lesbar ist.
+fn ink_on(c: Color32) -> Color32 {
+    let lin = |v: u8| (v as f32 / 255.0).powf(2.2);
+    let l = 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
+    if (l + 0.05) / 0.055 > 1.05 / (l + 0.05) { Color32::from_rgb(12, 16, 13) } else { Color32::WHITE }
+}
+
+struct Draw<'a> {
+    t: &'a Tree,
+    kinds: &'a [u8],
+    th: Theme,
+    focus: Focus,
+    scale: f32,
+    cv: Canvas,
+    hits: Vec<(Rect, u32)>,
+    labels: Vec<Label>,
+}
+
+impl Draw<'_> {
+    fn file_color(&self, id: u32) -> Color32 {
+        let n = &self.t.nodes[id as usize];
+        let k = self.kinds.get(n.ext as usize).copied().unwrap_or(crate::theme::OTHER);
+        let on = match self.focus {
+            Focus::All => true,
+            Focus::Kind(x) => x == k,
+            Focus::Ext(e) => e == n.ext,
+        };
+        let c = KINDS[k as usize].1;
+        if !on {
+            return mix(self.th.back, c, 0.10);
+        }
+        // Nachbarordner leicht unterschiedlich hell, damit Grenzen auch ohne Linie sichtbar sind
+        let h = (n.parent.wrapping_mul(0x9E37_79B1) >> 24) as f32 / 255.0;
+        mix(c, if self.th.dark { Color32::BLACK } else { Color32::WHITE }, h * 0.20)
+    }
+
+    /// Farbe eines Bereichs, der zu klein für Einzelheiten ist: die seiner größten Datei.
+    fn dominant(&self, mut id: u32) -> Color32 {
+        for _ in 0..256 {
+            if !self.t.is_dir(id) {
+                return self.file_color(id);
+            }
+            match self.t.kids(id).first() {
+                Some(&k) => id = k,
+                None => break,
+            }
+        }
+        mix(self.th.back, KINDS[8].1, 0.5)
+    }
+
+    fn node(&mut self, id: u32, r: Rect, depth: u32) {
+        self.hits.push((r, id));
+        let (w, h, s) = (r.width(), r.height(), self.scale);
+        // ein Pixel Abstand zum Nachbarn, aber nur wenn danach noch etwas übrig bleibt
+        let gap = if w > 4.0 && h > 4.0 { 1.0 } else { 0.0 };
+        let tile = Rect::from_min_max(r.min, r.max - vec2(gap, gap));
+        if !self.t.is_dir(id) {
+            let c = self.file_color(id);
+            self.cv.fill(tile, c);
+            if w > 64.0 * s && h > 20.0 * s {
+                self.labels.push(Label { area: tile, name: self.t.name(id).to_owned(), size: bytes(self.t.weight(id)), dir: false, ink: ink_on(c) });
+            }
+            return;
+        }
+        let total = self.t.weight(id) as f64;
+        if w < 5.0 || h < 5.0 || total == 0.0 {
+            let c = self.dominant(id);
+            self.cv.fill(tile, c);
+            return;
+        }
+        // Ordnerfläche: je tiefer, desto näher an der Linienfarbe
+        let ground = mix(self.th.back, self.th.line, (0.35 + depth as f32 * 0.18).min(1.0));
+        self.cv.fill(tile, ground);
+        let head = w > 72.0 * s && h > 52.0 * s;
+        if head && depth > 0 {
+            self.labels.push(Label {
+                area: Rect::from_min_size(tile.min, vec2(tile.width(), HEAD * s)),
+                name: self.t.name(id).to_owned(),
+                size: bytes(total as u64),
+                dir: true,
+                ink: self.th.text,
+            });
+        }
+        let pad = if w > 24.0 * s && h > 24.0 * s && depth > 0 { (2.0 * s).round() } else { 0.0 };
+        let top = if head && depth > 0 { (HEAD * s).round() } else { pad };
+        let inner = Rect::from_min_max(tile.min + vec2(pad, top), tile.max - vec2(pad, pad));
+        if inner.width() < 1.0 || inner.height() < 1.0 {
+            return;
+        }
+        // Kinder sind nach Größe sortiert: ab der ersten zu kleinen den Rest zusammenfassen
+        let per = (inner.width() * inner.height()) as f64 / total;
+        let (mut items, mut left, mut rest) = (Vec::new(), total, None);
+        for &k in self.t.kids(id) {
+            let x = self.t.weight(k) as f64;
+            if x * per < 2.0 {
+                rest = Some(k);
+                break;
+            }
+            items.push((k, x));
+            left -= x;
+        }
+        if let Some(k) = rest.filter(|_| left * per >= 1.0) {
+            items.push((wiz::NONE, left));
+            let at = items.iter().position(|i| i.1 < left).unwrap_or(items.len() - 1);
+            let last = items.len() - 1;
+            items[at..=last].rotate_right(1);
+            let c = mix(self.dominant(k), ground, 0.35);
+            for (k, r) in squarify(&items, inner) {
+                if k == wiz::NONE { self.cv.fill(r, c) } else { self.node(k, r, depth + 1) }
+            }
+            return;
+        }
+        for (k, r) in squarify(&items, inner) {
+            self.node(k, r, depth + 1);
+        }
+    }
+}
+
+/// Aufteilung in möglichst quadratische Flächen. `items` absteigend sortiert.
+/// Kanten liegen auf ganzen Pixeln, damit nichts verschwimmt.
+fn squarify(items: &[(u32, f64)], area: Rect) -> Vec<(u32, Rect)> {
+    let mut out = Vec::with_capacity(items.len());
+    let (mut x, mut y, mut w, mut h) = (area.min.x as f64, area.min.y as f64, area.width() as f64, area.height() as f64);
+    let mut left: f64 = items.iter().map(|i| i.1).sum();
+    let mut i = 0;
+    while i < items.len() && w > 0.0 && h > 0.0 && left > 0.0 {
+        let per = w * h / left;
+        let side = w.min(h);
+        let worst = |sum: f64, max: f64, min: f64| {
+            let (s, m) = (sum * per, side * side);
+            (m * max * per / (s * s)).max(s * s / (m * min * per))
+        };
+        let (mut j, mut sum) = (i + 1, items[i].1);
+        let mut best = worst(sum, items[i].1, items[i].1);
+        while j < items.len() {
+            let s = sum + items[j].1;
+            let v = worst(s, items[i].1, items[j].1);
+            if v > best {
+                break;
+            }
+            (best, sum) = (v, s);
+            j += 1;
+        }
+        let thick = if j == items.len() { if w >= h { w } else { h } } else { sum * per / side };
+        let mut at = 0.0;
+        for &(id, v) in &items[i..j] {
+            let (a, b) = (at / sum * side, (at + v) / sum * side);
+            at += v;
+            let (x0, y0, x1, y1) = if w >= h { (x, y + a, x + thick, y + b) } else { (x + a, y, x + b, y + thick) };
+            out.push((id, Rect::from_min_max(pos2(x0.round() as f32, y0.round() as f32), pos2(x1.round() as f32, y1.round() as f32))));
+        }
+        if w >= h {
+            x += thick;
+            w -= thick;
+        } else {
+            y += thick;
+            h -= thick;
+        }
+        left -= sum;
+        i = j;
+    }
+    out
+}
+
+pub fn build(ctx: &egui::Context, t: &Tree, kinds: &[u8], th: Theme, key: Key, scale: f32) -> Map {
+    let [w, h] = key.px;
+    let mut d = Draw { t, kinds, th, focus: key.focus, scale, cv: Canvas { w, h, px: vec![th.back; w * h] }, hits: Vec::new(), labels: Vec::new() };
+    d.node(key.root, Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32)), 0);
+    let Draw { cv, hits, labels, .. } = d;
+    let img = egui::ColorImage::new([w, h], cv.px);
+    let tex = ctx.load_texture("karte", img, egui::TextureOptions::LINEAR);
+    Map { key, tex, hits, labels }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flaechen_stimmen_und_ueberlappen_nicht() {
+        let items: Vec<(u32, f64)> = [600.0, 300.0, 200.0, 100.0, 50.0, 30.0, 20.0].iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+        let area = Rect::from_min_size(pos2(10.0, 20.0), vec2(800.0, 500.0));
+        let r = squarify(&items, area);
+        assert_eq!(r.len(), items.len());
+        let total: f32 = r.iter().map(|x| x.1.area()).sum();
+        assert!((total - area.area()).abs() < 1.0, "{total}");
+        for (i, a) in r.iter().enumerate() {
+            assert!(area.contains_rect(a.1));
+            let want = items[i].1 / 1300.0 * 400_000.0;
+            assert!((a.1.area() as f64 / want - 1.0).abs() < 0.06, "{i}: {} statt {want}", a.1.area());
+            for b in &r[i + 1..] {
+                let x = a.1.intersect(b.1);
+                assert!(x.width() <= 0.0 || x.height() <= 0.0);
+            }
+        }
+    }
+}

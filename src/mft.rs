@@ -16,6 +16,8 @@ use std::time::Instant;
 
 /// Nummer des Wurzelordners in jeder MFT.
 pub const ROOT: u32 = 5;
+/// $BadClus: Platzhalter für defekte Sektoren, behauptet so groß zu sein wie die ganze Platte.
+pub const BAD: u32 = 8;
 /// Kleinste Einheit beim Überspringen unbenutzter Bereiche.
 const GRAIN: u64 = 64 << 10;
 
@@ -67,21 +69,33 @@ impl Volume {
         Ok(Volume { dev, geo: Geometry { cluster: 4096, record: 1024, mft_lcn: 0, serial: 0, sector: 512 }, way: "Datei" })
     }
 
-    /// Datenläufe von der Platte holen.
+    /// Datenläufe von der Platte holen, mehrere gleichzeitig.
     pub fn read_runs(&self, runs: &[(u64, u64)], size: usize) -> Result<Vec<u8>, String> {
-        let mut out = Vec::with_capacity(size);
+        const PART: usize = 256 << 10;
+        let mut out = vec![0u8; size];
+        let mut jobs = Vec::new(); // (Position, Ziel, Länge)
+        let mut at = 0;
         for &(lcn, n) in runs {
-            let want = ((n * self.geo.cluster) as usize).min(size - out.len());
-            if want == 0 {
-                break;
+            let want = (n.saturating_mul(self.geo.cluster)).min((size - at) as u64) as usize;
+            if lcn != u64::MAX {
+                jobs.extend((0..want).step_by(PART).map(|p| (lcn * self.geo.cluster + p as u64, at + p, PART.min(want - p))));
             }
-            if lcn == u64::MAX {
-                out.resize(out.len() + want, 0);
-            } else {
-                out.extend_from_slice(&self.dev.read(lcn * self.geo.cluster, want)?);
-            }
+            at += want;
         }
-        Ok(out)
+        let mut lane = Lane::new(&self.dev, jobs.len().clamp(1, 16), PART)?;
+        let mut next = 0;
+        loop {
+            while lane.has_room() && next < jobs.len() {
+                lane.start(jobs[next].0, jobs[next].2.next_multiple_of(4096), next)?;
+                next += 1;
+            }
+            let Some((i, got, buf)) = lane.finish()? else { return Ok(out) };
+            let (_, to, len) = jobs[i];
+            if got < len {
+                return Err("zu wenig gelesen".into());
+            }
+            out[to..to + len].copy_from_slice(&buf[..len]);
+        }
     }
 }
 
@@ -233,6 +247,7 @@ struct Rest {
     rec: u32,
     base: u32,
     name: Option<(u32, u32, u32)>, // (Eltern, Name, Endung)
+    short: bool,
     size: Option<u64>,
     alloc: u64,
 }
@@ -277,19 +292,19 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
                 });
                 let id = first + j as u32;
                 if p.base != 0 {
-                    rest.push(Rest { rec: id, base: p.base as u32, name, size: p.size, alloc: p.alloc });
+                    rest.push(Rest { rec: id, base: p.base as u32, name, short: p.short, size: p.size, alloc: p.alloc });
                     continue;
                 }
                 let (parent, name, ext) = name.unwrap_or_default();
                 let node = Node {
                     size: if p.is_dir { 0 } else { p.size.unwrap_or(0) },
-                    alloc: p.alloc,
+                    alloc: if id == BAD { 0 } else { p.alloc },
                     parent,
                     name,
                     mtime: p.mtime,
                     attrs: p.attrs | if p.is_dir { DIR } else { 0 },
                     ext,
-                    pad: 0,
+                    short: p.short as u32,
                 };
                 // jeder Auftrag deckt eigene Einträge ab, also schreibt hier nur ein Thread
                 unsafe { out.at(id as usize).write(node) };
@@ -322,8 +337,9 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
         if let Some(s) = r.size.filter(|_| !n.is_dir()) {
             n.size = s;
         }
-        if let (0, Some((parent, name, ext))) = (n.name, r.name) {
-            (n.parent, n.name, n.ext) = (parent, name, ext);
+        if let Some((parent, name, ext)) = r.name.filter(|_| n.name == 0 || n.short == 1 && !r.short) {
+            (n.parent, n.name, n.short) = (parent, name, r.short as u32);
+            n.ext = if n.is_dir() { 0 } else { ext };
         }
     }
     prof("Fortsetzungen", t0.elapsed());

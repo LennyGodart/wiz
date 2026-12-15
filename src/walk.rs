@@ -53,7 +53,7 @@ fn folder(path: &str, prog: &Progress, errors: &AtomicU64, arena: &Arena, table:
             dirs.push((items.len(), name.to_string()));
         }
         let (size, alloc, ext) = if dir { (0, 0, 0) } else { (size, alloc, ec.id(st)) };
-        items.push(Node { size, alloc, parent: 0, name: st.at, mtime: ntfs::unix(mtime), attrs: attrs & !DIR | if dir { DIR } else { 0 }, ext, pad: 0 });
+        items.push(Node { size, alloc, parent: 0, name: st.at, mtime: ntfs::unix(mtime), attrs: attrs & !DIR | if dir { DIR } else { 0 }, ext, short: 0 });
     });
     let (p, e) = w.position();
     SPOT.set((key, p, e));

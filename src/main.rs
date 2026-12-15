@@ -1,9 +1,14 @@
-use wiz::{init_pool, report, scan, Progress};
+use wiz::{human, init_pool, report, scan, Progress};
 
-fn run(path: &str, depth: usize, k: usize, nfiles: usize) -> Result<String, String> {
+fn run(path: &str, depth: usize, k: usize, nfiles: usize, exts: usize) -> Result<String, String> {
     let prog = Progress::default();
     let t = if path.ends_with(".bin") { wiz::mft::scan_image(path.as_ref(), &prog)? } else { scan(path, &prog)? };
-    Ok(report(&t, depth, k, nfiles))
+    let mut out = report(&t, depth, k, nfiles);
+    for &e in t.ext_order.iter().take(exts) {
+        let e = &t.exts[e as usize];
+        out += &format!("{:>10}  {:>9}  .{}\n", human(e.alloc), e.files, e.name);
+    }
+    Ok(out)
 }
 
 /// Minimal MCP server: JSON-RPC 2.0, one message per line on stdin/stdout.
@@ -58,7 +63,7 @@ fn mcp() {
                 } else {
                     match a["path"].as_str() {
                         None => Ok(json!({"content":[{"type":"text","text":"missing 'path'"}],"isError":true})),
-                        Some(p) => Ok(match run(p, n("depth", 2), n("top", 15), n("files", 20)) {
+                        Some(p) => Ok(match run(p, n("depth", 2), n("top", 15), n("files", 20), 0) {
                             Ok(t) => json!({"content":[{"type":"text","text":t}],"isError":false}),
                             Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
                         }),
@@ -136,7 +141,8 @@ fn check(path: &str, count: usize) -> Result<(), String> {
                 if size_bad <= 10 { println!("  Größe: {} wir {} / Windows {}", full.display(), t.size(k), s) }
             } else {
                 same += 1;
-                if al != t.nodes[k as usize].alloc {
+                // Winzige Dateien liegen in der MFT selbst: belegen keinen eigenen Platz, Windows nennt trotzdem ein paar Byte
+                if al != t.nodes[k as usize].alloc && !(t.nodes[k as usize].alloc == 0 && al < 1024) {
                     alloc_bad += 1;
                     if alloc_bad <= 10 { println!("  belegt: {} wir {} / Windows {}", full.display(), t.nodes[k as usize].alloc, al) }
                 }
@@ -157,7 +163,7 @@ fn check(path: &str, count: usize) -> Result<(), String> {
 fn main() {
     init_pool();
     let mut path = String::from(".");
-    let (mut depth, mut k, mut nfiles, mut rounds, mut probes) = (2usize, 15usize, 20usize, 0usize, 0usize);
+    let (mut depth, mut k, mut nfiles, mut rounds, mut probes, mut exts) = (2usize, 15usize, 20usize, 0usize, 0usize, 0usize);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut num = |flag: &str| -> usize {
@@ -170,17 +176,18 @@ fn main() {
             "-d" | "--depth" => depth = num("--depth"),
             "-k" | "--top" => k = num("--top"),
             "-f" | "--files" => nfiles = num("--files"),
+            "--endungen" => exts = num("--endungen"),
             "--pruefen" => probes = num("--pruefen"),
             "--bench" => rounds = num("--bench"),
             "--mcp" => return mcp(),
             "-h" | "--help" => {
-                println!("wiz [PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖSSTE_DATEIEN=20]\n  --bench N   N Durchgänge messen\n  --pruefen N N zufällige Ordner mit Windows vergleichen\n  --mcp       MCP-Server über stdin/stdout");
+                println!("wiz [PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖSSTE_DATEIEN=20]\n  --bench N   N Durchgänge messen\n  --endungen N Endungen nach Platzbedarf\n  --pruefen N N zufällige Ordner mit Windows vergleichen\n  --mcp       MCP-Server über stdin/stdout");
                 return;
             }
             _ => path = a,
         }
     }
-    let res = if probes > 0 { check(&path, probes) } else if rounds > 0 { bench(&path, rounds) } else { run(&path, depth, k, nfiles).map(|t| print!("{t}")) };
+    let res = if probes > 0 { check(&path, probes) } else if rounds > 0 { bench(&path, rounds) } else { run(&path, depth, k, nfiles, exts).map(|t| print!("{t}")) };
     if let Err(e) = res {
         eprintln!("{e}");
         std::process::exit(1);
