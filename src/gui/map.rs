@@ -4,7 +4,7 @@ use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect};
 use wiz::Tree;
 
 /// Höhe der Namenszeile eines Ordners in Punkten.
-const HEAD: f32 = 18.0;
+const HEAD: f32 = 17.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Focus {
@@ -67,6 +67,37 @@ impl Canvas {
             self.px[y * self.w + x0..y * self.w + x1].fill(c);
         }
     }
+
+    /// Kachel mit Licht von oben links: helle und dunkle Kante, dazwischen ein leichter Verlauf.
+    fn tile(&mut self, r: Rect, c: Color32) {
+        self.fill(r, c);
+        let clamp = |v: f32, m: usize| (v.round().max(0.0) as usize).min(m);
+        let (x0, x1, y0, y1) = (clamp(r.min.x, self.w), clamp(r.max.x, self.w), clamp(r.min.y, self.h), clamp(r.max.y, self.h));
+        let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+        if w < 4 || h < 4 {
+            return;
+        }
+        let (hi, lo) = (mix(c, Color32::WHITE, 0.34), mix(c, Color32::BLACK, 0.40));
+        if w > 12 && h > 12 {
+            let ramp: [Color32; 64] = std::array::from_fn(|i| {
+                let t = i as f32 / 63.0;
+                if t < 0.5 { mix(c, Color32::WHITE, (0.5 - t) * 0.22) } else { mix(c, Color32::BLACK, (t - 0.5) * 0.30) }
+            });
+            let (fx, fy) = (32 * 1024 / w, 32 * 1024 / h);
+            for y in 0..h {
+                let row = &mut self.px[(y0 + y) * self.w + x0..][..w];
+                for (x, p) in row.iter_mut().enumerate() {
+                    *p = ramp[((x * fx + y * fy) >> 10).min(63)];
+                }
+            }
+        }
+        for y in y0..y1 {
+            self.px[y * self.w + x0] = hi;
+            self.px[y * self.w + x1 - 1] = lo;
+        }
+        self.px[y0 * self.w + x0..y0 * self.w + x1 - 1].fill(hi);
+        self.px[(y1 - 1) * self.w + x0..(y1 - 1) * self.w + x1].fill(lo);
+    }
 }
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -93,17 +124,24 @@ struct Draw<'a> {
 }
 
 impl Draw<'_> {
+    fn kind(&self, id: u32) -> u8 {
+        self.kinds.get(self.t.nodes[id as usize].ext as usize).copied().unwrap_or(crate::theme::OTHER)
+    }
+
+    fn shown(&self, id: u32) -> bool {
+        match self.focus {
+            Focus::All => true,
+            Focus::Kind(x) => x == self.kind(id),
+            Focus::Ext(e) => e == self.t.nodes[id as usize].ext,
+        }
+    }
+
     fn file_color(&self, id: u32) -> Color32 {
         let n = &self.t.nodes[id as usize];
-        let k = self.kinds.get(n.ext as usize).copied().unwrap_or(crate::theme::OTHER);
-        let on = match self.focus {
-            Focus::All => true,
-            Focus::Kind(x) => x == k,
-            Focus::Ext(e) => e == n.ext,
-        };
-        let c = KINDS[k as usize].1;
-        if !on {
-            return mix(self.th.back, c, 0.10);
+        let c = KINDS[self.kind(id) as usize].1;
+        if !self.shown(id) {
+            // blasser als der Grund, damit die Kacheln trotzdem zu erkennen sind
+            return if self.th.dark { mix(self.th.back, c, 0.10) } else { mix(mix(self.th.back, Color32::WHITE, 0.5), c, 0.10) };
         }
         // Nachbarordner leicht unterschiedlich hell, damit Grenzen auch ohne Linie sichtbar sind
         let h = (n.parent.wrapping_mul(0x9E37_79B1) >> 24) as f32 / 255.0;
@@ -132,7 +170,8 @@ impl Draw<'_> {
         let tile = Rect::from_min_max(r.min, r.max - vec2(gap, gap));
         if !self.t.is_dir(id) {
             let c = self.file_color(id);
-            self.cv.fill(tile, c);
+            // was der Filter ausblendet, bleibt flach
+            if self.shown(id) { self.cv.tile(tile, c) } else { self.cv.fill(tile, c) }
             if w > 64.0 * s && h > 20.0 * s {
                 self.labels.push(Label { area: tile, name: self.t.name(id).to_owned(), size: bytes(self.t.weight(id)), dir: false, ink: ink_on(c) });
             }
@@ -141,7 +180,7 @@ impl Draw<'_> {
         let total = self.t.weight(id) as f64;
         if w < 5.0 || h < 5.0 || total == 0.0 {
             let c = self.dominant(id);
-            self.cv.fill(tile, c);
+            self.cv.tile(tile, c);
             return;
         }
         // Ordnerfläche: je tiefer, desto näher an der Linienfarbe
