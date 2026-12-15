@@ -570,7 +570,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 2.0;
             let now = self.run.as_ref().map(|r| r.path.clone()).or(d.map(|d| d.path.clone())).unwrap_or_default();
             // bei vielen Laufwerken im kleinen Fenster nur die Buchstaben
-            let slim = self.drives.len() as f32 * 64.0 + 560.0 > ui.available_width();
+            let slim = self.drives.len() as f32 * 64.0 + 644.0 > ui.available_width();
             for x in &self.drives {
                 let (r, resp) = ui.allocate_exact_size(vec2(if slim { 32.0 } else { 62.0 }, BUTTON), Sense::click());
                 let here = now.len() <= 3 && now.to_uppercase().starts_with(x.letter);
@@ -590,18 +590,33 @@ impl App {
                 }
             }
             ui.add_space(6.0);
-            let width = (ui.available_width() - 440.0).clamp(90.0, 380.0);
+            let width = (ui.available_width() - 524.0).clamp(72.0, 380.0);
             let r = field(ui, &mut self.input, egui::Id::unique("ziel"), "Ordner oder Server, z. B. NAS", width, 7, 7).on_hover_text("Laufwerk, Ordner oder Server aus Shellport, Enter startet den Scan\nZum Beispiel D:, NAS oder GameServer:/var\nEin Ordner lässt sich auch ins Fenster ziehen");
             if r.lost_focus() && ui.input(|i| i.key_pressed(K::Enter)) {
                 acts.push(Act::Scan(self.input.clone()));
             }
             ui.add_space(4.0);
-            let clock = self.run.as_ref().map(|r| format!("{} s", secs(r.since.elapsed().as_secs_f64())));
-            let scan = Button { icon: ic::RESCAN, ink: Some(th.accent), text: clock.as_deref().unwrap_or("Neu scannen"), hint: "F5 holt alle Änderungen seit dem letzten Scan\nUmschalt+F5 liest die ganze Platte neu", off: busy, min: 116.0, ..Default::default() };
+            let scan = Button { icon: ic::RESCAN, ink: Some(th.accent), text: "Neu scannen", hint: "F5 holt alle Änderungen seit dem letzten Scan\nUmschalt+F5 liest die ganze Platte neu", off: busy, min: 116.0, ..Default::default() };
             if scan.show(ui, &th).clicked() {
                 let target = d.map_or_else(|| self.input.clone(), |d| d.path.clone());
                 acts.push(if ui.input(|i| i.modifiers.shift) { Act::Full(target) } else { Act::Scan(target) });
             }
+            // Stoppuhr: läuft beim Scannen mit und bleibt danach stehen
+            let (r, resp) = ui.allocate_exact_size(vec2(82.0, BUTTON), Sense::hover());
+            sunk(ui, &th, r, th.well);
+            let (t, c) = match (&self.run, d) {
+                (Some(run), _) => (Some(run.since.elapsed().as_secs_f64()), th.accent),
+                (None, d) => (d.map(|d| d.tree.secs), th.text),
+            };
+            let t = t.map_or("–".into(), |t| format!("{} s", secs(t)));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Dauer des Scans: {t}")));
+            right(ui, r.max.x - 8.0, r.center().y, &t, strong(14.0), c);
+            let tip = d.filter(|_| !busy).map_or("So lange läuft der Scan schon".into(), |d| {
+                let t = &d.tree;
+                let all = t.dir(t.root).map_or((0, 0), |r| (r.files as u64, r.folders as u64));
+                format!("So lange hat der letzte Scan gedauert\n{}\n{} Dateien, {} Ordner\n{} nicht lesbar", t.method, num(all.0), num(all.1), num(t.errors))
+            });
+            resp.on_hover_text(tip);
 
             gap(ui, &th);
             let sel = d.and_then(|d| self.sel.filter(|&s| d.tree.exists(s)).map(|s| (&d.tree, s)));
@@ -1209,22 +1224,14 @@ impl App {
             return;
         }
         let t = d.map(|d| &d.tree);
-        // rechts der Scan selbst
-        if let Some(t) = t.filter(|_| self.run.is_none()) {
-            let mut s = format!("Gescannt in {} s", secs(t.secs));
-            if let Some(b) = self.before {
-                let a = t.alloc(t.root);
-                if a.abs_diff(b) >= 1 << 20 {
-                    s += &format!(", {} {}", bytes(a.abs_diff(b)), if a > b { "mehr als vorher" } else { "weniger als vorher" });
-                }
-            }
-            let g = fit(ui, &s, font(13.0), th.soft, 400.0);
+        // rechts, was sich seit dem vorigen Scan getan hat
+        let now = t.filter(|_| self.run.is_none()).map(|t| t.alloc(t.root));
+        if let Some((a, b)) = now.zip(self.before).filter(|(a, b)| a.abs_diff(*b) >= 1 << 20) {
+            let g = fit(ui, &format!("{} {}", bytes(a.abs_diff(b)), if a > b { "mehr als vorher" } else { "weniger als vorher" }), font(13.0), th.soft, 260.0);
             let x0 = end - g.size().x - 14.0;
             let (x, y, _) = cell(ui, x0, end);
             let at = pos2(x, y - g.size().y / 2.0).round();
             ui.painter().galley(at, g, th.soft);
-            let all = t.dir(t.root).map_or((0, 0), |r| (r.files as u64, r.folders as u64));
-            ui.interact(Rect::from_min_max(pos2(x0, r.min.y), r.max), ui.scope_id().with("dauer"), Sense::hover()).on_hover_text(format!("{}\n{} Dateien, {} Ordner\n{} nicht lesbar", t.method, num(all.0), num(all.1), num(t.errors)));
             end = x0.round() - 2.0;
         }
         if let Some((text, bad, _)) = &self.note {
