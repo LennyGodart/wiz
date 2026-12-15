@@ -103,22 +103,30 @@ fn due(list: &[Change], since: u64, open: &mut HashSet<u32>) -> Vec<u32> {
 }
 
 /// Einen Eintrag aus dem Speicher von Windows holen: immer aktuell, auch wenn die Platte noch
-/// hinterherhinkt. None = Eintrag unbenutzt.
-fn record<'b>(d: &Device, ev: &Event, id: u64, buf: &'b mut [u8]) -> Option<&'b [u8]> {
-    let n = d.ioctl(ev, RECORD, &id.to_le_bytes(), buf).ok()?;
+/// hinterherhinkt. None = Eintrag unbenutzt. Ein Lesefehler ist etwas anderes: würde er als
+/// „gelöscht“ gelten, fehlte die Datei bis zum nächsten Vollscan.
+fn record<'b>(d: &Device, ev: &Event, id: u64, buf: &'b mut [u8]) -> Result<Option<&'b [u8]>, String> {
+    let n = match d.ioctl(ev, RECORD, &id.to_le_bytes(), buf) {
+        Ok(n) => n,
+        Err(87) => return Ok(None), // hinter dem Ende der MFT
+        Err(e) => return Err(format!("Eintrag {id} nicht lesbar (Fehler {e})")),
+    };
     // Windows liefert sonst den nächstkleineren benutzten Eintrag
     if n < 12 || u64le(buf, 0) & ntfs::REF != id {
-        return None;
+        return Ok(None);
     }
     let l = u32le(buf, 8) as usize;
-    (l >= 512 && 12 + l <= n).then(|| &buf[12..12 + l])
+    if l < 512 || 12 + l > n {
+        return Err(format!("Eintrag {id} unvollständig"));
+    }
+    Ok(Some(&buf[12..12 + l]))
 }
 
 /// Datei komplett neu zusammensetzen, samt Fortsetzungs-Einträgen.
-fn fetch(d: &Device, ev: &Event, v: &Volume, id: u32, w: &mut NameWriter, ec: &mut ExtCache) -> Node {
+fn fetch(d: &Device, ev: &Event, v: &Volume, id: u32, w: &mut NameWriter, ec: &mut ExtCache) -> Result<Node, String> {
     let mut buf = vec![0u8; v.geo.record + 64];
-    let Some(rec) = record(d, ev, id as u64, &mut buf) else { return Node::default() };
-    let Some(p) = ntfs::parse(rec).filter(|p| p.base == 0) else { return Node::default() };
+    let Some(rec) = record(d, ev, id as u64, &mut buf)? else { return Ok(Node::default()) };
+    let Some(p) = ntfs::parse(rec).filter(|p| p.base == 0) else { return Ok(Node::default()) };
     let mut name = p.name.map(|(parent, s, l)| (parent as u32, w.push_utf16(&rec[s..s + l])));
     let (mut size, mut alloc, mut short) = (p.size, p.alloc, p.short);
     let mut more: Vec<u64> = Vec::new();
@@ -127,7 +135,8 @@ fn fetch(d: &Device, ev: &Event, v: &Volume, id: u32, w: &mut NameWriter, ec: &m
         let list = if rec[o + 8] == 0 {
             ntfs::resident(rec, o, l).map(<[u8]>::to_vec)
         } else {
-            ntfs::attr_runs(rec, o, l).and_then(|r| v.read_runs(&r, (u64le(rec, o + 0x30) as usize).min(1 << 20)).ok())
+            let runs = ntfs::attr_runs(rec, o, l).ok_or_else(|| format!("Eintrag {id}: Liste unlesbar"))?;
+            Some(v.read_runs(&runs, (u64le(rec, o + 0x30) as usize).min(1 << 20))?)
         };
         for (_, _, r) in ntfs::attr_list(&list.unwrap_or_default()) {
             if r != id as u64 && !more.contains(&r) {
@@ -138,7 +147,7 @@ fn fetch(d: &Device, ev: &Event, v: &Volume, id: u32, w: &mut NameWriter, ec: &m
     more.sort_unstable();
     for r in more {
         let mut b = vec![0u8; v.geo.record + 64];
-        let Some(x) = record(d, ev, r, &mut b) else { continue };
+        let Some(x) = record(d, ev, r, &mut b)? else { continue };
         let Some(q) = ntfs::parse(x).filter(|q| q.base == id as u64) else { continue };
         size = q.size.or(size);
         alloc += q.alloc;
@@ -147,8 +156,8 @@ fn fetch(d: &Device, ev: &Event, v: &Volume, id: u32, w: &mut NameWriter, ec: &m
             name = q.name.map(|(parent, s, l)| (parent as u32, w.push_utf16(&x[s..s + l])));
         }
     }
-    let Some((parent, st)) = name else { return Node::default() };
-    Node {
+    let Some((parent, st)) = name else { return Ok(Node::default()) };
+    Ok(Node {
         size: if p.is_dir { 0 } else { size.unwrap_or(0) },
         alloc: if id == crate::mft::BAD { 0 } else { alloc },
         parent,
@@ -157,16 +166,16 @@ fn fetch(d: &Device, ev: &Event, v: &Volume, id: u32, w: &mut NameWriter, ec: &m
         attrs: p.attrs | if p.is_dir { DIR } else { 0 },
         ext: if p.is_dir { 0 } else { ec.id(st) },
         short: short as u32,
-    }
+    })
 }
 
-fn fetch_all(d: &Device, v: &Volume, ids: &[u32], arena: &Arena, table: &ExtTable) -> Vec<(u32, Node)> {
+fn fetch_all(d: &Device, v: &Volume, ids: &[u32], arena: &Arena, table: &ExtTable) -> Result<Vec<(u32, Node)>, String> {
     let step = ids.len().div_ceil(rayon::current_num_threads()).max(256);
     ids.par_chunks(step)
         .flat_map_iter(|c| {
             let (mut w, mut ec) = (NameWriter::new(arena), ExtCache::new(table, arena));
             let ev = Event::new().expect("Event");
-            c.iter().map(|&i| (i, fetch(d, &ev, v, i, &mut w, &mut ec))).collect::<Vec<_>>()
+            c.iter().map(|&i| Ok((i, fetch(d, &ev, v, i, &mut w, &mut ec)?))).collect::<Vec<_>>()
         })
         .collect()
 }
@@ -235,8 +244,9 @@ impl Live {
     pub fn pull(&mut self, v: &Volume, arena: &Arena, table: &ExtTable) -> Result<Vec<(u32, Node)>, String> {
         let (list, next) = changes(&self.dev, self.mark.journal, self.mark.next)?;
         let ids = due(&list, self.since, &mut self.mark.open);
+        let ups = fetch_all(&self.dev, v, &ids, arena, table)?;
         (self.mark.next, self.since) = (next, 0);
-        Ok(fetch_all(&self.dev, v, &ids, arena, table))
+        Ok(ups)
     }
 }
 

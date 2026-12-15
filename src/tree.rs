@@ -85,6 +85,8 @@ pub struct Tree {
     pub table: Arc<ExtTable>,
     /// Stand im Änderungsjournal; None = der nächste Scan muss alles lesen
     pub mark: Option<crate::live::Mark>,
+    /// nur bei Servern: echte (Dateien, Ordner) je Knoten, denn Kleinkram kommt dort zusammengefasst an
+    pub counts: Option<Vec<(u32, u32)>>,
     pub root: u32,
     pub root_path: PathBuf,
     /// Knoten -> Platz in `dirs` (NONE = Datei, leer oder nicht erreichbar)
@@ -140,6 +142,7 @@ impl Tree {
             arena: arena.into(),
             table: table.into(),
             mark: None,
+            counts: None,
             root,
             root_path,
             dir_ix: vec![],
@@ -184,15 +187,40 @@ impl Tree {
         self.nodes.get(i as usize).is_some_and(|n| n.name != 0)
     }
 
-    pub fn path_of(&self, mut i: u32) -> PathBuf {
+    /// Namen vom Knoten hinauf bis unter die Wurzel.
+    fn parts(&self, mut i: u32) -> Vec<&str> {
         let mut parts = Vec::new();
         while i != self.root && (i as usize) < self.nodes.len() && parts.len() < 4096 {
             parts.push(self.name(i));
             i = self.nodes[i as usize].parent;
         }
+        parts
+    }
+
+    pub fn path_of(&self, i: u32) -> PathBuf {
         let mut p = self.root_path.clone();
-        p.extend(parts.iter().rev());
+        p.extend(self.parts(i).iter().rev());
         p
+    }
+
+    /// Liegt auf einem Server, also nicht zum Öffnen oder Löschen.
+    pub fn is_remote(&self) -> bool {
+        self.counts.is_some()
+    }
+
+    /// Pfad zum Anzeigen: `C:\\Ordner` oder `NAS:/ordner`.
+    pub fn label(&self, i: u32) -> String {
+        if !self.is_remote() {
+            return self.path_of(i).display().to_string();
+        }
+        let mut s = self.root_path.display().to_string();
+        for p in self.parts(i).iter().rev() {
+            if !s.ends_with('/') {
+                s.push('/');
+            }
+            s += p;
+        }
+        s
     }
 
     pub fn is_under(&self, mut i: u32, anc: u32) -> bool {
@@ -412,7 +440,9 @@ impl Tree {
                     (false, true) => x.alloc,
                     (false, false) => x.size,
                 };
-                let slot = dirs[d as usize].kid_start + acc[d as usize].kids.fetch_add(1, Relaxed);
+                let k = acc[d as usize].kids.fetch_add(1, Relaxed);
+                assert!(k < dirs[d as usize].kid_len, "Kinder falsch gezählt"); // sonst fremder Speicher
+                let slot = dirs[d as usize].kid_start + k;
                 unsafe { kp.at(slot as usize).write((size, i)) };
             }
         });
@@ -430,6 +460,7 @@ impl Tree {
                 unsafe { op.at(s + j).write(x.1) };
             }
         });
+        assert_eq!(acc.iter().map(|a| a.kids.load(Relaxed) as usize).sum::<usize>(), total as usize);
         unsafe { kids.set_len(total as usize) };
         crate::prof("  sortiert", t0.elapsed());
 
@@ -451,6 +482,12 @@ impl Tree {
         self.dir_ix = dir_ix;
         self.dirs = dirs;
         self.kids = kids;
+        if let Some(c) = &self.counts {
+            for (&d, &(files, folders)) in self.dir_ix.iter().zip(c).filter(|(&d, _)| d != NONE) {
+                let d = &mut self.dirs[d as usize];
+                (d.files, d.folders) = (files, folders);
+            }
+        }
         self.sort_exts();
         // Hunderte MB Arbeitsspeicher zurückzugeben dauert: nicht darauf warten
         std::thread::spawn(move || drop((acc, keyed, per, depth, dir_ids)));

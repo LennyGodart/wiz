@@ -5,6 +5,7 @@ pub mod mft;
 pub mod names;
 pub mod ntfs;
 pub mod relocate;
+pub mod remote;
 pub mod sys;
 pub mod tree;
 pub mod walk;
@@ -38,9 +39,14 @@ pub fn name_matches(pat: &str, name: &str) -> bool {
         return p.is_empty() || s.windows(p.len()).any(|w| w.eq_ignore_ascii_case(p));
     }
     // classic greedy glob with backtracking on the last '*'
+    // ganze Zeichen überspringen, „ë“ hat zwei Byte
+    let after = |i: usize| (i + 1..s.len()).find(|&i| name.is_char_boundary(i)).unwrap_or(s.len());
     let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
     while si < s.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&s[si])) {
+        if pi < p.len() && p[pi] == b'?' {
+            pi += 1;
+            si = after(si);
+        } else if pi < p.len() && (p[pi] != b'*' && p[pi].eq_ignore_ascii_case(&s[si])) {
             pi += 1;
             si += 1;
         } else if pi < p.len() && p[pi] == b'*' {
@@ -49,7 +55,7 @@ pub fn name_matches(pat: &str, name: &str) -> bool {
             pi += 1;
         } else if let Some(st) = star {
             pi = st + 1;
-            mark += 1;
+            mark = after(mark);
             si = mark;
         } else {
             return false;
@@ -90,10 +96,13 @@ pub fn rescan(old: &Tree, prog: &Progress) -> Result<Tree, String> {
 }
 
 /// Liest alles neu von der Platte.
-/// Ganzes NTFS-Laufwerk + Adminrechte: MFT. Alles andere: Ordner für Ordner.
+/// Ganzes NTFS-Laufwerk + Adminrechte: MFT. Alles andere: Ordner für Ordner, Server über Shellport.
 pub fn scan(path: &str, prog: &Progress) -> Result<Tree, String> {
     let p = fix_drive(path);
     if !p.is_dir() {
+        if let Some(to) = remote::find(path)? {
+            return remote::scan(&to);
+        }
         return Err(format!("Kein Ordner: {}", p.display()));
     }
     let p = std::path::absolute(&p).map_err(|e| e.to_string())?;
@@ -130,6 +139,7 @@ pub fn human(b: u64) -> String {
 }
 
 fn print_tree(out: &mut String, t: &Tree, id: u32, indent: &str, depth: usize, k: usize) {
+    let sep = if t.is_remote() { "/" } else { "\\" };
     if depth == 0 {
         return;
     }
@@ -137,7 +147,7 @@ fn print_tree(out: &mut String, t: &Tree, id: u32, indent: &str, depth: usize, k
     for &c in kids.iter().take(k) {
         let pct = if total == 0 { 0.0 } else { t.weight(c) as f64 * 100.0 / total as f64 };
         let bar = "#".repeat((pct / 5.0).round() as usize);
-        let slash = if t.is_dir(c) { "\\" } else { "" };
+        let slash = if t.is_dir(c) { sep } else { "" };
         let _ = writeln!(out, "{indent}{:>10} {pct:5.1}% {bar:<20} {}{slash}", human(t.weight(c)), t.name(c));
         print_tree(out, t, c, &format!("{indent}  "), depth - 1, k);
     }
@@ -146,16 +156,16 @@ fn print_tree(out: &mut String, t: &Tree, id: u32, indent: &str, depth: usize, k
     }
 }
 
-/// Ergebnis als Text, für Kommandozeile und MCP.
-pub fn report(t: &Tree, depth: usize, k: usize, nfiles: usize) -> String {
+/// Ergebnis ab dem Ordner `from` als Text, für Kommandozeile und MCP.
+pub fn report(t: &Tree, from: u32, depth: usize, k: usize, nfiles: usize) -> String {
     let mut out = String::new();
-    let r = t.dir(t.root).copied().unwrap_or_default();
-    let _ = writeln!(out, "{}  {} belegt  {} Dateien  {} Ordner  {:.3} s  {}  ({} nicht lesbar)\n", t.root_path.display(), human(r.alloc), r.files, r.folders, t.secs, t.method, t.errors);
-    print_tree(&mut out, t, t.root, "", depth, k);
+    let r = t.dir(from).copied().unwrap_or_default();
+    let _ = writeln!(out, "{}  {} belegt  {} Dateien  {} Ordner  {:.3} s  {}  ({} nicht lesbar)\n", t.label(from), human(r.alloc), r.files, r.folders, t.secs, t.method, t.errors);
+    print_tree(&mut out, t, from, "", depth, k);
     if nfiles > 0 {
         let _ = writeln!(out, "\nGrößte Dateien:");
-        for &i in t.biggest.iter().take(nfiles) {
-            let _ = writeln!(out, "{:>10}  {}", human(t.weight(i)), t.path_of(i).display());
+        for &i in t.biggest.iter().filter(|&&i| t.is_under(i, from) && !(t.is_remote() && t.mtime(i) == 0)).take(nfiles) {
+            let _ = writeln!(out, "{:>10}  {}", human(t.weight(i)), t.label(i));
         }
     }
     out
@@ -198,6 +208,7 @@ mod tests {
         assert!(!name_matches("*.mp4", "clip.mp3"));
         assert!(name_matches("lip", "Clip.mp4"));
         assert!(name_matches("", "x"));
+        assert!(name_matches("zo?", "Zoë") && name_matches("*?.txt", "ë.txt") && !name_matches("zo??", "Zoë"));
         assert!(name_matches("a*b*c", "aXXbYYc"));
         assert!(!name_matches("a*b*c", "aXXbYY"));
     }

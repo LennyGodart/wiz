@@ -330,6 +330,9 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
     rests.sort_unstable_by_key(|r| r.rec);
     for r in rests {
         let Some(n) = nodes.get_mut(r.base as usize) else { continue };
+        if n.mtime == 0 && n.attrs == 0 {
+            continue; // Haupteintrag fehlt: sonst entstünde eine Datei, die es nicht gibt
+        }
         n.alloc += r.alloc;
         if let Some(s) = r.size.filter(|_| !n.is_dir()) {
             n.size = s;

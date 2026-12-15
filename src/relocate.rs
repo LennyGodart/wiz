@@ -164,7 +164,10 @@ pub fn mft(letter: char, dry: bool, mut say: impl FnMut(String)) -> Result<Repor
             q[16..24].copy_from_slice(&lcn.to_le_bytes());
             q[24..28].copy_from_slice(&(n as u32).to_le_bytes());
             if let Err(e) = v.ioctl(&ev, MOVE, &q, &mut []) {
-                // Meist hat ein anderes Programm dort gerade etwas abgelegt: neuen Platz suchen
+                if e != 5 {
+                    return Err(format!("Windows lehnt den Umzug bei {} von {} MB ab (Fehler {e}). Nichts ist beschädigt, der Rest liegt am alten Platz", (moved * geo.cluster) >> 20, (total * geo.cluster) >> 20));
+                }
+                // 5 = dort hat ein anderes Programm gerade etwas abgelegt: neuen Platz suchen
                 stuck = if moved > start { 0 } else { stuck + 1 };
                 say(format!("Platz war belegt (Fehler {e}) bei {} MB, neuer Platz", (moved * geo.cluster) >> 20));
                 if stuck == 8 {

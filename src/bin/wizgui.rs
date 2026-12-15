@@ -242,10 +242,12 @@ fn menu(ui: &mut Ui, t: &Tree, id: u32, acts: &mut Vec<Act>) {
     };
     if t.is_dir(id) {
         item(ui, "Auf der Karte öffnen", Act::Zoom(id));
-    } else {
+    } else if !t.is_remote() {
         item(ui, "Datei öffnen", Act::Open(id));
     }
-    item(ui, "Im Explorer zeigen", Act::Explorer(id));
+    if !t.is_remote() {
+        item(ui, "Im Explorer zeigen", Act::Explorer(id));
+    }
     item(ui, "Pfad kopieren", Act::Copy(id));
     if removable(t, id) {
         ui.separator();
@@ -253,9 +255,9 @@ fn menu(ui: &mut Ui, t: &Tree, id: u32, acts: &mut Vec<Act>) {
     }
 }
 
-/// Wurzel und Verwaltungsdateien von NTFS ($MFT, $LogFile …) lassen sich nicht löschen.
+/// Wurzel und Verwaltungsdateien von NTFS ($MFT, $LogFile …) lassen sich nicht löschen, auf Servern nichts.
 fn removable(t: &Tree, id: u32) -> bool {
-    id != t.root && !(t.nodes[id as usize].parent == t.root && t.name(id).starts_with('$'))
+    !t.is_remote() && id != t.root && !(t.nodes[id as usize].parent == t.root && t.name(id).starts_with('$'))
 }
 
 /// Läuft über den Explorer, damit nichts unsere Adminrechte erbt.
@@ -462,7 +464,11 @@ impl App {
     }
 
     fn act(&mut self, ctx: &egui::Context, a: Act) {
-        let path = |s: &Self, id: u32| s.data.as_ref().map(|d| d.tree.path_of(id).display().to_string()).unwrap_or_default();
+        let path = |s: &Self, id: u32| s.data.as_ref().map(|d| d.tree.label(id)).unwrap_or_default();
+        // auf Servern wird nur angeschaut
+        if matches!(a, Act::Open(_) | Act::Explorer(_) | Act::Ask(_) | Act::Delete(_)) && self.data.as_ref().is_some_and(|d| d.tree.is_remote()) {
+            return self.say("Auf Servern zeigt wiz nur an. Den Pfad kannst du kopieren", false);
+        }
         match a {
             Act::Scan(p) => self.scan(p, false),
             Act::Full(p) => self.scan(p, true),
@@ -596,8 +602,8 @@ impl App {
                 }
             }
             ui.add_space(8.0);
-            let edit = egui::TextEdit::singleline(&mut self.input).hint_text("Ordner eingeben").desired_width(240.0).margin(egui::Margin::symmetric(10, 7)).font(font(14.0));
-            let r = ui.add(edit).on_hover_text("Laufwerk oder Ordner, Enter startet den Scan\nEin Ordner lässt sich auch ins Fenster ziehen");
+            let edit = egui::TextEdit::singleline(&mut self.input).hint_text("Ordner oder Server, z. B. NAS").desired_width(240.0).margin(egui::Margin::symmetric(10, 7)).font(font(14.0));
+            let r = ui.add(edit).on_hover_text("Laufwerk, Ordner oder Server aus Shellport, Enter startet den Scan\nZum Beispiel D:, NAS oder GameServer:/var\nEin Ordner lässt sich auch ins Fenster ziehen");
             if r.lost_focus() && ui.input(|i| i.key_pressed(K::Enter)) {
                 acts.push(Act::Scan(self.input.clone()));
             }
@@ -924,7 +930,7 @@ impl App {
                 }
                 let w = r.width() - 30.0 - 192.0;
                 left(ui, r.min.x + 30.0, y1, t.name(id), font(14.0), th.text, w);
-                left(ui, r.min.x + 30.0, y2, &t.path_of(t.nodes[id as usize].parent).display().to_string(), font(12.0), th.mute, r.width() - 46.0);
+                left(ui, r.min.x + 30.0, y2, &t.label(t.nodes[id as usize].parent), font(12.0), th.mute, r.width() - 46.0);
                 right(ui, r.max.x - 8.0, y1, &bytes(t.weight(id)), font(14.0), th.text);
                 right(ui, r.max.x - 92.0, y1, sys::fmt_time(t.mtime(id)).get(..10).unwrap_or(""), font(13.0), th.mute);
                 if resp.clicked() {
@@ -1151,7 +1157,7 @@ impl App {
                     if icon_button(ui, &th, ic::COPY, "Pfad der Auswahl kopieren", true).clicked() {
                         acts.push(Act::Copy(s));
                     }
-                    if icon_button(ui, &th, ic::OPEN, "Auswahl im Explorer zeigen", true).clicked() {
+                    if icon_button(ui, &th, ic::OPEN, "Auswahl im Explorer zeigen", !t.is_remote()).clicked() {
                         acts.push(Act::Explorer(s));
                     }
                     ui.add_space(8.0);
@@ -1165,12 +1171,14 @@ impl App {
                 if let Some(x) = t.dir(id) {
                     s += &format!(", {} Dateien", num(x.files as u64));
                 }
-                s += &format!(", geändert {}", sys::fmt_time(t.mtime(id)));
+                if t.mtime(id) > 0 {
+                    s += &format!(", geändert {}", sys::fmt_time(t.mtime(id)));
+                }
                 ui.label(egui::RichText::new(s).color(th.soft));
                 ui.add_space(8.0);
                 let w = ui.available_width();
                 let (r, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
-                left(ui, r.min.x, r.center().y, &t.path_of(id).display().to_string(), font(14.0), th.text, w);
+                left(ui, r.min.x, r.center().y, &t.label(id), font(14.0), th.text, w);
             });
         });
     }
@@ -1192,10 +1200,12 @@ impl App {
             if total > 0 {
                 p.rect_filled(Rect::from_min_size(bar.min, vec2(w * (done as f32 / total as f32).min(1.0), 4.0)), 2, th.accent);
             }
-            p.text(pos2(x, y + 80.0), Align2::LEFT_CENTER, format!("{}, {} Einträge gelesen", run.path, num(done)), font(16.0), th.soft);
+            // ein Server meldet sich erst, wenn er fertig ist
+            let what = if done == 0 && !run.path.contains('\\') { format!("{}: Shellport fragt nach deiner Freigabe, dann misst der Server", run.path) } else { format!("{}, {} Einträge gelesen", run.path, num(done)) };
+            p.text(pos2(x, y + 80.0), Align2::LEFT_CENTER, what, font(16.0), th.soft);
         } else {
             p.text(pos2(x, y), Align2::LEFT_CENTER, "Kein Scan geladen", strong(28.0), th.text);
-            p.text(pos2(x, y + 36.0), Align2::LEFT_CENTER, "Oben ein Laufwerk wählen oder einen Ordner eingeben", font(16.0), th.soft);
+            p.text(pos2(x, y + 36.0), Align2::LEFT_CENTER, "Oben ein Laufwerk wählen oder einen Ordner oder Server eingeben", font(16.0), th.soft);
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x, y + 64.0), vec2(300.0, 32.0))));
             if main_button(&mut c, &th, "Erneut versuchen", th.accent, th.on_accent).clicked() {
                 acts.push(Act::Scan(self.input.clone()));
@@ -1212,7 +1222,7 @@ impl App {
             ui.set_width(440.0);
             ui.label(egui::RichText::new(if t.is_dir(id) { "Ordner in den Papierkorb legen?" } else { "Datei in den Papierkorb legen?" }).font(strong(18.0)));
             ui.add_space(8.0);
-            ui.add(egui::Label::new(egui::RichText::new(t.path_of(id).display().to_string()).color(th.soft)).wrap_mode(egui::TextWrapMode::Wrap));
+            ui.add(egui::Label::new(egui::RichText::new(t.label(id)).color(th.soft)).wrap_mode(egui::TextWrapMode::Wrap));
             ui.add_space(4.0);
             let mut s = bytes(t.alloc(id));
             if let Some(x) = t.dir(id) {
