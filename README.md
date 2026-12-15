@@ -29,6 +29,7 @@ Gemessen auf derselben Platte (4,87 Mio. Dateien, 433.534 Ordner, Samsung 980 PR
 | Version 0.2 | 1,66–1,68 s |
 | Dateiliste frisch abgelegt, kurz danach | 1,03 s |
 | 20 Minuten später, Berechnung beschleunigt | 1,15–1,19 s |
+| Nach dem Aufräumen der Platte, nur noch 2,29 Mio. Dateien | 0,86 s |
 | F5 bei offener App | 0,06 s |
 
 Das meiste davon ist reines Lesen: Das Verzeichnis dieser Platte ist 5,9 GB groß, davon 5,4 GB belegt. Das Rechnen danach dauert rund 45 ms. Wie schnell die SSD das Verzeichnis liefert, hängt davon ab, wie verstreut es im Flash liegt; gemessen wurden 3,4 bis 6,0 GB/s, normale Dateien schaffen dort 6,5 GB/s. Platten mit weniger Dateien sind entsprechend schneller fertig.
