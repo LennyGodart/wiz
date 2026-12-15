@@ -180,8 +180,13 @@ fn fetch_all(d: &Device, v: &Volume, ids: &[u32], arena: &Arena, table: &ExtTabl
         .collect()
 }
 
-pub fn apply(nodes: &mut Vec<Node>, ups: Vec<(u32, Node)>) {
+/// `known`: Liste der Ordner (siehe `Tree::known`), neue kommen dazu.
+pub fn apply(nodes: &mut Vec<Node>, known: &mut Vec<u32>, ups: Vec<(u32, Node)>) {
+    let had = known.len();
     for (i, n) in ups {
+        if n.is_dir() {
+            known.push(i);
+        }
         let i = i as usize;
         if i >= nodes.len() {
             if n.name == 0 {
@@ -190,6 +195,10 @@ pub fn apply(nodes: &mut Vec<Node>, ups: Vec<(u32, Node)>) {
             nodes.resize(i + 1, Node::default());
         }
         nodes[i] = n;
+    }
+    if known.len() > had {
+        known.sort(); // zwei schon sortierte Stücke, das geht schnell
+        known.dedup();
     }
 }
 

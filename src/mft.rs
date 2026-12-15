@@ -249,12 +249,12 @@ struct Rest {
     alloc: u64,
 }
 
-fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Progress, t0: Instant) -> Result<Vec<Node>, String> {
+fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Progress, t0: Instant) -> Result<(Vec<Node>, Vec<u32>), String> {
     let rs = v.geo.record;
     let chunk = (knob("WIZ_BLOCK_KB", 512) as u64) << 10;
     let threads = knob("WIZ_THREADS", std::thread::available_parallelism().map_or(8, |n| n.get()));
     let depth = knob("WIZ_TIEFE", (48usize).div_ceil(threads).max(2));
-    let plan = lay.plan(rs as u64, chunk, (knob("WIZ_KORN_KB", 64) as u64) << 10);
+    let plan = lay.plan(rs as u64, chunk, (knob("WIZ_KORN_KB", 8) as u64) << 10);
     prog.total.store(plan.iter().map(|p| p.2 as u64).sum::<u64>() / rs as u64, Relaxed);
     prof(&format!("{} Einträge, {} Aufträge, {} MB, {threads} Threads x {depth}, Weg: {}", lay.records, plan.len(), plan.iter().map(|p| p.2 as u64).sum::<u64>() >> 20, v.way), t0.elapsed());
 
@@ -262,11 +262,12 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
     let out = Ptr(nodes.as_mut_ptr());
     let next = AtomicUsize::new(0);
     let rests = Mutex::new(Vec::<Rest>::new());
+    let known = Mutex::new(Vec::<(u32, Vec<u32>)>::new()); // Ordner je Auftrag
     let fail = Mutex::new(None::<String>);
     let work = || -> Result<(), String> {
         let mut lane = Lane::new(&v.dev, depth, chunk as usize)?;
         let (mut w, mut ec) = (NameWriter::new(arena), ExtCache::new(table, arena));
-        let mut rest = Vec::new();
+        let (mut rest, mut seen) = (Vec::new(), Vec::new());
         loop {
             while lane.has_room() {
                 let i = next.fetch_add(1, Relaxed);
@@ -278,6 +279,7 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
             if got < len as usize {
                 return Err("zu wenig gelesen".into());
             }
+            let mut dirs = Vec::new();
             for (j, rec) in buf[..len as usize].chunks_exact_mut(rs).enumerate() {
                 if &rec[..4] != b"FILE" || !ntfs::fixup(rec) {
                     continue;
@@ -291,6 +293,9 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
                 if p.base != 0 {
                     rest.push(Rest { rec: id, base: p.base as u32, name, short: p.short, size: p.size, alloc: p.alloc });
                     continue;
+                }
+                if p.is_dir {
+                    dirs.push(id);
                 }
                 let (parent, name, ext) = name.unwrap_or_default();
                 let node = Node {
@@ -306,9 +311,11 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
                 // jeder Auftrag deckt eigene Einträge ab, also schreibt hier nur ein Thread
                 unsafe { out.at(id as usize).write(node) };
             }
+            seen.push((first, dirs));
             prog.done.fetch_add(len as u64 / rs as u64, Relaxed);
         }
         rests.lock().unwrap().append(&mut rest);
+        known.lock().unwrap().append(&mut seen);
         Ok(())
     };
     std::thread::scope(|s| {
@@ -342,8 +349,11 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
             n.ext = if n.is_dir() { 0 } else { ext };
         }
     }
+    let mut known = known.into_inner().unwrap();
+    known.sort_unstable_by_key(|k| k.0);
+    let known = known.iter().flat_map(|k| &k.1).copied().collect();
     prof("Fortsetzungen", t0.elapsed());
-    Ok(nodes)
+    Ok((nodes, known))
 }
 
 pub fn scan(letter: char, root_path: &Path, prog: &Progress, t0: Instant) -> Result<Tree, String> {
@@ -370,18 +380,18 @@ pub fn scan(letter: char, root_path: &Path, prog: &Progress, t0: Instant) -> Res
         })();
         (nodes, fresh.join().unwrap_or(Err("abgestürzt".into())))
     });
-    let mut nodes = nodes?;
+    let (mut nodes, mut known) = nodes?;
     let v = opened.get().ok_or("Laufwerk nicht offen")?;
     let (mut note, mut mark) = ("", None);
     match fresh.and_then(|(mut live, ups)| {
-        live::apply(&mut nodes, ups);
+        live::apply(&mut nodes, &mut known, ups);
         let ups = live.pull(v, &arena, &table)?; // was sich während des Lesens geändert hat
         Ok((live, ups))
     }) {
         Ok((live, ups)) => {
             mark = Some(live.mark);
             prof(&format!("{} Änderungen während des Scans", ups.len()), t0.elapsed());
-            live::apply(&mut nodes, ups);
+            live::apply(&mut nodes, &mut known, ups);
         }
         Err(e) => {
             prof(&format!("ohne Journal: {e}"), t0.elapsed());
@@ -392,6 +402,7 @@ pub fn scan(letter: char, root_path: &Path, prog: &Progress, t0: Instant) -> Res
         return Err("kein Wurzelordner in der MFT".into());
     }
     let mut t = Tree::new(nodes, arena, table, ROOT, root_path.to_path_buf());
+    t.known = known;
     t.finish();
     t.mark = mark;
     t.method = format!("MFT über {}{note}", v.way);
@@ -420,8 +431,10 @@ pub fn rescan(letter: char, old: &Tree, t0: Instant) -> Result<Tree, String> {
     let (mut nodes, (mark, ups)) = (nodes, got?);
     prof("Stand übernommen", t0.elapsed());
     let count = ups.iter().filter(|(i, n)| old.nodes.get(*i as usize).copied().unwrap_or_default().differs(n, &old.arena)).count();
-    live::apply(&mut nodes, ups);
+    let mut known = old.known.clone();
+    live::apply(&mut nodes, &mut known, ups);
     let mut t = Tree::new(nodes, old.arena.clone(), old.table.clone(), old.root, old.root_path.clone());
+    t.known = known;
     t.metric = old.metric;
     t.finish();
     t.mark = Some(mark);
@@ -449,8 +462,9 @@ pub fn scan_image(path: &Path, prog: &Progress) -> Result<Tree, String> {
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     let lay = Layout { segs: vec![(0, size)], records: (size / 1024) as usize, bitmap: Vec::new() };
     let (arena, table) = (Arena::new(), ExtTable::default());
-    let nodes = read_all(&v, &lay, &arena, &table, prog, t0)?;
+    let (nodes, known) = read_all(&v, &lay, &arena, &table, prog, t0)?;
     let mut t = Tree::new(nodes, arena, table, ROOT, "C:\\".into());
+    t.known = known;
     t.finish();
     t.method = "MFT-Kopie".into();
     t.secs = t0.elapsed().as_secs_f64();

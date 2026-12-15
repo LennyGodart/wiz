@@ -1329,7 +1329,7 @@ impl App {
         let frame = |x: i8, y: i8| egui::Frame::new().fill(th.panel).inner_margin(egui::Margin::symmetric(x, y));
 
         egui::Panel::top("kopf").exact_size(48.0).frame(frame(16, 8)).show(ui, |ui| self.bar(ui, &mut acts));
-        if !self.admin {
+        if !self.admin && !d.as_ref().is_some_and(|d| d.tree.is_remote()) {
             egui::Panel::top("rechte").exact_size(48.0).frame(frame(16, 8).fill(th.raised)).show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label("Ohne Adminrechte liest wiz Ordner für Ordner. Das dauert deutlich länger und überspringt gesperrte Ordner");
