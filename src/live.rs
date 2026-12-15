@@ -8,10 +8,13 @@ use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
 use crate::ntfs::{self, u32le, u64le};
 use crate::tree::{Node, DIR};
 use rayon::prelude::*;
+use std::collections::HashSet;
 
 const QUERY: u32 = 0x0009_00F4;
 const READ: u32 = 0x0009_00BB;
 const RECORD: u32 = 0x0009_0068;
+/// Die Verwaltungsdateien von NTFS ganz vorne in der MFT stehen nie im Journal.
+const META: u32 = 64;
 
 struct State {
     id: u64,
@@ -25,10 +28,39 @@ fn query(d: &Device) -> Result<State, String> {
     Ok(State { id: u64le(&o, 0), first: u64le(&o, 8), next: u64le(&o, 16) })
 }
 
-/// Alle Dateien mit Änderungen ab `from` und die neue Position.
-fn changes(d: &Device, id: u64, from: u64) -> Result<(Vec<u32>, u64), String> {
+/// Eine Meldung: Datei, ihr Ordner, Position im Journal, ist die Datei danach geschlossen?
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Change {
+    id: u32,
+    parent: u32,
+    usn: u64,
+    closed: bool,
+}
+
+/// Meldungen aus einem Puffer, wie Windows ihn liefert (8 Byte nächste Position, dann Meldungen).
+fn decode(buf: &[u8], out: &mut Vec<Change>) {
+    let mut o = 8;
+    while o + 60 <= buf.len() {
+        let l = u32le(buf, o) as usize;
+        if l < 60 || o + l > buf.len() {
+            break;
+        }
+        if buf[o + 4] == 2 {
+            out.push(Change {
+                id: (u64le(buf, o + 8) & ntfs::REF) as u32,
+                parent: (u64le(buf, o + 16) & ntfs::REF) as u32,
+                usn: u64le(buf, o + 24),
+                closed: u32le(buf, o + 40) & 0x8000_0000 != 0,
+            });
+        }
+        o += l;
+    }
+}
+
+/// Alle Meldungen ab `from` und die neue Position.
+fn changes(d: &Device, id: u64, from: u64) -> Result<(Vec<Change>, u64), String> {
     let ev = Event::new()?;
-    let (mut ids, mut pos, mut buf) = (Vec::new(), from, vec![0u8; 1 << 20]);
+    let (mut out, mut pos, mut buf) = (Vec::new(), from, vec![0u8; 1 << 20]);
     loop {
         let mut q = [0u8; 40];
         q[..8].copy_from_slice(&pos.to_le_bytes());
@@ -39,24 +71,35 @@ fn changes(d: &Device, id: u64, from: u64) -> Result<(Vec<u32>, u64), String> {
             return Err("Journal leer zurück".into());
         }
         let next = u64le(&buf, 0);
-        let mut o = 8;
-        while o + 60 <= n {
-            let l = u32le(&buf, o) as usize;
-            if l < 60 || o + l > n {
-                break;
-            }
-            if buf[o + 4] == 2 {
-                ids.push((u64le(&buf, o + 8) & ntfs::REF) as u32);
-            }
-            o += l;
-        }
+        decode(&buf[..n], &mut out);
         if n == 8 || next == pos {
-            ids.sort_unstable();
-            ids.dedup();
-            return Ok((ids, next));
+            return Ok((out, next));
         }
         pos = next;
     }
+}
+
+/// Was neu geholt werden muss, aufsteigend und ohne Doppelte. `open` wird nachgeführt: Solange eine
+/// Datei offen ist, meldet Windows weiteres Wachsen nicht noch einmal. Solche Dateien werden
+/// deshalb jedes Mal geholt, bis ihre Schließ-Meldung kommt.
+fn due(list: &[Change], since: u64, open: &mut HashSet<u32>) -> Vec<u32> {
+    let mut ids: Vec<u32> = (0..META).collect();
+    for c in list {
+        if c.closed {
+            if open.remove(&c.id) {
+                ids.push(c.id);
+            }
+        } else {
+            open.insert(c.id);
+        }
+        if c.usn >= since {
+            ids.extend([c.id, c.parent]); // der Ordner-Index wächst ohne eigene Meldung
+        }
+    }
+    ids.extend(open.iter());
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// Einen Eintrag aus dem Speicher von Windows holen: immer aktuell, auch wenn die Platte noch
@@ -118,7 +161,7 @@ fn fetch(d: &Device, ev: &Event, v: &Volume, id: u32, w: &mut NameWriter, ec: &m
 }
 
 fn fetch_all(d: &Device, v: &Volume, ids: &[u32], arena: &Arena, table: &ExtTable) -> Vec<(u32, Node)> {
-    let step = ids.len().div_ceil(rayon::current_num_threads()).max(64);
+    let step = ids.len().div_ceil(rayon::current_num_threads()).max(256);
     ids.par_chunks(step)
         .flat_map_iter(|c| {
             let (mut w, mut ec) = (NameWriter::new(arena), ExtCache::new(table, arena));
@@ -141,31 +184,93 @@ pub fn apply(nodes: &mut Vec<Node>, ups: Vec<(u32, Node)>) {
     }
 }
 
+/// Bis hierhin ist ein Ergebnis vollständig. Damit kann der nächste Scan dort weitermachen.
+#[derive(Clone, Debug, Default)]
+pub struct Mark {
+    journal: u64,
+    next: u64,
+    open: HashSet<u32>,
+}
+
 /// Offenes Journal und die Stelle, bis zu der schon nachgetragen wurde.
 pub struct Live {
     dev: Device,
-    id: u64,
-    next: u64,
+    pub mark: Mark,
+    /// ältere Meldungen dienen nur dazu, offene Dateien zu finden
+    since: u64,
 }
 
 impl Live {
     /// So weit zurück wird nachgesehen. Windows hält Änderungen nur Sekunden bis wenige Minuten
     /// zurück; 8 MB Journal sind grob 80.000 Meldungen.
     const BACK: u64 = 8 << 20;
+    /// So weit zurück wird nach Dateien gesucht, die seitdem offen sind.
+    const OPEN: u64 = 64 << 20;
 
+    /// Für einen Vollscan.
     pub fn open(letter: char) -> Result<Self, String> {
         let dev = Device::control(&format!(r"\\.\{letter}:"))?;
         let s = query(&dev)?;
         // Journal-Positionen sind Byte-Adressen, aber nur an Meldungsgrenzen gültig: auf 4096
         // runden, dort beginnt immer eine Meldung
-        let from = s.first.max(s.next.saturating_sub(Self::BACK) & !4095);
-        Ok(Live { dev, id: s.id, next: from })
+        let back = |n: u64| s.first.max(s.next.saturating_sub(n) & !4095);
+        Ok(Live { dev, since: back(Self::BACK), mark: Mark { journal: s.id, next: back(Self::OPEN), open: HashSet::new() } })
+    }
+
+    /// Dort weitermachen, wo das letzte Ergebnis aufgehört hat. Fehler, wenn das Journal die Zeit
+    /// dazwischen nicht mehr lückenlos kennt: dann hilft nur ein Vollscan.
+    pub fn resume(letter: char, mark: &Mark) -> Result<Self, String> {
+        let dev = Device::control(&format!(r"\\.\{letter}:"))?;
+        let s = query(&dev)?;
+        if s.id != mark.journal {
+            return Err("Änderungsjournal wurde neu angelegt".into());
+        }
+        if s.first > mark.next || mark.next > s.next {
+            return Err("Änderungsjournal reicht nicht weit genug zurück".into());
+        }
+        Ok(Live { dev, since: 0, mark: mark.clone() })
     }
 
     /// Alles seit dem letzten Aufruf, frisch aus dem Speicher von Windows.
     pub fn pull(&mut self, v: &Volume, arena: &Arena, table: &ExtTable) -> Result<Vec<(u32, Node)>, String> {
-        let (ids, next) = changes(&self.dev, self.id, self.next)?;
-        self.next = next;
+        let (list, next) = changes(&self.dev, self.mark.journal, self.mark.next)?;
+        let ids = due(&list, self.since, &mut self.mark.open);
+        (self.mark.next, self.since) = (next, 0);
         Ok(fetch_all(&self.dev, v, &ids, arena, table))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offene_dateien_werden_weiter_geholt() {
+        let c = |id, usn, closed| Change { id, parent: 100, usn, closed };
+        let mut open = HashSet::new();
+        // 70 alt und zu, 71 alt und noch offen, 72 neu und zu
+        let ids = due(&[c(70, 1, false), c(70, 2, true), c(71, 3, false), c(72, 50, false), c(72, 51, true)], 10, &mut open);
+        assert_eq!(ids[META as usize..], [70, 71, 72, 100]);
+        // nichts gemeldet: die offene trotzdem
+        assert_eq!(due(&[], 0, &mut open)[META as usize..], [71]);
+        // geschlossen: ein letztes Mal, dann nicht mehr
+        assert_eq!(due(&[c(71, 60, true)], 0, &mut open)[META as usize..], [71, 100]);
+        assert_eq!(due(&[], 0, &mut open).len(), META as usize);
+    }
+
+    #[test]
+    fn meldungen_zerlegen() {
+        let mut b = vec![0u8; 8 + 64];
+        b[8..12].copy_from_slice(&64u32.to_le_bytes());
+        b[12] = 2;
+        b[16..24].copy_from_slice(&(7u64 | 3 << 48).to_le_bytes());
+        b[24..32].copy_from_slice(&(5u64 | 5 << 48).to_le_bytes());
+        b[32..40].copy_from_slice(&900u64.to_le_bytes());
+        b[48..52].copy_from_slice(&0x8000_0002u32.to_le_bytes());
+        let mut out = vec![];
+        decode(&b, &mut out);
+        assert_eq!(out, [Change { id: 7, parent: 5, usn: 900, closed: true }]);
+        decode(&b[..60], &mut out); // abgeschnitten
+        assert_eq!(out.len(), 1);
     }
 }

@@ -96,6 +96,14 @@ impl Device {
         Self::open(path, 0x8000_0000, 0)
     }
 
+    /// Nur die Lage einer Datei, kein Zugriff auf den Inhalt (FILE_READ_ATTRIBUTES | SYNCHRONIZE).
+    pub fn attributes(path: &str) -> Result<Self, String> {
+        Self::open(path, 0x0010_0080, 0x0200_0000)
+    }
+    pub(crate) fn raw(&self) -> isize {
+        self.h
+    }
+
     /// Ein einzelner Lesevorgang; Länge wird auf 4096 aufgerundet.
     pub fn read(&self, off: u64, len: usize) -> Result<Buf, String> {
         let cap = len.next_multiple_of(4096);

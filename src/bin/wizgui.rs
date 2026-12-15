@@ -51,7 +51,8 @@ struct Running {
     since: Instant,
 }
 
-fn start(path: &str, metric: Metric, ctx: Arc<OnceLock<egui::Context>>) -> Running {
+/// `old`: nur die Änderungen seit diesem Ergebnis holen, wenn das geht.
+fn start(path: &str, metric: Metric, old: Option<Arc<Data>>, ctx: Arc<OnceLock<egui::Context>>) -> Running {
     let prog = Arc::new(Progress::default());
     let (tx, rx) = channel();
     let since = Instant::now();
@@ -59,9 +60,12 @@ fn start(path: &str, metric: Metric, ctx: Arc<OnceLock<egui::Context>>) -> Runni
     std::thread::spawn(move || {
         let r = if p.to_lowercase().ends_with(".bin") {
             wiz::mft::scan_image(std::path::Path::new(&p), &pr)
+        } else if let Some(d) = &old {
+            wiz::rescan(&d.tree, &pr)
         } else {
             wiz::scan(&p, &pr)
         };
+        drop(old);
         let r = r.map(|mut tree| {
             if metric != tree.metric {
                 tree.metric = metric;
@@ -89,7 +93,9 @@ enum Tab {
 
 /// Was die Oberfläche tun will. Erst nach dem Zeichnen ausgeführt.
 enum Act {
+    /// beim selben Laufwerk reichen die Änderungen
     Scan(String),
+    Full(String),
     Pick(u32),
     Reveal(u32),
     Toggle(u32),
@@ -416,13 +422,14 @@ impl App {
         self.changed();
     }
 
-    fn scan(&mut self, path: String) {
+    fn scan(&mut self, path: String, full: bool) {
         if self.run.is_some() || self.bin.is_some() || path.trim().is_empty() {
             return;
         }
         self.note = None;
         self.input = path.clone();
-        self.run = Some(start(&path, self.metric, self.ctx.clone()));
+        let old = self.data.clone().filter(|d| !full && d.path == path);
+        self.run = Some(start(&path, self.metric, old, self.ctx.clone()));
     }
 
     fn go(&mut self, to: u32) {
@@ -457,7 +464,8 @@ impl App {
     fn act(&mut self, ctx: &egui::Context, a: Act) {
         let path = |s: &Self, id: u32| s.data.as_ref().map(|d| d.tree.path_of(id).display().to_string()).unwrap_or_default();
         match a {
-            Act::Scan(p) => self.scan(p),
+            Act::Scan(p) => self.scan(p, false),
+            Act::Full(p) => self.scan(p, true),
             Act::Pick(id) => self.sel = Some(id),
             Act::Reveal(id) => {
                 if self.tab != Tab::Files {
@@ -602,8 +610,8 @@ impl App {
                     let (r, _) = ui.allocate_exact_size(vec2(118.0, 32.0), Sense::hover());
                     ui.painter().rect_filled(r, 6, th.raised);
                     ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{} s", secs(t)), strong(14.0), th.accent);
-                } else if main_button(ui, &th, "Neu scannen", th.accent, th.on_accent).on_hover_text("F5, liest alles neu von der Platte").clicked() {
-                    acts.push(Act::Scan(target));
+                } else if main_button(ui, &th, "Neu scannen", th.accent, th.on_accent).on_hover_text("F5 holt alle Änderungen seit dem letzten Scan\nUmschalt+F5 liest die ganze Platte neu").clicked() {
+                    acts.push(if ui.input(|i| i.modifiers.shift) { Act::Full(target) } else { Act::Scan(target) });
                 }
                 if icon_button(ui, &th, if th.dark { ic::SUN } else { ic::MOON }, if th.dark { "Helles Design" } else { "Dunkles Design" }, true).clicked() {
                     acts.push(Act::Dark(!th.dark));
@@ -1241,7 +1249,8 @@ impl App {
         }
         let find = egui::Id::unique("suche");
         if ctx.input(|i| i.key_pressed(K::F5)) {
-            acts.push(Act::Scan(d.map_or_else(|| self.input.clone(), |d| d.path.clone())));
+            let p = d.map_or_else(|| self.input.clone(), |d| d.path.clone());
+            acts.push(if ctx.input(|i| i.modifiers.shift) { Act::Full(p) } else { Act::Scan(p) });
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(K::F)) {
             ctx.memory_mut(|m| m.request_focus(find));
@@ -1360,7 +1369,7 @@ fn main() -> eframe::Result {
     wiz::init_pool();
     let ctx = Arc::new(OnceLock::new());
     let path = if path.to_lowercase().ends_with(".bin") { path } else { wiz::fix_drive(&path).display().to_string() };
-    let run = start(&path, Metric::Alloc, ctx.clone());
+    let run = start(&path, Metric::Alloc, None, ctx.clone());
     let opt = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("wiz").with_icon(egui::IconData { rgba: include_bytes!("../../assets/wiz-64.rgba").to_vec(), width: 64, height: 64 }).with_inner_size([1440.0, 900.0]).with_min_inner_size([960.0, 600.0]),
         ..Default::default()
@@ -1393,7 +1402,7 @@ mod tests {
             let ctx = egui::Context::default();
             theme::fonts(&ctx);
             let p = dir.display().to_string();
-            let run = start(&p, Metric::Alloc, Arc::new(OnceLock::new()));
+            let run = start(&p, Metric::Alloc, None, Arc::new(OnceLock::new()));
             let app = App::blank(Arc::new(OnceLock::new()), theme::DARK, true, p, run, channel().1);
             let mut s = Stage { ctx, app, time: 0.0, dir };
             s.settle();

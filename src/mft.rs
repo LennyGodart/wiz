@@ -18,9 +18,6 @@ use std::time::Instant;
 pub const ROOT: u32 = 5;
 /// $BadClus: Platzhalter für defekte Sektoren, behauptet so groß zu sein wie die ganze Platte.
 pub const BAD: u32 = 8;
-/// Kleinste Einheit beim Überspringen unbenutzter Bereiche.
-const GRAIN: u64 = 64 << 10;
-
 /// Messknöpfe über Umgebungsvariablen; die Vorgaben sind die gemessenen Bestwerte.
 fn knob(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -188,7 +185,7 @@ impl Layout {
     }
 
     /// Leseaufträge: (Position, erster Eintrag, Bytes). Überspringt Bereiche ohne benutzte Einträge.
-    fn plan(&self, rs: u64, chunk: u64) -> Vec<(u64, u32, u32)> {
+    fn plan(&self, rs: u64, chunk: u64, grain: u64) -> Vec<(u64, u32, u32)> {
         let (mut out, mut done) = (Vec::new(), 0u64);
         let used = |byte: u64, len: u64| {
             let (a, b) = (byte / rs / 8, (byte + len).div_ceil(rs * 8));
@@ -197,7 +194,7 @@ impl Layout {
         for &(off, len) in &self.segs {
             let mut p = 0;
             while p < len {
-                let g = GRAIN.min(len - p);
+                let g = grain.min(len - p);
                 if used(done + p, g) {
                     let rec = ((done + p) / rs) as u32;
                     match out.last_mut() {
@@ -257,7 +254,7 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
     let chunk = (knob("WIZ_BLOCK_KB", 512) as u64) << 10;
     let threads = knob("WIZ_THREADS", std::thread::available_parallelism().map_or(8, |n| n.get()));
     let depth = knob("WIZ_TIEFE", (48usize).div_ceil(threads).max(2));
-    let plan = lay.plan(rs as u64, chunk);
+    let plan = lay.plan(rs as u64, chunk, (knob("WIZ_KORN_KB", 64) as u64) << 10);
     prog.total.store(plan.iter().map(|p| p.2 as u64).sum::<u64>() / rs as u64, Relaxed);
     prof(&format!("{} Einträge, {} Aufträge, {} MB, {threads} Threads x {depth}, Weg: {}", lay.records, plan.len(), plan.iter().map(|p| p.2 as u64).sum::<u64>() >> 20, v.way), t0.elapsed());
 
@@ -372,12 +369,14 @@ pub fn scan(letter: char, root_path: &Path, prog: &Progress, t0: Instant) -> Res
     });
     let mut nodes = nodes?;
     let v = opened.get().ok_or("Laufwerk nicht offen")?;
-    let mut note = "";
+    let (mut note, mut mark) = ("", None);
     match fresh.and_then(|(mut live, ups)| {
         live::apply(&mut nodes, ups);
-        live.pull(v, &arena, &table) // was sich während des Lesens geändert hat
+        let ups = live.pull(v, &arena, &table)?; // was sich während des Lesens geändert hat
+        Ok((live, ups))
     }) {
-        Ok(ups) => {
+        Ok((live, ups)) => {
+            mark = Some(live.mark);
             prof(&format!("{} Änderungen während des Scans", ups.len()), t0.elapsed());
             live::apply(&mut nodes, ups);
         }
@@ -391,10 +390,53 @@ pub fn scan(letter: char, root_path: &Path, prog: &Progress, t0: Instant) -> Res
     }
     let mut t = Tree::new(nodes, arena, table, ROOT, root_path.to_path_buf());
     t.finish();
+    t.mark = mark;
     t.method = format!("MFT über {}{note}", v.way);
     t.secs = t0.elapsed().as_secs_f64();
     prof("Baum fertig", t0.elapsed());
     Ok(t)
+}
+
+/// Nur holen, was sich seit `old` geändert hat. Windows führt darüber lückenlos Buch; die Einträge
+/// der betroffenen Dateien werden frisch gelesen, alle Summen neu gerechnet.
+pub fn rescan(letter: char, old: &Tree, t0: Instant) -> Result<Tree, String> {
+    let mark = old.mark.as_ref().ok_or("kein Stand im Änderungsjournal")?;
+    if old.arena.crowded() {
+        return Err("Namensspeicher voll".into());
+    }
+    let (nodes, got) = std::thread::scope(|s| {
+        let got = s.spawn(|| {
+            let mut live = Live::resume(letter, mark)?;
+            let v = Volume::open(letter)?;
+            let ups = live.pull(&v, &old.arena, &old.table)?;
+            prof(&format!("  Journal: {} Einträge aktuell geholt", ups.len()), t0.elapsed());
+            Ok::<_, String>((live.mark, ups))
+        });
+        (copy(&old.nodes), got.join().unwrap_or(Err("abgestürzt".into())))
+    });
+    let (mut nodes, (mark, ups)) = (nodes, got?);
+    prof("Stand übernommen", t0.elapsed());
+    let count = ups.iter().filter(|(i, n)| old.nodes.get(*i as usize).copied().unwrap_or_default().differs(n, &old.arena)).count();
+    live::apply(&mut nodes, ups);
+    let mut t = Tree::new(nodes, old.arena.clone(), old.table.clone(), old.root, old.root_path.clone());
+    t.metric = old.metric;
+    t.finish();
+    t.mark = Some(mark);
+    t.method = format!("Änderungen seit dem letzten Scan: {count}");
+    t.secs = t0.elapsed().as_secs_f64();
+    prof("Baum fertig", t0.elapsed());
+    Ok(t)
+}
+
+/// Kopie mit allen Threads, mit etwas Luft für neue Dateien.
+fn copy(from: &[Node]) -> Vec<Node> {
+    use rayon::prelude::*;
+    const CH: usize = 1 << 15;
+    let mut out: Vec<Node> = Vec::with_capacity(from.len() + CH);
+    let p = Ptr(out.as_mut_ptr());
+    from.par_chunks(CH).enumerate().for_each(|(c, x)| unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), p.at(c * CH), x.len()) });
+    unsafe { out.set_len(from.len()) };
+    out
 }
 
 /// Eine MFT-Kopie auswerten (Entwicklung).
@@ -424,7 +466,7 @@ mod tests {
         bitmap[8..16].fill(0);
         bitmap[56..64].fill(0);
         let l = Layout { segs: vec![(1 << 20, 256 << 10), (8 << 20, 256 << 10)], records: 512, bitmap };
-        let p = l.plan(1024, 128 << 10);
+        let p = l.plan(1024, 128 << 10, 64 << 10);
         let k = 1u64 << 10;
         assert_eq!(p, vec![
             (1024 * k, 0, 65536),

@@ -4,6 +4,7 @@ pub mod live;
 pub mod mft;
 pub mod names;
 pub mod ntfs;
+pub mod relocate;
 pub mod sys;
 pub mod tree;
 pub mod walk;
@@ -74,7 +75,21 @@ pub fn fix_drive(path: &str) -> PathBuf {
     p
 }
 
-/// Liest immer alles neu von der Platte, auch beim zweiten Mal.
+/// Auf den neuesten Stand bringen. NTFS mit Adminrechten: nur die Änderungen holen, Bruchteil einer
+/// Sekunde. Geht das nicht, wird alles neu gelesen.
+pub fn rescan(old: &Tree, prog: &Progress) -> Result<Tree, String> {
+    let t0 = Instant::now();
+    let s = old.root_path.to_string_lossy().into_owned();
+    if let (Some(_), Some(letter)) = (&old.mark, s.chars().next()) {
+        match mft::rescan(letter.to_ascii_uppercase(), old, t0) {
+            Ok(t) => return Ok(t),
+            Err(e) => prof(&format!("Vollscan nötig: {e}"), t0.elapsed()),
+        }
+    }
+    scan(&s, prog)
+}
+
+/// Liest alles neu von der Platte.
 /// Ganzes NTFS-Laufwerk + Adminrechte: MFT. Alles andere: Ordner für Ordner.
 pub fn scan(path: &str, prog: &Progress) -> Result<Tree, String> {
     let p = fix_drive(path);

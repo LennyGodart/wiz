@@ -100,7 +100,7 @@ fn check(path: &str, count: usize) -> Result<(), String> {
     use std::collections::HashMap;
     let t = scan(path, &Progress::default())?;
     println!("{} in {:.1} ms", t.method, t.secs * 1e3);
-    let dirs: Vec<u32> = (0..t.nodes.len() as u32).filter(|&i| t.dir(i).is_some()).collect();
+    let dirs: Vec<u32> = (0..t.nodes.len() as u32).filter(|&i| t.dir(i).is_some() && t.nodes[i as usize].attrs & 0x400 == 0).collect(); // ohne Verknüpfungen
     let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
     let (mut same, mut size_bad, mut alloc_bad, mut missing, mut links, mut extra, mut locked, mut seen) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     for _ in 0..count {
@@ -160,10 +160,78 @@ fn check(path: &str, count: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Rescan messen und danach gegen einen Vollscan prüfen. `churn` ändert dazwischen Dateien.
+fn rescans(path: &str, rounds: usize) -> Result<(), String> {
+    let mut t = scan(path, &Progress::default())?;
+    println!("Vollscan {:.1} ms  [{}]", t.secs * 1e3, t.method);
+    let dir = wiz::fix_drive(path).join(format!("wiz-probe-{}", std::process::id()));
+    let mut held = Vec::new();
+    let mut ms = Vec::new();
+    for i in 0..rounds {
+        // anlegen, vergrößern, umbenennen, löschen, offen halten
+        let d = dir.join(format!("r{i}"));
+        std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+        for j in 0..40 {
+            let _ = std::fs::write(d.join(format!("datei{j}.bin")), vec![7u8; 1 + j * 3000]);
+        }
+        let _ = std::fs::rename(d.join("datei1.bin"), d.join("umbenannt mit längerem Namen.txt"));
+        let _ = std::fs::remove_file(d.join("datei2.bin"));
+        if i > 0 {
+            let _ = std::fs::rename(dir.join(format!("r{}", i - 1)).join("datei3.bin"), d.join("verschoben.bin"));
+        }
+        if let Ok(f) = std::fs::File::create(d.join("offen.log")) {
+            held.push(f);
+        }
+        for f in &mut held {
+            let _ = std::io::Write::write_all(f, &[1u8; 50_000]);
+        }
+        t = wiz::rescan(&t, &Progress::default())?;
+        println!("Rescan {:>6.1} ms  [{}]", t.secs * 1e3, t.method);
+        ms.push(t.secs * 1e3);
+        if t.mark.is_none() {
+            return Err("Rescan ging nicht über das Änderungsjournal".into());
+        }
+    }
+    ms.sort_by(f64::total_cmp);
+    println!("Median Rescan {:.1} ms", ms[ms.len() / 2]);
+    // gleicher Zeitpunkt auf beiden Wegen: Vollscan, dann sofort noch ein Rescan des alten Stands
+    let full = scan(path, &Progress::default())?;
+    let t = wiz::rescan(&t, &Progress::default())?;
+    let (mut bad, mut seen) = (0, 0);
+    let empty = wiz::Node::default();
+    for i in 0..full.nodes.len().max(t.nodes.len()) {
+        let (a, b) = (t.nodes.get(i).unwrap_or(&empty), full.nodes.get(i).unwrap_or(&empty));
+        if a.name == 0 && b.name == 0 {
+            continue;
+        }
+        seen += 1;
+        let same = (a.name == 0) == (b.name == 0) && (a.size, a.alloc, a.parent, a.attrs) == (b.size, b.alloc, b.parent, b.attrs) && t.arena.get(a.name) == full.arena.get(b.name);
+        if !same {
+            bad += 1;
+            if bad <= 12 {
+                println!("  anders: {} | Rescan {} / Vollscan {} Byte", if a.name != 0 { t.path_of(i as u32) } else { full.path_of(i as u32) }.display(), a.size, b.size);
+            }
+        }
+    }
+    println!("Vergleich Rescan gegen Vollscan: {seen} Einträge, {bad} verschieden");
+    drop(held);
+    std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())
+}
+
+/// MFT frisch ablegen (oder mit `dry` nur nachrechnen).
+fn relocate(path: &str, dry: bool) -> Result<(), String> {
+    let letter = path.chars().next().filter(|c| c.is_ascii_alphabetic() && path[1..].trim_end_matches('\\') == ":").ok_or("bitte ein Laufwerk angeben, z. B. C:")?;
+    let t = std::time::Instant::now();
+    let r = wiz::relocate::mft(letter.to_ascii_uppercase(), dry, |s| println!("{s}"))?;
+    println!("{} MB umgezogen in {:.1} s, Stücke vorher {}, nachher {}", (r.moved * r.cluster) >> 20, t.elapsed().as_secs_f64(), r.before.len(), r.after.len());
+    Ok(())
+}
+
 fn main() {
     init_pool();
     let mut path = String::from(".");
     let (mut depth, mut k, mut nfiles, mut rounds, mut probes, mut exts) = (2usize, 15usize, 20usize, 0usize, 0usize, 0usize);
+    let (mut again, mut moving) = (0usize, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut num = |flag: &str| -> usize {
@@ -179,15 +247,18 @@ fn main() {
             "--endungen" => exts = num("--endungen"),
             "--pruefen" => probes = num("--pruefen"),
             "--bench" => rounds = num("--bench"),
+            "--rescan" => again = num("--rescan"),
+            "--mft-neu" => moving = Some(false),
+            "--mft-probe" => moving = Some(true),
             "--mcp" => return mcp(),
             "-h" | "--help" => {
-                println!("wiz [PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖSSTE_DATEIEN=20]\n  --bench N   N Durchgänge messen\n  --endungen N Endungen nach Platzbedarf\n  --pruefen N N zufällige Ordner mit Windows vergleichen\n  --mcp       MCP-Server über stdin/stdout");
+                println!("wiz [PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖSSTE_DATEIEN=20]\n  --bench N   N Durchgänge messen\n  --endungen N Endungen nach Platzbedarf\n  --pruefen N N zufällige Ordner mit Windows vergleichen\n  --rescan N  N Rescans messen und mit einem Vollscan vergleichen (legt kurz Testdateien an)\n  --mft-probe C:  nachrechnen, ob sich die Dateiliste des Laufwerks frisch ablegen lässt\n  --mft-neu C:    Dateiliste frisch ablegen, damit die SSD sie schneller liest\n  --mcp       MCP-Server über stdin/stdout");
                 return;
             }
             _ => path = a,
         }
     }
-    let res = if probes > 0 { check(&path, probes) } else if rounds > 0 { bench(&path, rounds) } else { run(&path, depth, k, nfiles, exts).map(|t| print!("{t}")) };
+    let res = if let Some(dry) = moving { relocate(&path, dry) } else if again > 0 { rescans(&path, again) } else if probes > 0 { check(&path, probes) } else if rounds > 0 { bench(&path, rounds) } else { run(&path, depth, k, nfiles, exts).map(|t| print!("{t}")) };
     if let Err(e) = res {
         eprintln!("{e}");
         std::process::exit(1);

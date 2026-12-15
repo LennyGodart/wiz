@@ -4,6 +4,7 @@ use crate::names::{Arena, ExtTable};
 use rayon::prelude::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 
 pub const NONE: u32 = u32::MAX;
 /// Eigenes Bit in `Node::attrs`; Windows benutzt es dort nicht.
@@ -35,6 +36,13 @@ impl Node {
     #[inline]
     pub fn is_dir(&self) -> bool {
         self.attrs & DIR != 0
+    }
+    /// Andere Datei, anderer Ort oder andere Größe? Beide Namen liegen in derselben Arena, aber an
+    /// verschiedenen Stellen.
+    pub fn differs(&self, o: &Node, arena: &Arena) -> bool {
+        (self.name == 0) != (o.name == 0)
+            || (self.size, self.alloc, self.parent, self.mtime, self.attrs) != (o.size, o.alloc, o.parent, o.mtime, o.attrs)
+            || self.name != 0 && arena.get(self.name) != arena.get(o.name)
     }
 }
 
@@ -73,8 +81,10 @@ pub enum Metric {
 pub struct Tree {
     pub metric: Metric,
     pub nodes: Vec<Node>,
-    pub arena: Arena,
-    pub table: ExtTable,
+    pub arena: Arc<Arena>,
+    pub table: Arc<ExtTable>,
+    /// Stand im Änderungsjournal; None = der nächste Scan muss alles lesen
+    pub mark: Option<crate::live::Mark>,
     pub root: u32,
     pub root_path: PathBuf,
     /// Knoten -> Platz in `dirs` (NONE = Datei, leer oder nicht erreichbar)
@@ -123,12 +133,13 @@ fn cut(big: &mut Vec<(u64, u32)>) {
 }
 
 impl Tree {
-    pub fn new(nodes: Vec<Node>, arena: Arena, table: ExtTable, root: u32, root_path: PathBuf) -> Self {
+    pub fn new(nodes: Vec<Node>, arena: impl Into<Arc<Arena>>, table: impl Into<Arc<ExtTable>>, root: u32, root_path: PathBuf) -> Self {
         Tree {
             metric: Metric::default(),
             nodes,
-            arena,
-            table,
+            arena: arena.into(),
+            table: table.into(),
+            mark: None,
             root,
             root_path,
             dir_ix: vec![],
@@ -441,6 +452,8 @@ impl Tree {
         self.dirs = dirs;
         self.kids = kids;
         self.sort_exts();
+        // Hunderte MB Arbeitsspeicher zurückzugeben dauert: nicht darauf warten
+        std::thread::spawn(move || drop((acc, keyed, per, depth, dir_ids)));
         crate::prof("  fertig", t0.elapsed());
     }
 

@@ -44,9 +44,9 @@ impl Arena {
         at
     }
 
-    /// Alles bisher Belegte. Nur aufrufen, wenn kein Thread mehr schreibt.
-    pub fn bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.base, self.next.load(Relaxed)) }
+    /// Wird der Platz knapp? Jeder Rescan hängt neue Namen hinten an.
+    pub fn crowded(&self) -> bool {
+        self.next.load(Relaxed) > CAP / 4 * 3
     }
 
     /// # Safety
@@ -58,10 +58,17 @@ impl Arena {
 
     /// Name an einer Position; unsinnige Positionen liefern einen Platzhalter statt eines Absturzes.
     pub fn get(&self, at: u32) -> &str {
-        let (b, at) = (self.bytes(), at as usize);
-        let Some(h) = b.get(at..at + 2) else { return "?" };
+        // nur genau diesen Namen anfassen: nebenan darf ein anderer Thread gerade schreiben
+        let (at, end) = (at as usize, self.next.load(Relaxed));
+        if at + 2 > end {
+            return "?";
+        }
+        let h = unsafe { std::slice::from_raw_parts(self.base.add(at), 2) };
         let len = u16::from_le_bytes([h[0], h[1]]) as usize;
-        b.get(at + 2..at + 2 + len).and_then(|s| std::str::from_utf8(s).ok()).unwrap_or("?")
+        if at + 2 + len > end {
+            return "?";
+        }
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(self.base.add(at + 2), len) }).unwrap_or("?")
     }
 }
 
