@@ -5,10 +5,11 @@ use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
 use crate::tree::{Node, Tree, DIR};
 use crate::Progress;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const SCRIPT: &str = include_str!("shellport/scan.sh");
@@ -83,28 +84,51 @@ fn version(text: &str) -> Option<(u32, u32)> {
 
 /// Eine ältere Fassung versteht die Aufrufe unten nicht und würde stattdessen ihr Fenster öffnen.
 fn ready() -> Result<(), String> {
+    static GOOD: OnceLock<()> = OnceLock::new();
+    if GOOD.get().is_some() {
+        return Ok(());
+    }
     let a = shellport(&["--version"], &Progress::default())?;
     let text = String::from_utf8_lossy(&a.out);
-    match version(&text) {
-        Some(v) if v >= NEEDED => Ok(()),
-        _ => Err(format!("Für Server braucht wiz Shellport {}.{} oder neuer, installiert ist: {}", NEEDED.0, NEEDED.1, text.trim())),
+    if version(&text).is_none_or(|v| v < NEEDED) {
+        return Err(format!("Für Server braucht wiz Shellport {}.{} oder neuer, installiert ist: {}", NEEDED.0, NEEDED.1, text.trim()));
     }
+    refresh_plugin();
+    let _ = GOOD.set(());
+    Ok(())
 }
 
 /// Meint der Text einen Server? Es reicht, ihn zu nennen: `nas`, `NAS:/volume1`, `was liegt auf dem nas in /volume1`.
 pub fn find(text: &str) -> Result<Option<Target>, String> {
+    let text = text.trim();
     // Windows-Pfade brauchen kein Shellport, und unter Linux gibt es die Server-Ansicht nicht
-    if cfg!(not(windows)) || text.contains('\\') || text.trim().is_empty() || text.as_bytes().get(1) == Some(&b':') {
+    if cfg!(not(windows)) || text.contains('\\') || text.is_empty() || text.as_bytes().get(1) == Some(&b':') {
         return Ok(None);
     }
     ready()?;
+    match plain(text) {
+        Some(t) => Ok(Some(t)),
+        None => Ok(pick(text, &hosts()?)),
+    }
+}
+
+/// `NAS` und `NAS:/volume1` sagen schon alles. Ob es den Server gibt, merkt Shellport beim Messen.
+fn plain(text: &str) -> Option<Target> {
+    let (host, path) = match text.split_once(":/") {
+        Some((host, path)) => (host, path.trim_matches('/')),
+        None => (text.trim_end_matches(':'), ""),
+    };
+    (!host.is_empty() && !host.contains('/')).then(|| Target { host: host.into(), path: format!("/{path}") })
+}
+
+/// Die Liste dauert rund 10 s, sobald ein Server aus ist: Shellport fragt jeden, ob er antwortet.
+fn hosts() -> Result<Vec<String>, String> {
     let a = shellport(&["--hosts-json"], &Progress::default())?;
     if a.code != 0 {
         return Err(format!("Shellport: {}", a.err.trim()));
     }
     let v: Value = serde_json::from_slice(&a.out).map_err(|e| format!("Shellport: {e}"))?;
-    let hosts: Vec<String> = v.as_array().into_iter().flatten().filter_map(|h| Some(h["name"].as_str()?.to_owned())).collect();
-    Ok(pick(text, &hosts))
+    Ok(v.as_array().into_iter().flatten().filter_map(|h| Some(h["name"].as_str()?.to_owned())).collect())
 }
 
 fn pick(text: &str, hosts: &[String]) -> Option<Target> {
@@ -173,6 +197,21 @@ pub fn write_plugin() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Nummer in der ersten Zeile des Skripts: Sie steigt, wenn sich seine Ausgabe ändert.
+fn edition(script: &str) -> u32 {
+    script.lines().next().and_then(|l| l.strip_prefix("# wiz-scan ")?.trim().parse().ok()).unwrap_or(1)
+}
+
+/// Shellport arbeitet mit einer Kopie des Plugins. Ist ihr Skript älter, kommt dort das neue hin.
+/// Erlaubt ist es damit nicht: Shellport merkt die Änderung, zeigt sie und fragt den Menschen.
+fn refresh_plugin() {
+    let Some(dir) = std::env::var_os("APPDATA") else { return };
+    let file = PathBuf::from(dir).join(r"Shellport\plugins\wiz\scan.sh");
+    if std::fs::read_to_string(&file).is_ok_and(|old| edition(&old) < edition(SCRIPT)) {
+        let _ = std::fs::write(&file, SCRIPT.replace('\r', ""));
+    }
+}
+
 /// Auspacken, so weit es reicht. Eine angefangene letzte Zeile zählt nicht.
 fn unpack(data: &[u8]) -> String {
     let mut out = Vec::new();
@@ -181,47 +220,106 @@ fn unpack(data: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Baum aus den Zeilen des Servers. Was abgeschnitten wurde, steht je Ordner als ein Posten da.
+/// Die Stücke der Arbeiter zu einem Baum zusammensetzen. Was die Zeilen bedeuten, steht in `scan.sh`.
 fn build(text: &str, root: &str) -> Option<Tree> {
+    const GONE: u32 = u32::MAX;
+    const ELSEWHERE: u32 = 0x400;
     let (arena, table) = (Arena::new(), ExtTable::default());
     let (mut w, mut ec) = (NameWriter::new(&arena), ExtCache::new(&table, &arena));
     let mut nodes: Vec<Node> = Vec::new();
-    // je Ordner: was laut Server drin ist und noch keinem Eintrag zugeordnet wurde
-    let mut left: Vec<[i64; 4]> = Vec::new();
-    let mut counts = Vec::new();
-    let mut ids = HashMap::new();
+    // je Eintrag: Dateien und Ordner darin, erst nur die eigenen
+    let mut counts: Vec<(u32, u32)> = Vec::new();
+    // je Ordner, was noch keinem Eintrag zugeordnet ist: Platz, Größe, Anzahl
+    let mut left: Vec<[i64; 3]> = Vec::new();
+    // Ordner nach Kennung, und ob ihr Inhalt schon da ist: Dieselben Ordner können zweimal eingehängt sein
+    let mut dirs: HashMap<&str, (u32, bool)> = HashMap::new();
+    let mut links = HashSet::new();
+    // Nummer im Stück -> Nummer im Baum
+    let mut local: Vec<u32> = Vec::new();
     for line in text.lines() {
+        if line == "b" {
+            local.clear();
+            local.push(GONE);
+            continue;
+        }
         let (nums, name) = line.split_once(" /")?;
         let f: Vec<&str> = nums.split(' ').collect();
         let n = |i: usize| f.get(i)?.parse::<i64>().ok();
-        let (sum, own, size, files, folders) = (n(0)? * 512, n(4)? * 512, n(5)?, n(6)?, n(7)?);
-        let dir = *f.get(3)? == "d";
+        let time = |i: usize| Some(n(i)?.clamp(0, u32::MAX as i64) as u32);
+        let at = |i: usize| local.get(n(i)? as usize).copied();
         let id = nodes.len() as u32;
-        let parent = if id == 0 { 0 } else { *ids.get(&n(2)?)? };
-        if id > 0 {
-            for (l, x) in left[parent as usize].iter_mut().zip([sum, size, files, folders + dir as i64]) {
-                *l -= x;
+        match *f.first()? {
+            kind @ ("r" | "d") => {
+                let key = *f.get(3)?;
+                let start = kind == "r";
+                let known = dirs.get(key).copied();
+                // ein Startordner steht schon in der Liste der oberen Ebenen, nur sein Inhalt fehlt noch
+                let mine = match known {
+                    Some((i, false)) if start => i,
+                    Some(_) => GONE,
+                    None if start && id > 0 => GONE,
+                    None => {
+                        let parent = if start { 0 } else { at(2)? };
+                        if parent == GONE {
+                            GONE
+                        } else {
+                            if id > 0 {
+                                counts[parent as usize].1 += 1;
+                            }
+                            let st = w.push_str(if name.is_empty() { "/" } else { name });
+                            nodes.push(Node { alloc: (n(4)? * 512) as u64, parent, name: st.at, mtime: time(8)?, attrs: DIR, ..Default::default() });
+                            counts.push((0, 0));
+                            left.push([0; 3]);
+                            id
+                        }
+                    }
+                };
+                if mine != GONE {
+                    let inside = [n(5)? * 512, n(6)?, n(7)?];
+                    // die oberen Ebenen hören bei manchen Ordnern auf: leer heißt dort noch nichts
+                    let full = start || inside[2] > 0;
+                    dirs.insert(key, (mine, full));
+                    left[mine as usize] = inside;
+                    counts[mine as usize].0 = inside[2] as u32;
+                }
+                local.push(mine);
             }
+            kind @ ("f" | "h" | "m") => {
+                let parent = at(1)?;
+                if parent == GONE || kind == "h" && !links.insert(*f.get(2)?) {
+                    continue;
+                }
+                let up = parent as usize;
+                let st = w.push_str(name);
+                let mut node = Node { parent, name: st.at, ..Default::default() };
+                if kind == "m" {
+                    counts[up].1 += 1;
+                    (node.attrs, node.mtime) = (DIR | ELSEWHERE, time(2)?);
+                } else {
+                    let i = if kind == "f" { 2 } else { 3 };
+                    let (alloc, size) = (n(i)? * 512, n(i + 1)?);
+                    if kind == "f" {
+                        left[up].iter_mut().zip([alloc, size, 1]).for_each(|(l, x)| *l -= x);
+                    } else {
+                        counts[up].0 += 1;
+                    }
+                    (node.alloc, node.size, node.mtime, node.ext) = (alloc as u64, size as u64, time(i + 2)?, ec.id(st));
+                }
+                nodes.push(node);
+                counts.push((0, 0));
+                left.push([0; 3]);
+            }
+            _ => return None,
         }
-        if dir {
-            ids.insert(n(1)?, id);
-        }
-        left.push(if dir { [sum - own, size, files, folders] } else { [0; 4] });
-        counts.push((files as u32, folders as u32));
-        let st = w.push_str(if name.is_empty() { "/" } else { name });
-        nodes.push(Node {
-            size: if dir { 0 } else { size as u64 },
-            alloc: own as u64,
-            parent,
-            name: st.at,
-            mtime: n(8)?.clamp(0, u32::MAX as i64) as u32,
-            attrs: if dir { DIR } else { 0 },
-            ext: if dir { 0 } else { ec.id(st) },
-            short: 0,
-        });
     }
     if !nodes.first()?.is_dir() {
         return None;
+    }
+    // der Vater steht immer vor seinen Kindern
+    for i in (1..nodes.len()).rev() {
+        let (files, folders) = counts[i];
+        let up = &mut counts[nodes[i].parent as usize];
+        (up.0, up.1) = (up.0 + files, up.1 + folders);
     }
     for (i, l) in left.iter().enumerate().filter(|(_, l)| l[0] > 0 || l[1] > 0) {
         let st = w.push_str(&format!("({} kleinere Dateien)", l[2]));
@@ -245,6 +343,7 @@ fn refused(host: &str, a: &Answer) -> String {
         };
     }
     let text = match a.code {
+        0 if !a.out.is_empty() => "das Plugin in Shellport passt nicht zu diesem wiz. Dort entfernen und neu hinzufügen",
         3 if has("declined") => "nicht freigegeben",
         4 => "antwortet nicht",
         5 if has("nobody answered") => "keine Freigabe, Shellport wartet 2 Minuten auf dein Ja",
@@ -258,8 +357,15 @@ fn refused(host: &str, a: &Answer) -> String {
 
 pub fn scan(to: &Target, prog: &Progress) -> Result<Tree, String> {
     let t0 = Instant::now();
-    let a = shellport(&["--plugin-run", "wiz", "scan", "--host", &to.host, "--param", &format!("path={}", to.path), "--raw"], prog)?;
-    let mut t = read(&a.out, &a.err, to).ok_or_else(|| refused(&to.host, &a))?;
+    let run = |to: &Target| shellport(&["--plugin-run", "wiz", "scan", "--host", &to.host, "--param", &format!("path={}", to.path), "--raw"], prog);
+    let (mut to, mut a) = (to.clone(), run(to)?);
+    if a.code == 2 && a.err.contains("No allowed host") {
+        // kein genauer Name, vielleicht steckt er im Text
+        let exact = pick(&to.host, &hosts()?).ok_or_else(|| format!("Kein Ordner und kein Server: {}", to.host))?;
+        to.host = exact.host;
+        a = run(&to)?;
+    }
+    let mut t = read(&a.out, &a.err, &to).ok_or_else(|| refused(&to.host, &a))?;
     t.secs = t0.elapsed().as_secs_f64();
     Ok(t)
 }
@@ -321,7 +427,7 @@ mod tests {
         // nur der Ordner geht an den Server, als einziges Argument
         let sent: Vec<_> = scan["params"].as_array().unwrap().iter().filter(|p| p["local"] != true).collect();
         assert!(sent.len() == 1 && sent[0]["name"] == "path");
-        assert!(SCRIPT.len() < 96 * 1024 && SCRIPT.contains("find \"$1\"") && !SCRIPT.contains('\r'));
+        assert!(SCRIPT.len() < 96 * 1024 && SCRIPT.contains("top=$1\n") && !SCRIPT.contains('\r'));
     }
 
     #[test]
@@ -351,7 +457,7 @@ mod tests {
         std::fs::write(d.join("a/eins"), vec![1u8; 100_000]).unwrap();
         std::fs::write(d.join("a/b c/zwei\nZeilen $(id) ü"), vec![1u8; 50_000]).unwrap();
         std::fs::hard_link(d.join("a/eins"), d.join("a/b c/nochmal")).unwrap();
-        for p in [d.to_str().unwrap(), "/usr/share"] {
+        for p in [d.to_str().unwrap(), "/usr/share", "/usr"] {
             let a = run(Command::new("sh").args(["-c", SCRIPT, "shellport", p]), &Progress::default()).unwrap();
             let t = read(&a.out, &a.err, &Target { host: "Test".into(), path: p.into() }).unwrap();
             let du = Command::new("du").args(["-sB1", p]).output().unwrap();
@@ -377,17 +483,41 @@ mod tests {
     }
 
     #[test]
+    fn genaue_namen_ohne_liste() {
+        let p = |t: &str| plain(t).map(|t| t.label());
+        assert_eq!(p("NAS").as_deref(), Some("NAS:/"));
+        assert_eq!(p("NUT Server 2:/var/log/").as_deref(), Some("NUT Server 2:/var/log"));
+        assert_eq!(p("nas:").as_deref(), Some("nas:/"));
+        assert_eq!(p("was liegt auf dem nas in /volume1"), None);
+        assert_eq!(p("/volume1"), None);
+    }
+
+    #[test]
+    fn neueres_skript_erkennen() {
+        assert!(edition(SCRIPT) >= 2);
+        assert_eq!((edition("# Misst, was"), edition("# wiz-scan 7\r\nx"), edition("")), (1, 7, 1));
+    }
+
+    #[test]
     fn baum_vom_server() {
-        let l = "100 1 0 d 8 45000 5 2 1700000000 /srv\n60 2 1 d 8 25000 3 1 1700000001 /daten\n32 4 1 f 32 16000 1 0 1700000002 /film mit  Leer.mkv\n20 3 2 d 8 5000 1 0 5 /a / b\n";
-        let t = build(l, "NAS:/srv").unwrap();
+        // erst die oberen Ebenen, dann zwei Arbeiter; Ordner 1:9 hängt ein zweites Mal unter /doppelt
+        let top = "b\nr 1 0 1:1 8 32 16000 1 1700000000 /srv\nd 2 1 1:2 8 0 0 0 1700000001 /daten\nd 3 1 1:9 0 0 0 0 5 /a b\nm 1 7 /platte\nf 1 32 16000 1700000002 /film mit  Leer.mkv\n";
+        let one = "b\nr 1 0 1:2 8 20 9000 3 1700000001 /daten\nd 2 1 1:3 8 8 5000 1 5 /a / b\nd 3 1 1:9 0 8 10 1 5 /doppelt\nh 1 1:77 16 8000 6 /link\nf 1 16 8000 6 /drei\nf 3 8 10 5 /weg\n";
+        let two = "b\nr 1 0 1:9 0 8 10 1 5 /a b\nf 1 8 10 5 /da\nh 1 1:77 16 8000 6 /link2\n";
+        let t = build(&format!("{top}{one}{two}"), "NAS:/srv").unwrap();
+        let names = |i: u32| t.kids(i).iter().map(|&k| t.name(k)).collect::<Vec<_>>();
         let r = t.dir(t.root).unwrap();
-        assert_eq!((r.alloc, r.size, r.files, r.folders), (100 * 512, 45000, 5, 2));
-        let k = t.kids(t.root);
-        assert_eq!(k.iter().map(|&k| t.name(k)).collect::<Vec<_>>(), ["daten", "film mit  Leer.mkv", "(1 kleinere Dateien)"]);
-        let d = t.dir(k[0]).unwrap();
-        assert_eq!((d.alloc, d.files, d.folders), (60 * 512, 3, 1));
-        assert_eq!(t.label(k[1]), "NAS:/srv/film mit  Leer.mkv");
+        assert_eq!((r.alloc, r.size, r.files, r.folders), ((8 + 32 + 8 + 20 + 8 + 8 + 16 + 8) * 512, 16000 + 9000 + 5000 + 8000 + 10, 7, 4));
+        assert_eq!(names(t.root), ["daten", "film mit  Leer.mkv", "a b", "platte"]);
+        let daten = t.kids(t.root)[0];
+        assert_eq!(names(daten), ["a / b", "link", "drei", "(2 kleinere Dateien)"]);
+        let other = t.kids(t.root)[3];
+        assert!(t.elsewhere(other) && !t.elsewhere(daten));
+        assert_eq!(t.label(other), "NAS:/srv/platte");
+        assert_eq!(names(t.kids(t.root)[2]), ["da"]);
         assert!(build("", "x").is_none());
         assert!(build("quatsch", "x").is_none());
+        // so antwortete das Skript vor 0.2.3
+        assert!(build("100 1 0 d 8 45000 5 2 1700000000 /srv\n", "x").is_none());
     }
 }

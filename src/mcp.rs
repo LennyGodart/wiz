@@ -42,7 +42,7 @@ struct Seen {
 impl Seen {
     /// Liegt der gefragte Ordner in dieser Messung?
     fn folder(&self, want: &Target) -> Option<u32> {
-        if self.server.host != want.host || self.at.elapsed().as_secs() > FRESH {
+        if !self.server.host.eq_ignore_ascii_case(&want.host) || self.at.elapsed().as_secs() > FRESH {
             return None;
         }
         let below = want.path.strip_prefix(self.server.path.trim_end_matches('/'))?;

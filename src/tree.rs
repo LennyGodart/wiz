@@ -240,13 +240,13 @@ impl Tree {
         p
     }
 
-    /// Liegt auf einem Server, also nicht zum Öffnen oder Löschen.
-    /// Hier hängt ein anderes Laufwerk, sein Inhalt fehlt in diesem Baum. Nur unter Linux, Windows führt
-    /// unter demselben Bit Verknüpfungen.
+    /// Hier hängt ein anderes Laufwerk, sein Inhalt fehlt in diesem Baum. Nicht bei
+    /// Windows-Platten, dort heißt dasselbe Bit Verknüpfung.
     pub fn elsewhere(&self, i: u32) -> bool {
-        cfg!(not(windows)) && self.is_dir(i) && self.nodes[i as usize].attrs & 0x400 != 0
+        (cfg!(not(windows)) || self.is_remote()) && self.is_dir(i) && self.nodes[i as usize].attrs & 0x400 != 0
     }
 
+    /// Liegt auf einem Server, also nicht zum Öffnen oder Löschen.
     pub fn is_remote(&self) -> bool {
         self.counts.is_some()
     }
