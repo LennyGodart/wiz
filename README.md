@@ -73,7 +73,11 @@ Ist eine Datei unter Windows noch geöffnet, nennt wiz das Programm und bietet a
 
 ## Server ansehen
 
-Die Windows-Version kann auch Linux-Server messen. Dafür braucht sie Shellport, einen eigenen SSH-Client, der noch nicht öffentlich ist. Oben ins Feld kommt dann zum Beispiel `NAS:/volume1`. Auf dem Server wird nichts installiert und nichts verändert, dort laufen nur `find` und `awk`.
+Die Windows-Version kann auch Linux-Server messen. Dafür braucht sie Shellport ab 2.3, einen eigenen SSH-Client, der noch nicht öffentlich ist. Oben ins Feld kommt dann zum Beispiel `NAS:/volume1`.
+
+wiz ist dort ein Plugin. Beim ersten Server zeigt wiz den Ordner, der einmal in Shellport unter Einstellungen, Plugins hinzugefügt wird (im Terminal: `wiz --shellport-plugin`). Shellport zeigt das Skript und fragt vor jeder Messung, bis man einen Server auf „Immer“ stellt. Umgekehrt kann Shellport wiz auch selbst starten, per Rechtsklick auf einen Server.
+
+Auf dem Server wird nichts installiert und nichts verändert, dort läuft nur [`scan.sh`](src/shellport/scan.sh) mit `find` und `awk`. Wer eine Messung stoppt, bekommt sofort die Anzeige zurück; der Server liest seinen Durchgang mit niedrigster Priorität noch zu Ende.
 
 ## Für KI-Agenten
 
@@ -128,7 +132,7 @@ Bei BitLocker und in anderen Sonderfällen liest wiz über das Laufwerk von Wind
 | `src/disk.rs` | überlappendes Lesen |
 | `src/live.rs` | Änderungsjournal |
 | `src/relocate.rs` | Dateiliste frisch ablegen |
-| `src/remote.rs` | Server über Shellport |
+| `src/remote.rs`, `src/shellport/` | Server über Shellport |
 | `src/remove.rs` | Löschen mit und ohne Papierkorb |
 | `src/tree.rs`, `src/names.rs` | Baum, Summen, Namen |
 | `src/walk.rs` | Scan Ordner für Ordner |

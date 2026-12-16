@@ -267,6 +267,8 @@ struct App {
     ask: Option<(u32, bool)>,
     bin: Option<Deleting>,
     stuck: Option<Stuck>,
+    /// Ordner des Plugins, das in Shellport noch fehlt
+    plugin: Option<String>,
     note: Option<(String, bool, Instant)>,
 }
 
@@ -379,6 +381,7 @@ impl App {
             ask: None,
             bin: None,
             stuck: None,
+            plugin: None,
             note: None,
         }
     }
@@ -397,7 +400,10 @@ impl App {
             self.run = None;
             match res {
                 Ok(d) => self.arrive(d),
-                Err(e) => self.say(e, true),
+                Err(e) => match e.strip_prefix(wiz::remote::SETUP) {
+                    Some(dir) => self.plugin = Some(dir.into()),
+                    None => self.say(e, true),
+                },
             }
         }
         if let Some(res) = self.bin.as_ref().and_then(|b| b.rx.try_recv().ok()) {
@@ -1454,7 +1460,7 @@ impl App {
             let (done, total) = (run.prog.done.load(Relaxed), run.prog.total.load(Relaxed));
             progress(ui, &th, Rect::from_min_size(pos2(x, r.min.y + 88.0), vec2(w, 22.0)), (total > 0).then(|| done as f32 / total as f32));
             // ein Server meldet sich erst, wenn er fertig ist
-            let what = if cfg!(windows) && done == 0 && !run.path.contains('\\') { "Shellport fragt nach deiner Freigabe, dann misst der Server".into() } else { format!("{} Einträge gelesen", num(done)) };
+            let what = if cfg!(windows) && done == 0 && !run.path.contains('\\') { "Wenn Shellport nachfragt, bitte dort freigeben".into() } else { format!("{} Einträge gelesen", num(done)) };
             left(ui, x, r.min.y + 132.0, &what, font(13.0), th.soft, w - 110.0);
             let mut c = ui.new_child(egui::UiBuilder::new().id_salt("stoppen").max_rect(Rect::from_min_max(pos2(r.max.x - 116.0, r.min.y + 119.0), r.max)));
             if (Button { icon: Sign::Stop, ink: Some(th.danger), text: "Stoppen", min: 100.0, ..Default::default() }).show(&mut c, &th).clicked() {
@@ -1538,6 +1544,33 @@ impl App {
         }
     }
 
+    /// Beim ersten Server: so kommt das Plugin nach Shellport.
+    fn set_up(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let Some(dir) = &self.plugin else { return };
+        let th = self.th;
+        let mut again = false;
+        let body = |ui: &mut Ui| {
+            ui.label(egui::RichText::new("Server misst wiz über Shellport. Dort fehlt noch das Plugin, das geht einmalig so:").color(th.soft));
+            for step in ["1.  In Shellport Einstellungen, Plugins öffnen", "2.  „Plugin hinzufügen“ und diesen Ordner wählen:"] {
+                ui.label(step);
+            }
+            ui.add(egui::Label::new(egui::RichText::new(dir).font(strong(13.0))).wrap_mode(egui::TextWrapMode::Wrap));
+            ui.label("3.  „Ansehen und einrichten“ anklicken, bestätigen und hier noch einmal messen");
+        };
+        let close = dialog(ctx, &th, "Plugin in Shellport einrichten", body, |ui, _| {
+            again = (Button { icon: Sign::Rescan, ink: Some(th.accent), text: "Messen", ..Default::default() }).show(ui, &th).clicked();
+            if (Button { icon: Sign::Copy, text: "Pfad kopieren", ..Default::default() }).show(ui, &th).clicked() {
+                ui.ctx().copy_text(dir.clone());
+            }
+        });
+        if again {
+            acts.push(Act::Scan(self.input.clone()));
+        }
+        if close || again {
+            self.plugin = None;
+        }
+    }
+
     /// Löschen im Hintergrund starten. `close` nennt Programme, die vorher beendet werden sollen.
     fn remove(&mut self, ctx: &egui::Context, w: Wish, close: Option<Trouble>) {
         (self.ask, self.stuck) = (None, None);
@@ -1590,7 +1623,7 @@ impl App {
             let p = if p.is_dir() { p } else { p.parent().map(Into::into).unwrap_or(p) };
             acts.push(Act::Scan(p.display().to_string()));
         }
-        if self.ask.is_some() || self.stuck.is_some() {
+        if self.ask.is_some() || self.stuck.is_some() || self.plugin.is_some() {
             return;
         }
         let find = egui::Id::unique("suche");
@@ -1704,6 +1737,7 @@ impl App {
         } else {
             egui::CentralPanel::default().frame(frame(0, 0, 0, 0)).show(ui, |ui| self.waiting(ui, &mut acts));
         }
+        self.set_up(&ctx, &mut acts);
         drop(d); // damit Löschen und Umrechnen den Baum ändern dürfen
         for a in acts {
             self.act(&ctx, a);
@@ -2000,6 +2034,22 @@ mod tests {
         assert!(!s.dir.join("gross").exists() && s.dir.join("klein/text.txt").exists());
         let t = &s.app.data.as_ref().unwrap().tree;
         assert_eq!(t.dir(t.root).unwrap().files, 1);
+    }
+
+    #[test]
+    fn plugin_fenster_auch_ohne_scan() {
+        let mut s = Stage::new("plugin");
+        for leer in [false, true] {
+            if leer {
+                s.app.data = None;
+            }
+            s.app.plugin = Some("C:\\Plugin".into());
+            s.step(vec![]);
+            s.step(vec![]);
+            assert!(s.app.plugin.is_some());
+            s.key(K::Escape); // schließt nur, was auch zu sehen ist
+            assert!(s.app.plugin.is_none(), "leer: {leer}");
+        }
     }
 
     #[cfg(windows)]

@@ -1,6 +1,5 @@
-//! Symbole. Unter Windows kommen sie aus der Symbolschrift des Systems. Auf Linux gibt es keine,
-//! auf die man sich verlassen kann, dort zeichnet wiz sie selbst.
-use eframe::egui::{vec2, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke};
+//! Symbole, selbst gezeichnet: Auf eine Symbolschrift im System ist unter Linux kein Verlass.
+use eframe::egui::{vec2, Color32, Painter, Pos2, Rect, Shape, Stroke};
 use std::f32::consts::TAU;
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -22,35 +21,9 @@ pub enum Sign {
     Stop,
 }
 
-const DRAWN: bool = true;
-
 impl Sign {
-    /// Mittig um `at`, `size` wie eine Schriftgröße.
+    /// Mittig um `at`, `size` wie eine Schriftgröße. Auf einem Raster von 16 × 16, Mitte bei (8, 8).
     pub fn paint(self, p: &Painter, at: Pos2, size: f32, c: Color32) {
-        if DRAWN {
-            return self.draw(p, at, size, c);
-        }
-        let code = match self {
-            Sign::None => return,
-            Sign::Folder => '\u{E8D5}',
-            Sign::Open => '\u{E8A7}',
-            Sign::Search => '\u{E721}',
-            Sign::Copy => '\u{E8C8}',
-            Sign::Trash => '\u{E74D}',
-            Sign::Close => '\u{E711}',
-            Sign::Right => '\u{E76C}',
-            Sign::Rescan => '\u{E72C}',
-            Sign::Warn => '\u{E7BA}',
-            Sign::Up => '\u{E74A}',
-            Sign::Sun => '\u{E706}',
-            Sign::Moon => '\u{E708}',
-            Sign::Stop => '\u{E71A}',
-        };
-        p.text(at, Align2::CENTER_CENTER, code, FontId::new(size, FontFamily::Name("zeichen".into())), c);
-    }
-
-    /// Auf einem Raster von 16 × 16, Mitte bei (8, 8).
-    fn draw(self, p: &Painter, at: Pos2, size: f32, c: Color32) {
         let k = size / 16.0;
         let to = |x: f32, y: f32| at + vec2(x - 8.0, y - 8.0) * k;
         let pen = Stroke::new((size / 12.0).clamp(1.0, 2.2), c);

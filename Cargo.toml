@@ -1,6 +1,6 @@
 [package]
 name = "wiz"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Zeigt, was auf der Platte Platz braucht"
 authors = ["Lenny Godart"]

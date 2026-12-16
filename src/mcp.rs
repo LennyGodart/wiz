@@ -7,7 +7,7 @@ use wiz::remote::{self, Target};
 use wiz::{report, scan, Progress, Tree};
 
 #[cfg(windows)]
-const ABOUT: &str = "Scan a folder or drive and report what takes up space: total size, folder tree sorted by size, and the biggest files. Read-only. Works on this Windows PC ('C:', 'C:\\Users') and on the Linux servers saved in Shellport, written as 'name:/path' (names as in Shellport's list_hosts, e.g. 'NAS:/volume1'). On servers it reads with sudo, so it sees everything; the person confirms that in a Shellport window, which can take a while. Scan a whole server or volume once, then ask for its subfolders: those answers come from the same scan without asking the person again.";
+const ABOUT: &str = "Scan a folder or drive and report what takes up space: total size, folder tree sorted by size, and the biggest files. Read-only. Works on this Windows PC ('C:', 'C:\\Users') and on the Linux servers saved in Shellport, written as 'name:/path' (names as in Shellport's list_hosts, e.g. 'NAS:/volume1'). Servers are measured through the wiz plugin in Shellport, with sudo, so it sees everything; unless the person allowed it for good, Shellport asks them first, which can take a while. Scan a whole server or volume once, then ask for its subfolders: those answers come from the same scan without measuring again.";
 #[cfg(not(windows))]
 const ABOUT: &str = "Scan a folder or drive of this computer and report what takes up space: total size, folder tree sorted by size, and the biggest files. Read-only. Stays on the file system of the given folder; folders the current user may not read are counted as unreadable.";
 const PATH: &str = if cfg!(windows) { "Folder or drive to scan, e.g. 'C:', 'C:\\Users' or 'NAS:/volume1'" } else { "Folder to scan, e.g. '/' or '/home'" };
@@ -32,7 +32,7 @@ impl Detail {
     }
 }
 
-/// Die letzte Messung eines Servers. Jede neue muss der Mensch freigeben, deshalb lohnt das Aufheben.
+/// Die letzte Messung eines Servers. Eine neue dauert und braucht vielleicht eine Freigabe.
 struct Seen {
     server: Target,
     tree: Tree,
@@ -138,7 +138,7 @@ fn tool() -> Value {
         }},
     });
     if cfg!(windows) {
-        t["inputSchema"]["properties"]["fresh"] = json!({"type": "boolean", "description": "Servers only: measure again instead of using the last scan (asks the person again)"});
+        t["inputSchema"]["properties"]["fresh"] = json!({"type": "boolean", "description": "Servers only: measure again instead of using the last scan"});
     }
     t
 }

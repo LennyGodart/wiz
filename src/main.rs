@@ -170,7 +170,8 @@ const HELP: &str = "wiz [PFAD | SERVER:/PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDN
   --rescan N  N Rescans messen und mit einem Vollscan vergleichen (legt kurz Testdateien an)
   --mft-probe C:  nachrechnen, ob sich die Dateiliste des Laufwerks frisch ablegen lässt
   --mft-neu C:    Dateiliste frisch ablegen, damit die SSD sie schneller liest
-  --mcp       MCP-Server über stdin/stdout";
+  --mcp       MCP-Server über stdin/stdout
+  --shellport-plugin  den Plugin-Ordner für Shellport schreiben und seinen Pfad zeigen";
 #[cfg(not(windows))]
 const HELP: &str = "wiz [PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖSSTE_DATEIEN=20]
   --bench N   N Durchgänge messen
@@ -215,6 +216,24 @@ fn main() {
             "--mft-neu" => moving = Some(false),
             "--mft-probe" => moving = Some(true),
             "--mcp" => return mcp::serve(),
+            // so ruft Shellport wiz als Plugin auf
+            "--shellport" => {
+                match wiz::remote::handle() {
+                    Ok(text) => print!("{text}"),
+                    Err(why) => {
+                        eprintln!("{why}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            "--shellport-plugin" => {
+                match wiz::remote::write_plugin() {
+                    Ok(dir) => println!("{}", dir.display()),
+                    Err(why) => eprintln!("{why}"),
+                }
+                return;
+            }
             "-h" | "--help" => {
                 println!("{HELP}");
                 return;

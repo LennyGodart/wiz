@@ -164,7 +164,6 @@ pub fn fonts(ctx: &egui::Context) {
     let base = add("schrift", &["tahoma.ttf", "segoeui.ttf"]);
     let bold = add("schrift-fest", &["tahomabd.ttf", "segoeuib.ttf"]);
     let wide = add("segoe", &["segoeui.ttf"]);
-    let sym = add("symbole", &["SegoeIcons.ttf", "segmdl2.ttf"]);
     let rest = f.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let chain = |first: &str, ok: bool| {
         let mut v: Vec<String> = Vec::new();
@@ -177,10 +176,9 @@ pub fn fonts(ctx: &egui::Context) {
         v.extend(rest.clone());
         v
     };
-    let (normal, fest, zeichen) = (chain("schrift", base), chain("schrift-fest", bold), chain("symbole", sym));
+    let (normal, fest) = (chain("schrift", base), chain("schrift-fest", bold));
     f.families.insert(FontFamily::Proportional, normal);
     f.families.insert(FontFamily::Name("fest".into()), fest);
-    f.families.insert(FontFamily::Name("zeichen".into()), zeichen);
     ctx.set_fonts(f);
 }
 

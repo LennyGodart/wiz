@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Installer für wiz. Gebaut mit installer/bauen.ps1 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-  <Package Name="wiz" Manufacturer="wiz contributors" Version="$(Version)" UpgradeCode="7B0E6C1D-4A52-4E0B-9C57-2F3D86A1B9E4" Language="1031" Codepage="1252" Scope="perMachine">
+  <Package Name="wiz" Manufacturer="Lenny Godart" Version="$(Version)" UpgradeCode="7B0E6C1D-4A52-4E0B-9C57-2F3D86A1B9E4" Language="1031" Codepage="1252" Scope="perMachine">
     <SummaryInformation Description="Zeigt, was auf der Platte Platz braucht" />
     <!-- eine neuere oder gleiche Version ersetzt die alte ohne Nachfrage -->
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="Es ist schon eine neuere Version von wiz installiert." />
