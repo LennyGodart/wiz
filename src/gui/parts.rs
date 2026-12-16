@@ -1,6 +1,7 @@
 //! Bausteine der Oberfläche: eckig, mit Licht- und Schattenkante, wie klassische Windows-Programme.
 use crate::map::mix;
-use crate::theme::{font, ic, icons, strong, Theme};
+use crate::signs::Sign;
+use crate::theme::{font, strong, Theme};
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Layout, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 use std::sync::Arc;
 
@@ -76,7 +77,7 @@ pub fn title_bar(ui: &Ui, th: &Theme, r: Rect, title: &str) {
 
 #[derive(Default)]
 pub struct Button<'a> {
-    pub icon: &'a str,
+    pub icon: Sign,
     pub ink: Option<Color32>,
     pub text: &'a str,
     /// für Screenreader und den Hinweis beim Zeigen
@@ -94,7 +95,7 @@ impl Button<'_> {
         let (fill, ink) = self.fill.unwrap_or((th.raised, th.text));
         let ink = if self.off { mix(th.panel, th.mute, 0.6) } else { ink };
         let text = ui.painter().layout_no_wrap(self.text.into(), font(13.0), ink);
-        let (iw, gap) = (if self.icon.is_empty() { 0.0 } else { 16.0 }, if self.icon.is_empty() || self.text.is_empty() { 0.0 } else { 6.0 });
+        let (iw, gap) = (if self.icon == Sign::None { 0.0 } else { 16.0 }, if self.icon == Sign::None || self.text.is_empty() { 0.0 } else { 6.0 });
         let inside = iw + gap + text.size().x;
         let w = (inside + if self.text.is_empty() { 12.0 } else { 20.0 }).max(self.min).ceil();
         let (r, resp) = ui.allocate_exact_size(vec2(w, BUTTON), if self.off { Sense::hover() } else { Sense::click() });
@@ -107,7 +108,7 @@ impl Button<'_> {
         let mut x = (r.center().x - inside / 2.0 + push).round();
         let y = r.center().y + push;
         if iw > 0.0 {
-            ui.painter().text(pos2(x + 8.0, y), Align2::CENTER_CENTER, self.icon, icons(14.0), if self.off { ink } else { self.ink.unwrap_or(ink) });
+            self.icon.paint(ui.painter(), pos2(x + 8.0, y), 14.0, if self.off { ink } else { self.ink.unwrap_or(ink) });
             x += iw + gap;
         }
         ui.painter().galley(pos2(x, (y - text.size().y / 2.0).round()), text, ink);
@@ -149,7 +150,7 @@ pub fn tabs<T: Copy + PartialEq>(ui: &mut Ui, th: &Theme, row: Rect, now: T, ite
 }
 
 /// Eine Zeile im Menü: Zeichen, Name, rechts die Taste.
-pub fn entry(ui: &mut Ui, th: &Theme, icon: (&str, Color32), label: &str, key: &str, on: bool) -> bool {
+pub fn entry(ui: &mut Ui, th: &Theme, icon: (Sign, Color32), label: &str, key: &str, on: bool) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(264.0, 24.0), if on { Sense::click() } else { Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, label));
     let hot = on && (resp.hovered() || resp.has_focus());
@@ -157,7 +158,7 @@ pub fn entry(ui: &mut Ui, th: &Theme, icon: (&str, Color32), label: &str, key: &
         ui.painter().rect_filled(r, 0, th.select);
     }
     let c = if hot { th.on_select } else if on { th.text } else { mix(th.panel, th.mute, 0.6) };
-    ui.painter().text(pos2(r.min.x + 15.0, r.center().y), Align2::CENTER_CENTER, icon.0, icons(14.0), if hot || !on { c } else { icon.1 });
+    icon.0.paint(ui.painter(), pos2(r.min.x + 15.0, r.center().y), 14.0, if hot || !on { c } else { icon.1 });
     left(ui, r.min.x + 32.0, r.center().y, label, font(13.0), c, 170.0);
     right(ui, r.max.x - 10.0, r.center().y, key, font(12.0), if hot || !on { c } else { th.mute });
     if resp.clicked() {
@@ -217,7 +218,7 @@ pub fn dialog(ctx: &egui::Context, th: &Theme, title: &str, body: impl FnOnce(&m
         egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 16, top: 16, bottom: 16 }).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, ic::WARN, icons(30.0), th.notice);
+                Sign::Warn.paint(ui.painter(), r.center(), 30.0, th.notice);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     body(ui);

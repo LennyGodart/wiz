@@ -132,43 +132,6 @@ pub fn font(size: f32) -> FontId {
 pub fn strong(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("fest".into()))
 }
-pub fn icons(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("zeichen".into()))
-}
-
-/// Zeichen aus der Symbolschrift von Windows.
-#[cfg(windows)]
-pub mod ic {
-    pub const FOLDER: &str = "\u{E8D5}";
-    pub const OPEN: &str = "\u{E8A7}";
-    pub const SEARCH: &str = "\u{E721}";
-    pub const COPY: &str = "\u{E8C8}";
-    pub const TRASH: &str = "\u{E74D}";
-    pub const CLOSE: &str = "\u{E711}";
-    pub const RIGHT: &str = "\u{E76C}";
-    pub const RESCAN: &str = "\u{E72C}";
-    pub const WARN: &str = "\u{E7BA}";
-    pub const UP: &str = "\u{E74A}";
-    pub const SUN: &str = "\u{E706}";
-    pub const MOON: &str = "\u{E708}";
-}
-
-/// Zeichen aus den Schriften, die egui mitbringt.
-#[cfg(not(windows))]
-pub mod ic {
-    pub const FOLDER: &str = "\u{1F4C1}";
-    pub const OPEN: &str = "\u{1F5C1}";
-    pub const SEARCH: &str = "\u{1F50D}";
-    pub const COPY: &str = "\u{1F4CB}";
-    pub const TRASH: &str = "\u{1F5D1}";
-    pub const CLOSE: &str = "\u{2716}";
-    pub const RIGHT: &str = "\u{25B6}";
-    pub const RESCAN: &str = "\u{27F2}";
-    pub const WARN: &str = "\u{26A0}";
-    pub const UP: &str = "\u{2B06}";
-    pub const SUN: &str = "\u{2600}";
-    pub const MOON: &str = "\u{1F319}";
-}
 
 /// Eine Schrift wie Tahoma, soweit auf diesem Linux eine liegt.
 #[cfg(not(windows))]
@@ -185,7 +148,6 @@ pub fn fonts(ctx: &egui::Context) {
         }
         f.families.insert(family, chain);
     }
-    f.families.insert(FontFamily::Name("zeichen".into()), rest);
     ctx.set_fonts(f);
 }
 

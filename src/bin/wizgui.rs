@@ -5,6 +5,8 @@
 mod map;
 #[path = "../gui/parts.rs"]
 mod parts;
+#[path = "../gui/signs.rs"]
+mod signs;
 #[path = "../gui/theme.rs"]
 mod theme;
 
@@ -12,12 +14,13 @@ use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Key as K, Layout, P
 use map::{Focus, Map};
 use parts::{bevel, chip, dialog, entry, field, fit, focus_ring, gap, left, meter, progress, right, rule, sunk, tabs, title_bar, whole, Button, BUTTON};
 use rayon::prelude::*;
+use signs::Sign;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use theme::{bytes, font, ic, icons, kind_of, num, percent, secs, strong, Theme, FINAL, KINDS, OTHER};
+use theme::{bytes, font, kind_of, num, percent, secs, strong, Theme, FINAL, KINDS, OTHER};
 use wiz::remove::{self, Job, Trouble};
 use wiz::search::Pattern;
 use wiz::sys::{self, DriveInfo};
@@ -226,16 +229,16 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
     };
     let near = !t.is_remote();
     if t.is_dir(id) {
-        item(ui, (ic::FOLDER, th.folder), "Auf der Karte öffnen", "", true, Act::Zoom(id));
+        item(ui, (Sign::Folder, th.folder), "Auf der Karte öffnen", "", true, Act::Zoom(id));
     } else {
-        item(ui, (ic::OPEN, th.soft), "Datei öffnen", "", near, Act::Open(id));
+        item(ui, (Sign::Open, th.soft), "Datei öffnen", "", near, Act::Open(id));
     }
-    item(ui, (ic::FOLDER, th.folder), SHOW, "", near, Act::Explorer(id));
-    item(ui, (ic::COPY, th.soft), "Pfad kopieren", "", true, Act::Copy(id));
+    item(ui, (Sign::Folder, th.folder), SHOW, "", near, Act::Explorer(id));
+    item(ui, (Sign::Copy, th.soft), "Pfad kopieren", "", true, Act::Copy(id));
     rule(ui, th);
     let can = removable(t, id);
-    item(ui, (ic::TRASH, th.soft), "In den Papierkorb …", "Entf", can, Act::Ask(id, false));
-    item(ui, (ic::CLOSE, th.danger), "Endgültig löschen …", "Umschalt+Entf", can, Act::Ask(id, true));
+    item(ui, (Sign::Trash, th.soft), "In den Papierkorb …", "Entf", can, Act::Ask(id, false));
+    item(ui, (Sign::Close, th.danger), "Endgültig löschen …", "Umschalt+Entf", can, Act::Ask(id, true));
 }
 
 /// Wurzel und Verwaltungsdateien von NTFS ($MFT, $LogFile …) lassen sich nicht löschen, auf Servern nichts.
@@ -607,7 +610,7 @@ impl App {
                 acts.push(Act::Scan(self.input.clone()));
             }
             ui.add_space(4.0);
-            let scan = Button { icon: ic::RESCAN, ink: Some(th.accent), text: "Neu scannen", hint: RESCAN, off: busy, min: 116.0, ..Default::default() };
+            let scan = Button { icon: Sign::Rescan, ink: Some(th.accent), text: "Neu scannen", hint: RESCAN, off: busy, min: 116.0, ..Default::default() };
             if scan.show(ui, &th).clicked() {
                 let target = d.map_or_else(|| self.input.clone(), |d| d.path.clone());
                 acts.push(if ui.input(|i| i.modifiers.shift) { Act::Full(target) } else { Act::Scan(target) });
@@ -634,9 +637,9 @@ impl App {
             let id = sel.map_or(0, |x| x.1);
             let near = sel.is_some_and(|(t, _)| !t.is_remote());
             for (icon, ink, hint, on, a) in [
-                (ic::FOLDER, th.folder, SHOW_SELECTED, near, Act::Explorer(id)),
-                (ic::COPY, th.text, "Pfad der Auswahl kopieren", sel.is_some(), Act::Copy(id)),
-                (ic::TRASH, th.text, "Auswahl in den Papierkorb (Entf)\nMit Umschalt+Entf endgültig löschen", sel.is_some_and(|(t, s)| removable(t, s)), Act::Ask(id, false)),
+                (Sign::Folder, th.folder, SHOW_SELECTED, near, Act::Explorer(id)),
+                (Sign::Copy, th.text, "Pfad der Auswahl kopieren", sel.is_some(), Act::Copy(id)),
+                (Sign::Trash, th.text, "Auswahl in den Papierkorb (Entf)\nMit Umschalt+Entf endgültig löschen", sel.is_some_and(|(t, s)| removable(t, s)), Act::Ask(id, false)),
             ] {
                 if (Button { icon, ink: Some(ink), hint, off: !on, ..Default::default() }).show(ui, &th).clicked() {
                     acts.push(a);
@@ -653,7 +656,7 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if (Button { icon: if th.dark { ic::SUN } else { ic::MOON }, hint: if th.dark { "Helle Farben" } else { "Dunkle Farben" }, ..Default::default() }).show(ui, &th).clicked() {
+                if (Button { icon: if th.dark { Sign::Sun } else { Sign::Moon }, hint: if th.dark { "Helle Farben" } else { "Dunkle Farben" }, ..Default::default() }).show(ui, &th).clicked() {
                     acts.push(Act::Dark(!th.dark));
                 }
             });
@@ -790,7 +793,7 @@ impl App {
         let place = Rect::from_min_max(pos2((x + 12.0).max(all.max.x - 260.0), all.min.y), pos2(all.max.x, all.min.y + BUTTON));
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt("suchfeld").max_rect(place));
         let r = field(&mut c, &mut self.query, id, "Suchen, auch *.mp4", place.width(), 26, 24);
-        c.painter().text(pos2(r.rect.min.x + 14.0, r.rect.center().y), Align2::CENTER_CENTER, ic::SEARCH, icons(13.0), th.mute);
+        Sign::Search.paint(c.painter(), pos2(r.rect.min.x + 14.0, r.rect.center().y), 13.0, th.mute);
         if r.changed() {
             self.hits = None;
             if !self.query.is_empty() {
@@ -801,7 +804,7 @@ impl App {
             let b = Rect::from_center_size(pos2(r.rect.max.x - 13.0, r.rect.center().y), vec2(22.0, 22.0));
             let x = c.interact(b, id.with("leeren"), Sense::click());
             x.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Suche leeren"));
-            c.painter().text(b.center(), Align2::CENTER_CENTER, ic::CLOSE, icons(10.0), if x.hovered() { th.text } else { th.mute });
+            Sign::Close.paint(c.painter(), b.center(), 10.0, if x.hovered() { th.text } else { th.mute });
             if x.on_hover_text("Suche leeren").clicked() {
                 self.query.clear();
                 self.hits = None;
@@ -924,7 +927,7 @@ impl App {
                     on_knob = resp.interact_pointer_pos().is_some_and(|q| q.x < mid + 10.0 && q.x > mid - 10.0);
                 }
                 if dir {
-                    p.text(pos2(x + 24.0, y), Align2::CENTER_CENTER, ic::FOLDER, icons(15.0), th.folder);
+                    Sign::Folder.paint(p, pos2(x + 24.0, y), 15.0, th.folder);
                 } else {
                     let k = d.kinds.get(t.nodes[id as usize].ext as usize).copied().unwrap_or(OTHER);
                     chip(ui, x + 24.0, y, KINDS[k as usize].1);
@@ -985,7 +988,7 @@ impl App {
                 let [text, _, mute] = self.row_back(ui, r, &resp, self.sel == Some(id));
                 let (y1, y2) = (r.min.y + 12.0, r.min.y + 27.0);
                 if t.is_dir(id) {
-                    ui.painter().text(pos2(r.min.x + 15.0, y1), Align2::CENTER_CENTER, ic::FOLDER, icons(15.0), th.folder);
+                    Sign::Folder.paint(ui.painter(), pos2(r.min.x + 15.0, y1), 15.0, th.folder);
                 } else {
                     let k = d.kinds.get(t.nodes[id as usize].ext as usize).copied().unwrap_or(OTHER);
                     chip(ui, r.min.x + 15.0, y1, KINDS[k as usize].1);
@@ -1048,7 +1051,7 @@ impl App {
         {
             let ui = &mut bar;
             ui.spacing_mut().item_spacing.x = 0.0;
-            if (Button { icon: ic::UP, hint: "Eine Ebene höher (Rücktaste)", off: self.root == t.root, ..Default::default() }).show(ui, &th).clicked() {
+            if (Button { icon: Sign::Up, hint: "Eine Ebene höher (Rücktaste)", off: self.root == t.root, ..Default::default() }).show(ui, &th).clicked() {
                 acts.push(Act::Zoom(t.nodes[self.root as usize].parent));
             }
             ui.add_space(4.0);
@@ -1077,7 +1080,7 @@ impl App {
                 }
                 if i > 0 {
                     let (r, _) = ui.allocate_exact_size(vec2(12.0, 20.0), Sense::hover());
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, ic::RIGHT, icons(8.0), th.mute);
+                    Sign::Right.paint(ui.painter(), r.center(), 8.0, th.mute);
                 }
                 let last = i + 1 == way.len();
                 let name = if id == t.root { d.path.as_str() } else { t.name(id) };
@@ -1297,7 +1300,7 @@ impl App {
             left(ui, x, r.min.y + 56.0, "Das Ziel ließ sich nicht lesen.", font(13.0), th.text, w);
             left(ui, x, r.min.y + 76.0, if cfg!(windows) { "Oben ein Laufwerk wählen oder einen Ordner oder Server eingeben." } else { "Oben ein Laufwerk wählen oder einen Ordner eingeben." }, font(13.0), th.soft, w);
             let mut c = ui.new_child(egui::UiBuilder::new().id_salt("nochmal").max_rect(Rect::from_min_size(pos2(x, r.max.y - 42.0), vec2(w, BUTTON))));
-            if (Button { icon: ic::RESCAN, ink: Some(th.accent), text: "Erneut versuchen", ..Default::default() }).show(&mut c, &th).clicked() {
+            if (Button { icon: Sign::Rescan, ink: Some(th.accent), text: "Erneut versuchen", ..Default::default() }).show(&mut c, &th).clicked() {
                 acts.push(Act::Scan(self.input.clone()));
             }
         }
@@ -1326,7 +1329,7 @@ impl App {
                 }
                 return;
             }
-            if (Button { icon: ic::TRASH, text: "In den Papierkorb", ..Default::default() }).show(ui, &th).clicked() {
+            if (Button { icon: Sign::Trash, text: "In den Papierkorb", ..Default::default() }).show(ui, &th).clicked() {
                 acts.push(Act::Delete(id, false));
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1505,7 +1508,7 @@ impl App {
             egui::Panel::top("rechte").exact_size(34.0).frame(frame(8, 8, 0, 0).fill(map::mix(th.panel, th.notice, 0.22))).show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, ic::WARN, icons(15.0), th.text);
+                    Sign::Warn.paint(ui.painter(), r.center(), 15.0, th.text);
                     if cfg!(not(windows)) {
                         ui.label(format!("{} Ordner gehören anderen Benutzern und fehlen hier. Alles misst im Terminal: sudo wiz {}", num(locked), d.as_ref().map_or("/", |d| &d.path)));
                         return;
