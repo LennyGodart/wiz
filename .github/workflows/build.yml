@@ -30,6 +30,13 @@ jobs:
       - name: Installer ausprobieren
         shell: pwsh
         run: ./installer/pruefen.ps1
+      - name: Ganzes Laufwerk lesen und mit Windows vergleichen
+        shell: pwsh
+        run: |
+          ./target/release/wiz.exe C: --bench 3
+          ./target/release/wiz.exe C: --pruefen 3000
+          ./target/release/wiz.exe C: --rescan 3
+          ./target/release/wiz.exe C:\Windows --bench 3
       - name: Dateien sammeln
         shell: bash
         run: mkdir paket && cp target/installer/*.msi target/release/wizgui.exe target/release/wiz.exe paket/

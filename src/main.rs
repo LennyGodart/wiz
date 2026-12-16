@@ -1,3 +1,5 @@
+mod mcp;
+
 use wiz::{human, init_pool, report, scan, Progress};
 
 fn run(path: &str, depth: usize, k: usize, nfiles: usize, exts: usize) -> Result<String, String> {
@@ -9,107 +11,6 @@ fn run(path: &str, depth: usize, k: usize, nfiles: usize, exts: usize) -> Result
         out += &format!("{:>10}  {:>9}  .{}\n", human(e.alloc), e.files, e.name);
     }
     Ok(out)
-}
-
-/// Jede Server-Abfrage musst du freigeben. Fragt die KI danach nach einem Unterordner, reicht das
-/// vorige Ergebnis, solange es jung ist.
-type Last = Option<(wiz::remote::Target, wiz::Tree, std::time::Instant)>;
-
-fn ask(last: &mut Last, path: &str, depth: usize, k: usize, nfiles: usize, fresh: bool) -> Result<String, String> {
-    let Some(to) = (if wiz::fix_drive(path).is_dir() { None } else { wiz::remote::find(path)? }) else {
-        return run(path, depth, k, nfiles, 0);
-    };
-    let known = |(old, t, at): &(wiz::remote::Target, wiz::Tree, std::time::Instant)| -> Option<String> {
-        let mut id = t.root;
-        let rest = if old.path == "/" { &to.path[..] } else { to.path.strip_prefix(&old.path)? };
-        if old.host != to.host || fresh || at.elapsed().as_secs() > 1800 || !(rest.is_empty() || rest.starts_with('/')) {
-            return None;
-        }
-        for p in rest.split('/').filter(|p| !p.is_empty()) {
-            id = t.kids(id).iter().copied().find(|&c| t.is_dir(c) && t.name(c) == p)?;
-        }
-        Some(format!("{}(gemessen vor {} min, neu messen mit fresh)\n", report(t, id, depth, k, nfiles), at.elapsed().as_secs() / 60))
-    };
-    if let Some(s) = last.as_ref().and_then(known) {
-        return Ok(s);
-    }
-    let t = wiz::remote::scan(&to)?;
-    let s = report(&t, t.root, depth, k, nfiles);
-    *last = Some((to, t, std::time::Instant::now()));
-    Ok(s)
-}
-
-/// Minimal MCP server: JSON-RPC 2.0, one message per line on stdin/stdout.
-fn mcp() {
-    use serde_json::{json, Value};
-    use std::io::{BufRead, Write};
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    let mut last: Last = None;
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        let line = line.trim_start_matches('\u{feff}'); // Windows pipes may prepend a BOM
-        if line.trim().is_empty() {
-            continue;
-        }
-        let msg: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(e) => {
-                let r = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":e.to_string()}});
-                let _ = writeln!(stdout, "{r}");
-                let _ = stdout.flush();
-                continue;
-            }
-        };
-        let Some(id) = msg.get("id").cloned() else { continue }; // notification: no reply
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        let result: Result<Value, (i64, String)> = match msg["method"].as_str().unwrap_or("") {
-            "initialize" => Ok(json!({
-                "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "wiz", "version": env!("CARGO_PKG_VERSION")}
-            })),
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": [{
-                "name": "scan_disk",
-                "description": "Scan a folder or drive and report what takes up space: total size, folder tree sorted by size, and the biggest files. Read-only. Works on this Windows PC ('C:', 'C:\\Users') and on the Linux servers saved in Shellport, written as 'name:/path' (names as in Shellport's list_hosts, e.g. 'NAS:/volume1'). On servers it reads with sudo, so it sees everything; the person confirms that in a Shellport window, which can take a while. Scan a whole server or volume once, then ask for its subfolders: those answers come from the same scan without asking the person again.",
-                "annotations": {"readOnlyHint": true},
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "Folder or drive to scan, e.g. 'C:', 'C:\\Users' or 'NAS:/volume1'"},
-                        "depth": {"type": "integer", "description": "Folder tree depth to show (default 2)"},
-                        "top": {"type": "integer", "description": "Entries shown per folder (default 15)"},
-                        "files": {"type": "integer", "description": "How many biggest files to list (default 20)"},
-                        "fresh": {"type": "boolean", "description": "Servers only: measure again instead of using the last scan (asks the person again)"}
-                    },
-                    "required": ["path"]
-                }
-            }]})),
-            "tools/call" => {
-                let a = &params["arguments"];
-                let n = |key: &str, def: u64| a[key].as_u64().unwrap_or(def) as usize;
-                if params["name"] != "scan_disk" {
-                    Err((-32602, format!("unknown tool: {}", params["name"])))
-                } else {
-                    match a["path"].as_str() {
-                        None => Ok(json!({"content":[{"type":"text","text":"missing 'path'"}],"isError":true})),
-                        Some(p) => Ok(match ask(&mut last, p, n("depth", 2), n("top", 15), n("files", 20), a["fresh"] == true) {
-                            Ok(t) => json!({"content":[{"type":"text","text":t}],"isError":false}),
-                            Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
-                        }),
-                    }
-                }
-            }
-            m => Err((-32601, format!("method not found: {m}"))),
-        };
-        let r = match result {
-            Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
-            Err((code, m)) => json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":m}}),
-        };
-        let _ = writeln!(stdout, "{r}");
-        let _ = stdout.flush();
-    }
 }
 
 /// Mehrere Durchgänge messen, jeder liest alles neu.
@@ -313,7 +214,7 @@ fn main() {
             "--rescan" => again = num("--rescan"),
             "--mft-neu" => moving = Some(false),
             "--mft-probe" => moving = Some(true),
-            "--mcp" => return mcp(),
+            "--mcp" => return mcp::serve(),
             "-h" | "--help" => {
                 println!("{HELP}");
                 return;

@@ -12,6 +12,7 @@ pub mod ntfs;
 pub mod relocate;
 pub mod remote;
 pub mod remove;
+pub mod search;
 #[cfg_attr(windows, path = "windows/sys.rs")]
 #[cfg_attr(not(windows), path = "linux/sys.rs")]
 pub mod sys;
@@ -28,58 +29,26 @@ pub use tree::{Metric, Node, Tree, NONE};
 pub struct Mark;
 
 use std::fmt::Write;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 /// Zeiten je Schritt nach stderr, wenn WIZ_PROFILE gesetzt ist.
-pub fn prof(label: &str, elapsed: std::time::Duration) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("WIZ_PROFILE").is_some()) {
-        eprintln!("  {:>7.1} ms  {label}", elapsed.as_secs_f64() * 1e3);
+pub fn prof(label: &str, took: Duration) {
+    static LOUD: LazyLock<bool> = LazyLock::new(|| std::env::var_os("WIZ_PROFILE").is_some());
+    if *LOUD {
+        eprintln!("  {:>7.1} ms  {label}", took.as_secs_f64() * 1e3);
     }
 }
 
+/// Wie weit ein Scan ist. Der Scan schreibt, die Oberfläche liest mit.
 #[derive(Default)]
 pub struct Progress {
+    /// gelesene Einträge
     pub done: AtomicU64,
-    /// 0 = unbekannt
+    /// erwartete Einträge, 0 = unbekannt
     pub total: AtomicU64,
-}
-
-/// Case-insensitive match: `*` and `?` wildcards if present, else substring.
-pub fn name_matches(pat: &str, name: &str) -> bool {
-    let (p, s) = (pat.as_bytes(), name.as_bytes());
-    if !p.iter().any(|&c| c == b'*' || c == b'?') {
-        return p.is_empty() || s.windows(p.len()).any(|w| w.eq_ignore_ascii_case(p));
-    }
-    // classic greedy glob with backtracking on the last '*'
-    // ganze Zeichen überspringen, „ë“ hat zwei Byte
-    let after = |i: usize| (i + 1..s.len()).find(|&i| name.is_char_boundary(i)).unwrap_or(s.len());
-    let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
-    while si < s.len() {
-        if pi < p.len() && p[pi] == b'?' {
-            pi += 1;
-            si = after(si);
-        } else if pi < p.len() && (p[pi] != b'*' && p[pi].eq_ignore_ascii_case(&s[si])) {
-            pi += 1;
-            si += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star = Some(pi);
-            mark = si;
-            pi += 1;
-        } else if let Some(st) = star {
-            pi = st + 1;
-            mark = after(mark);
-            si = mark;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 /// Einmal beim Start: tiefe Ordner brauchen beim Ordner-Scan viel Stapelspeicher.
@@ -87,34 +56,42 @@ pub fn init_pool() {
     let _ = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).build_global();
 }
 
-/// „C:“ allein hieße „aktueller Ordner auf C:“, gemeint ist praktisch immer das ganze Laufwerk.
-pub fn fix_drive(path: &str) -> PathBuf {
-    let mut p = PathBuf::from(path.trim().trim_matches('"'));
-    if cfg!(windows) && p.as_os_str().len() == 2 && p.to_string_lossy().ends_with(':') {
-        p.push("\\");
+/// Eingabe -> Pfad. „C:“ allein hieße „aktueller Ordner auf C:“, gemeint ist das ganze Laufwerk.
+pub fn fix_drive(input: &str) -> PathBuf {
+    let clean = input.trim().trim_matches('"');
+    match clean.as_bytes() {
+        [letter, b':'] if cfg!(windows) && letter.is_ascii_alphabetic() => format!("{clean}\\").into(),
+        _ => clean.into(),
     }
-    p
 }
 
 /// Gespeicherte MFT statt eines Laufwerks, zum Nachstellen von Fehlern.
 pub fn is_image(path: &str) -> bool {
-    cfg!(windows) && path.to_lowercase().ends_with(".bin") && std::path::Path::new(path).is_file()
+    cfg!(windows) && path.to_lowercase().ends_with(".bin") && Path::new(path).is_file()
 }
 
 /// Auf den neuesten Stand bringen. NTFS mit Adminrechten: nur die Änderungen holen, Bruchteil einer
 /// Sekunde. Geht das nicht, wird alles neu gelesen.
 pub fn rescan(old: &Tree, prog: &Progress) -> Result<Tree, String> {
+    let root = old.root_path.to_string_lossy();
     #[cfg(windows)]
-    let t0 = Instant::now();
-    let s = old.root_path.to_string_lossy().into_owned();
-    #[cfg(windows)]
-    if let (Some(_), Some(letter)) = (&old.mark, s.chars().next()) {
-        match mft::rescan(letter.to_ascii_uppercase(), old, t0) {
-            Ok(t) => return Ok(t),
-            Err(e) => prof(&format!("Vollscan nötig: {e}"), t0.elapsed()),
+    if let (Some(_), Some(letter)) = (&old.mark, drive_letter(&old.root_path)) {
+        let start = Instant::now();
+        match mft::rescan(letter, old, start) {
+            Err(why) => prof(&format!("Vollscan nötig: {why}"), start.elapsed()),
+            fresh => return fresh,
         }
     }
-    scan(&s, prog)
+    scan(&root, prog)
+}
+
+/// Buchstabe, wenn der Pfad ein ganzes Laufwerk meint (`C:\\`).
+#[cfg(windows)]
+fn drive_letter(path: &Path) -> Option<char> {
+    match path.as_os_str().as_encoded_bytes() {
+        [letter, b':', b'\\'] => Some(letter.to_ascii_uppercase() as char),
+        _ => None,
+    }
 }
 
 /// Liest alles neu von der Platte.
@@ -124,75 +101,72 @@ pub fn scan(path: &str, prog: &Progress) -> Result<Tree, String> {
     if is_image(path) {
         return mft::scan_image(path.as_ref(), prog);
     }
-    let p = fix_drive(path);
-    if !p.is_dir() {
-        if let Some(to) = remote::find(path)? {
-            return remote::scan(&to);
-        }
-        return Err(format!("Kein Ordner: {}", p.display()));
+    let folder = fix_drive(path);
+    if !folder.is_dir() {
+        return match remote::find(path)? {
+            Some(server) => remote::scan(&server),
+            None => Err(format!("Kein Ordner: {}", folder.display())),
+        };
     }
-    let p = std::path::absolute(&p).map_err(|e| e.to_string())?;
-    let t0 = Instant::now();
-    #[cfg(not(windows))]
-    let note = "Ordner für Ordner".to_owned();
+    let folder = std::path::absolute(folder).map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut method = String::from("Ordner für Ordner");
     #[cfg(windows)]
-    let s = p.to_string_lossy().into_owned();
-    #[cfg(windows)]
-    let b = s.as_bytes();
-    #[cfg(windows)]
-    let note = if b.len() == 3 && &b[1..] == b":\\" {
-        let letter = b[0].to_ascii_uppercase() as char;
-        if sys::is_admin() {
-            match mft::scan(letter, &p, prog, t0) {
-                Ok(t) => return Ok(t),
-                Err(e) => format!("Ordner für Ordner (MFT: {e})"),
-            }
-        } else {
-            "Ordner für Ordner (ohne Adminrechte)".into()
+    if let Some(letter) = drive_letter(&folder) {
+        let direct = if sys::is_admin() { mft::scan(letter, &folder, prog, start).map_err(|e| format!("MFT: {e}")) } else { Err("ohne Adminrechte".into()) };
+        match direct {
+            Ok(t) => return Ok(t),
+            Err(why) => method += &format!(" ({why})"),
         }
-    } else {
-        "Ordner für Ordner".into()
-    };
-    prog.done.store(0, Relaxed);
-    prog.total.store(0, Relaxed);
-    Ok(walk::scan(&p, prog, t0, note))
+    }
+    // der abgebrochene Versuch hat vielleicht schon gezählt
+    for n in [&prog.done, &prog.total] {
+        n.store(0, Ordering::Relaxed);
+    }
+    Ok(walk::scan(&folder, prog, start, method))
 }
 
-pub fn human(b: u64) -> String {
-    const U: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
-    let mut v = b as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < U.len() - 1 {
-        v /= 1024.0;
-        i += 1;
+/// Größe zum Lesen: `1.5 KB`.
+pub fn human(bytes: u64) -> String {
+    let step = (bytes.max(1).ilog2() / 10) as usize;
+    match ["", "KB", "MB", "GB", "TB", "PB", "EB"][step] {
+        "" => format!("{bytes} B"),
+        unit => format!("{:.1} {unit}", bytes as f64 / (1u64 << (10 * step)) as f64),
     }
-    if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
 }
 
-fn print_tree(out: &mut String, t: &Tree, id: u32, indent: &str, depth: usize, k: usize) {
-    let sep = if t.is_remote() { "/" } else { std::path::MAIN_SEPARATOR_STR };
-    if depth == 0 {
+/// Inhalt eines Ordners als eingerückte Zeilen mit Balken.
+fn print_tree(out: &mut String, t: &Tree, id: u32, level: usize, depth: usize, most: usize) {
+    if level == depth {
         return;
     }
-    let (total, kids) = (t.weight(id), t.kids(id));
-    for &c in kids.iter().take(k) {
-        let pct = if total == 0 { 0.0 } else { t.weight(c) as f64 * 100.0 / total as f64 };
-        let bar = "#".repeat((pct / 5.0).round() as usize);
-        let slash = if t.is_dir(c) { sep } else { "" };
-        let _ = writeln!(out, "{indent}{:>10} {pct:5.1}% {bar:<20} {}{slash}", human(t.weight(c)), t.name(c));
-        print_tree(out, t, c, &format!("{indent}  "), depth - 1, k);
+    let (all, kids, pad) = (t.weight(id).max(1) as f64, t.kids(id), level * 2);
+    let slash = if t.is_remote() { "/" } else { std::path::MAIN_SEPARATOR_STR };
+    for &kid in kids.iter().take(most) {
+        let share = t.weight(kid) as f64 / all;
+        let _ = writeln!(
+            out,
+            "{:pad$}{:>10} {:5.1}% {:<20} {}{}",
+            "",
+            human(t.weight(kid)),
+            share * 100.0,
+            "#".repeat((share * 20.0).round() as usize),
+            t.name(kid),
+            if t.is_dir(kid) { slash } else { "" }
+        );
+        print_tree(out, t, kid, level + 1, depth, most);
     }
-    if kids.len() > k {
-        let _ = writeln!(out, "{indent}{:>10} … {} weitere", "", kids.len() - k);
+    if kids.len() > most {
+        let _ = writeln!(out, "{:pad$}{:>10} … {} weitere", "", "", kids.len() - most);
     }
 }
 
 /// Ergebnis ab dem Ordner `from` als Text, für Kommandozeile und MCP.
 pub fn report(t: &Tree, from: u32, depth: usize, k: usize, nfiles: usize) -> String {
-    let mut out = String::new();
     let r = t.dir(from).copied().unwrap_or_default();
-    let _ = writeln!(out, "{}  {} belegt  {} Dateien  {} Ordner  {:.3} s  {}  ({} nicht lesbar)\n", t.label(from), human(r.alloc), r.files, r.folders, t.secs, t.method, t.errors);
-    print_tree(&mut out, t, from, "", depth, k);
+    let mut out = format!("{}  {} belegt  {} Dateien  {} Ordner  {:.3} s  {}  ({} nicht lesbar)\n\n", t.label(from), human(r.alloc), r.files, r.folders, t.secs, t.method, t.errors);
+    print_tree(&mut out, t, from, 0, depth, k);
     if nfiles > 0 {
         let _ = writeln!(out, "\nGrößte Dateien:");
         for &i in t.biggest.iter().filter(|&&i| t.is_under(i, from) && !(t.is_remote() && t.mtime(i) == 0)).take(nfiles) {
@@ -205,42 +179,52 @@ pub fn report(t: &Tree, from: u32, depth: usize, k: usize, nfiles: usize) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
-    fn ordner_scan() {
-        let dir = std::env::temp_dir().join(format!("wiz-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("a/b")).unwrap();
-        fs::create_dir_all(dir.join("leer")).unwrap();
-        fs::write(dir.join("root.bin"), vec![0u8; 100]).unwrap();
-        fs::write(dir.join("a/x.bin"), vec![0u8; 2000]).unwrap();
-        fs::write(dir.join("a/b/y.TXT"), vec![0u8; 30]).unwrap();
-        fs::write(dir.join("a/b/ohne"), b"").unwrap();
-        let t = scan(dir.to_str().unwrap(), &Progress::default()).unwrap();
-        fs::remove_dir_all(&dir).unwrap();
-        let r = t.dir(t.root).unwrap();
-        assert_eq!((r.size, r.files, r.folders, t.errors), (2130, 4, 3, 0));
-        let a = t.kids(t.root)[0];
-        assert_eq!((t.name(a), t.size(a)), ("a", 2030));
-        assert!(t.path_of(a).ends_with("a"));
-        let mut t = t;
-        t.metric = Metric::Size;
-        t.finish();
-        assert_eq!(t.biggest.iter().map(|&i| t.size(i)).collect::<Vec<_>>(), vec![2000, 100, 30, 0]);
-        assert_eq!(t.exts[t.ext_order[0] as usize].name, "bin");
-        assert_eq!(human(1536), "1.5 KB");
+    fn groessen() {
+        let want = [(0, "0 B"), (1023, "1023 B"), (1024, "1.0 KB"), (1536, "1.5 KB"), (5 << 30, "5.0 GB"), (u64::MAX, "16.0 EB")];
+        for (n, text) in want {
+            assert_eq!(human(n), text);
+        }
+    }
+
+    /// Der nächste Scan darf nicht in den Namensspeicher des vorigen schreiben.
+    #[test]
+    fn oft_hintereinander() {
+        let once = || {
+            let t = scan(concat!(env!("CARGO_MANIFEST_DIR"), "/src"), &Progress::default()).unwrap();
+            let mut names: Vec<String> = (0..t.nodes.len() as u32).map(|i| t.name(i).to_owned()).collect();
+            names.sort();
+            names
+        };
+        let first = once();
+        assert!(first.len() > 15);
+        for _ in 0..20 {
+            assert_eq!(once(), first);
+        }
     }
 
     #[test]
-    fn muster() {
-        assert!(name_matches("*.MP4", "clip.mp4"));
-        assert!(name_matches("cl?p*", "clip.mp4"));
-        assert!(!name_matches("*.mp4", "clip.mp3"));
-        assert!(name_matches("lip", "Clip.mp4"));
-        assert!(name_matches("", "x"));
-        assert!(name_matches("zo?", "Zoë") && name_matches("*?.txt", "ë.txt") && !name_matches("zo??", "Zoë"));
-        assert!(name_matches("a*b*c", "aXXbYYc"));
-        assert!(!name_matches("a*b*c", "aXXbYY"));
+    fn ordner_scan_und_bericht() {
+        let top = std::env::temp_dir().join(format!("wiz-ordner-{}", std::process::id()));
+        for d in ["musik/alt", "nichts"] {
+            std::fs::create_dir_all(top.join(d)).unwrap();
+        }
+        for (file, size) in [("bild.png", 100), ("musik/lied.mp3", 2000), ("musik/alt/Platte.MP3", 30), ("musik/alt/ohne", 0)] {
+            std::fs::write(top.join(file), vec![7u8; size]).unwrap();
+        }
+        let mut t = scan(top.to_str().unwrap(), &Progress::default()).unwrap();
+        std::fs::remove_dir_all(&top).unwrap();
+        t.metric = Metric::Size;
+        t.finish();
+        let all = t.dir(t.root).unwrap();
+        assert_eq!((all.size, all.files, all.folders, t.errors), (2130, 4, 3, 0));
+        let big = t.kids(t.root)[0];
+        assert_eq!((t.name(big), t.size(big), t.path_of(big)), ("musik", 2030, top.join("musik")));
+        assert_eq!(t.biggest.iter().map(|&i| t.size(i)).collect::<Vec<_>>(), [2000, 100, 30, 0]);
+        let most = &t.exts[t.ext_order[0] as usize];
+        assert_eq!((most.name.as_str(), most.files, most.size), ("mp3", 2, 2030));
+        let text = report(&t, t.root, 2, 1, 1);
+        assert!(text.contains("2.0 KB  95.3% ###################  musik") && text.contains("… 2 weitere") && text.contains("lied.mp3"), "{text}");
     }
 }

@@ -1,71 +1,89 @@
-//! Thin Win32/NT FFI. Only what wiz needs, declared by hand to avoid a big bindings crate.
-#![allow(non_snake_case)]
-
+//! Alles, was wiz unter Windows vom System braucht. Die paar Aufrufe sind von Hand beschrieben,
+//! das spart ein großes Zusatzpaket.
+use crate::ntfs::{u32le, u64le, unix};
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 
-type Handle = isize;
-const INVALID: Handle = -1;
-const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
-const STATUS_NO_SUCH_FILE: i32 = 0xC000_000Fu32 as i32;
+/// Offene Datei, offener Ordner oder Prozess; wird beim Verlassen geschlossen.
+struct Handle(isize);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// SYSTEMTIME: Jahr, Monat, Wochentag, Tag, Stunde, Minute, Sekunde, Millisekunde
+type SystemTime = [u16; 8];
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const c_void, disp: u32, flags: u32, tmpl: Handle) -> Handle;
-    fn CloseHandle(h: Handle) -> i32;
-    fn GetDiskFreeSpaceExW(root: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
-    fn GetLogicalDrives() -> u32;
-    fn GetFileInformationByHandleEx(h: Handle, class: u32, out: *mut c_void, len: u32) -> i32;
+    fn CreateFileW(name: *const u16, access: u32, share: u32, security: *const c_void, how: u32, flags: u32, template: isize) -> isize;
+    fn CloseHandle(h: isize) -> i32;
+    fn GetFileInformationByHandleEx(h: isize, class: u32, out: *mut c_void, len: u32) -> i32;
+    fn GetLastError() -> u32;
+    fn GetLogicalDriveStringsW(len: u32, out: *mut u16) -> u32;
+    fn GetDiskFreeSpaceExW(root: *const u16, mine: *mut u64, total: *mut u64, free: *mut u64) -> i32;
     fn GetVolumeInformationW(root: *const u16, name: *mut u16, nlen: u32, serial: *mut u32, maxc: *mut u32, flags: *mut u32, fs: *mut u16, fslen: u32) -> i32;
-    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
-    fn GetProcessTimes(h: Handle, start: *mut u64, end: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
-    fn TerminateProcess(h: Handle, code: u32) -> i32;
-    fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
-    fn FileTimeToLocalFileTime(ft: *const u64, out: *mut u64) -> i32;
-    fn FileTimeToSystemTime(ft: *const u64, st: *mut u16) -> i32;
+    fn GetCurrentProcess() -> isize;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+    fn GetProcessTimes(h: isize, start: *mut u64, end: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    fn TerminateProcess(h: isize, code: u32) -> i32;
+    fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+    fn FileTimeToSystemTime(time: *const u64, out: *mut SystemTime) -> i32;
+    fn SystemTimeToTzSpecificLocalTime(zone: *const c_void, utc: *const SystemTime, local: *mut SystemTime) -> i32;
 }
 
-#[link(name = "ntdll")]
+#[link(name = "advapi32")]
 extern "system" {
-    fn NtQueryDirectoryFile(
-        h: Handle, event: Handle, apc: *const c_void, apc_ctx: *const c_void, iosb: *mut usize,
-        buf: *mut c_void, len: u32, class: u32, single: u8, name: *const c_void, restart: u8,
-    ) -> i32;
+    fn OpenProcessToken(process: isize, access: u32, out: *mut isize) -> i32;
+    fn GetTokenInformation(token: isize, class: u32, out: *mut c_void, len: u32, need: *mut u32) -> i32;
 }
 
+/// SHFILEOPSTRUCTW
 #[repr(C)]
-struct ShFileOp {
-    hwnd: Handle,
-    func: u32,
+struct FileOp {
+    window: isize,
+    what: u32,
     from: *const u16,
     to: *const u16,
     flags: u16,
     aborted: i32,
-    mappings: *mut c_void,
+    names: *mut c_void,
     title: *const u16,
 }
 
 #[link(name = "shell32")]
 extern "system" {
-    fn IsUserAnAdmin() -> i32;
-    fn ShellExecuteW(hwnd: Handle, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
-    fn SHFileOperationW(op: *mut ShFileOp) -> i32;
+    fn ShellExecuteW(window: isize, verb: *const u16, file: *const u16, args: *const u16, dir: *const u16, show: i32) -> isize;
+    fn SHFileOperationW(op: *mut FileOp) -> i32;
 }
 
-/// Move a file/folder to the Recycle Bin. Windows warns first if it would be deleted permanently.
+/// Text für Windows: UTF-16 mit einer Null am Ende.
+pub fn wide(s: &str) -> Vec<u16> {
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    w.push(0);
+    w
+}
+
+/// In den Papierkorb legen. Passt es dort nicht hinein, fragt Windows selbst, ob es ganz weg soll.
 pub fn recycle(path: &str) -> Result<(), String> {
-    let mut from = wide(path);
-    from.push(0); // list is double-NUL terminated
-    // FO_DELETE; FOF_ALLOWUNDO | FOF_NOCONFIRMATION (we confirm in-app) | FOF_WANTNUKEWARNING
-    let mut op = ShFileOp { hwnd: 0, func: 3, from: from.as_ptr(), to: null(), flags: 0x40 | 0x10 | 0x4000, aborted: 0, mappings: std::ptr::null_mut(), title: null() };
-    match unsafe { SHFileOperationW(&mut op) } {
+    const DELETE: u32 = 3;
+    const UNDO: u16 = 0x40;
+    const QUIET: u16 = 0x10; // gefragt hat wiz schon
+    const WARN_IF_GONE: u16 = 0x4000;
+    let mut list = wide(path);
+    list.push(0); // eine Liste von Pfaden endet mit zwei Nullen
+    let mut op = FileOp { window: 0, what: DELETE, from: list.as_ptr(), to: null(), flags: UNDO | QUIET | WARN_IF_GONE, aborted: 0, names: null_mut(), title: null() };
+    let code = unsafe { SHFileOperationW(&mut op) };
+    match code {
         0 if op.aborted == 0 => Ok(()),
         // im Fenster von Windows abgebrochen: kein Fehler, also kein Text
         0 | 0x4C7 | 0x75 => Err(String::new()),
         0x20 | 0x21 => Err("wird gerade benutzt".into()),
         5 | 0x78 => Err("Windows erlaubt das Löschen nicht".into()),
-        code => Err(format!("Windows meldet Fehler {code:#x}")),
+        _ => Err(format!("Windows meldet Fehler {code:#x}")),
     }
 }
 
@@ -147,17 +165,17 @@ pub fn users(path: &str) -> Vec<User> {
 /// Genau diesen einen Prozess beenden.
 fn end(u: &User) -> Result<(), String> {
     // PROCESS_TERMINATE, PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE
-    let h = unsafe { OpenProcess(0x10_1001, 0, u.pid) };
-    if h == 0 {
-        return Err(format!("{} ließ sich nicht beenden", u.name));
-    }
+    let failed = || format!("{} ließ sich nicht beenden", u.name);
+    let h = match unsafe { OpenProcess(0x10_1001, 0, u.pid) } {
+        0 => return Err(failed()),
+        h => Handle(h),
+    };
     let mut t = [0u64; 4];
     let [a, b, c, d] = &mut t;
     // Nummer inzwischen an ein anderes Programm vergeben? Dann ist das gemeinte schon zu
-    let same = unsafe { GetProcessTimes(h, a, b, c, d) } != 0 && t[0] == u.start;
-    let ok = !same || unsafe { TerminateProcess(h, 1) != 0 && WaitForSingleObject(h, 5000) == 0 };
-    unsafe { CloseHandle(h) };
-    if ok { Ok(()) } else { Err(format!("{} ließ sich nicht beenden", u.name)) }
+    let same = unsafe { GetProcessTimes(h.0, a, b, c, d) } != 0 && t[0] == u.start;
+    let ok = !same || unsafe { TerminateProcess(h.0, 1) != 0 && WaitForSingleObject(h.0, 5000) == 0 };
+    ok.then_some(()).ok_or_else(failed)
 }
 
 /// Die genannten Programme beenden: Fenster erst bitten, nach 30 s erzwingen. Hat inzwischen ein
@@ -210,44 +228,52 @@ pub fn protected(path: &str) -> bool {
     p == env("USERPROFILE") || p.strip_prefix(&disk).and_then(|r| r.strip_prefix('\\')).is_some_and(|r| base.contains(&r))
 }
 
-pub fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
-}
-
+/// Läuft wiz mit vollen Adminrechten? (TokenElevation)
 pub fn is_admin() -> bool {
-    unsafe { IsUserAnAdmin() != 0 }
+    let (mut token, mut full, mut got) = (0isize, 0u32, 0u32);
+    if unsafe { OpenProcessToken(GetCurrentProcess(), 8, &mut token) } == 0 {
+        return false;
+    }
+    let token = Handle(token);
+    unsafe { GetTokenInformation(token.0, 20, (&raw mut full).cast(), 4, &mut got) != 0 && full != 0 }
 }
 
-/// Relaunch this exe elevated (UAC prompt). True if it started.
+/// wiz nochmal starten, diesmal mit der Frage von Windows nach Adminrechten. true = es läuft.
 pub fn relaunch_admin(args: &str) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let (op, exe, args) = (wide("runas"), wide(&exe.to_string_lossy()), wide(args));
-    unsafe { ShellExecuteW(0, op.as_ptr(), exe.as_ptr(), args.as_ptr(), null(), 1) > 32 }
+    std::env::current_exe().is_ok_and(|me| {
+        let (verb, me, args) = (wide("runas"), wide(&me.to_string_lossy()), wide(args));
+        // alles bis 32 ist eine Fehlernummer, auch das Nein in der Abfrage
+        unsafe { ShellExecuteW(0, verb.as_ptr(), me.as_ptr(), args.as_ptr(), null(), 1) > 32 }
+    })
 }
 
-/// (total, free) bytes of the volume holding `root` (e.g. "C:\").
-pub fn disk_space(root: &str) -> Option<(u64, u64)> {
-    let w = wide(root);
-    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-    (unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) } != 0).then_some((total, free))
-}
-
+/// Alle Laufwerke, wie Windows sie nennt: `C:\\`, `D:\\`, …
 pub fn drives() -> Vec<String> {
-    let m = unsafe { GetLogicalDrives() };
-    (0..26u8).filter(|i| m & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i) as char)).collect()
+    let mut all = [0u16; 26 * 4 + 1];
+    let n = unsafe { GetLogicalDriveStringsW(all.len() as u32, all.as_mut_ptr()) } as usize;
+    all[..n.min(all.len())].split(|&c| c == 0).filter(|d| !d.is_empty()).map(String::from_utf16_lossy).collect()
+}
+
+/// (gesamt, frei) in Byte
+fn disk_space(root: &[u16]) -> Option<(u64, u64)> {
+    let (mut total, mut free) = (0, 0);
+    let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), null_mut(), &mut total, &mut free) };
+    (ok != 0).then_some((total, free))
+}
+
+/// Vorhandenes öffnen, ohne andere zu stören; auch Ordner.
+fn open_existing(path: &str, access: u32, flags: u32) -> Option<Handle> {
+    let full = wide(&if path.starts_with(r"\\") { path.to_owned() } else { format!(r"\\?\{path}") });
+    let h = unsafe { CreateFileW(full.as_ptr(), access, 7, null(), 3, 0x0200_0000 | flags, 0) };
+    (h != -1).then_some(Handle(h))
 }
 
 /// FILE_STANDARD_INFO: belegt, Größe, Anzahl Hardlinks.
 fn standard_info(path: &str) -> Option<(u64, u64, u32)> {
-    let w = wide(&format!(r"\\?\{path}"));
     // ohne Datenzugriff; Verknüpfungen nicht folgen
-    let h = unsafe { CreateFileW(w.as_ptr(), 0x80, 7, null(), 3, 0x0220_0000, 0) };
-    if h == INVALID {
-        return None;
-    }
+    let h = open_existing(path, 0x80, 0x0020_0000)?;
     let mut o = [0u64; 3];
-    let ok = unsafe { GetFileInformationByHandleEx(h, 1, o.as_mut_ptr().cast(), 24) };
-    unsafe { CloseHandle(h) };
+    let ok = unsafe { GetFileInformationByHandleEx(h.0, 1, o.as_mut_ptr().cast(), 24) };
     (ok != 0).then_some((o[0], o[1], o[2] as u32))
 }
 /// (Größe, belegt)
@@ -278,7 +304,7 @@ pub fn drive_info(root: &str) -> Option<DriveInfo> {
     let (mut label, mut fs, mut z) = ([0u16; 261], [0u16; 261], [0u32; 3]);
     let [a, b, c] = &mut z;
     unsafe { GetVolumeInformationW(w.as_ptr(), label.as_mut_ptr(), 261, a, b, c, fs.as_mut_ptr(), 261) };
-    let (total, free) = disk_space(&root)?;
+    let (total, free) = disk_space(&w)?;
     let text = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(0)]);
     Some(DriveInfo { root, name: format!("{letter}:"), label: text(&label), fs: text(&fs), total, free })
 }
@@ -291,81 +317,103 @@ pub fn volume_serial(letter: char) -> Option<u32> {
     (unsafe { GetVolumeInformationW(w.as_ptr(), nul, 0, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), nul, 0) } != 0).then_some(s)
 }
 
-/// Unix-Sekunden -> Ortszeit „TT.MM.JJJJ HH:MM“.
+/// Unix-Sekunden -> Ortszeit „TT.MM.JJJJ HH:MM“, mit der Sommerzeit des jeweiligen Tages.
 pub fn fmt_time(unix: u32) -> String {
     if unix == 0 {
         return String::new();
     }
-    let ft = (unix as u64 + 11_644_473_600) * 10_000_000;
-    let (mut local, mut st) = (0u64, [0u16; 8]);
-    unsafe {
-        if FileTimeToLocalFileTime(&ft, &mut local) == 0 || FileTimeToSystemTime(&local, st.as_mut_ptr()) == 0 {
-            return String::new();
-        }
+    let time = (unix as u64 + 11_644_473_600) * 10_000_000;
+    let (mut utc, mut here) = (SystemTime::default(), SystemTime::default());
+    if unsafe { FileTimeToSystemTime(&time, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(null(), &utc, &mut here) == 0 } {
+        return String::new();
     }
-    format!("{:02}.{:02}.{:04} {:02}:{:02}", st[3], st[1], st[0], st[4], st[5])
+    let [year, month, _, day, hour, minute, ..] = here;
+    format!("{day:02}.{month:02}.{year:04} {hour:02}:{minute:02}")
 }
 
+/// Platz für einen Schwung Einträge, je Thread einmal. `u64`, weil Windows auf 8 Byte ausrichtet.
+struct Batch {
+    raw: Vec<u64>,
+    name: String,
+}
 thread_local! {
-    // u64 storage keeps entries 8-byte aligned as NT requires
-    static BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; 256 * 1024 / 8]);
+    static BATCH: RefCell<Batch> = RefCell::new(Batch { raw: vec![0; 32 << 10], name: String::new() });
 }
 
-fn rd32(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-fn rd64(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
-}
-
-/// List one directory with NtQueryDirectoryFile (FileDirectoryInformation, 256 KB batches).
-/// Calls f(name, attributes, size, allocated, last write in unix seconds, 0). Returns false if it couldn't be read.
+/// Einen Ordner auflisten: f(Name, Attribute, Größe, belegt, Änderung in Unix-Sekunden, 0).
+/// Attribut 0x400 steht nur bei echten Verknüpfungen, nicht bei Ordnern aus der Cloud.
+/// Liefert false, wenn er sich nicht (ganz) lesen lässt.
 pub fn list_dir(path: &str, mut f: impl FnMut(&str, u32, u64, u64, u32, u64)) -> bool {
-    let full = if path.starts_with(r"\\") { path.to_string() } else { format!(r"\\?\{path}") };
-    let w = wide(&full);
-    // FILE_LIST_DIRECTORY, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (needed for dirs)
-    let h = unsafe { CreateFileW(w.as_ptr(), 1, 7, null(), 3, 0x0200_0000, 0) };
-    if h == INVALID {
-        return false;
-    }
-    let ok = BUF.with(|b| {
-        let mut b = b.borrow_mut();
-        let len = b.len() * 8;
-        let mut restart = 1u8;
-        let mut name16: Vec<u16> = Vec::new();
+    const FULL_INFO: u32 = 14;
+    const FROM_START: u32 = 15;
+    const NO_MORE_FILES: u32 = 18;
+    const NOTHING_THERE: u32 = 2; // ganz leeres Laufwerk
+    let Some(dir) = open_existing(path, 1, 0) else { return false };
+    BATCH.with_borrow_mut(|Batch { raw, name }| {
+        let len = raw.len() * 8;
+        let mut class = FROM_START;
         loop {
-            let mut iosb = [0usize; 2];
-            let st = unsafe {
-                NtQueryDirectoryFile(h, 0, null(), null(), iosb.as_mut_ptr(), b.as_mut_ptr().cast(), len as u32, 1, 0, null(), restart)
-            };
-            restart = 0;
-            if st == STATUS_NO_MORE_FILES || st == STATUS_NO_SUCH_FILE {
-                return true;
+            if unsafe { GetFileInformationByHandleEx(dir.0, class, raw.as_mut_ptr().cast(), len as u32) } == 0 {
+                return matches!(unsafe { GetLastError() }, NO_MORE_FILES | NOTHING_THERE);
             }
-            if st < 0 {
-                return false;
-            }
-            let bytes = unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<u8>(), len) };
-            let mut off = 0usize;
+            class = FULL_INFO;
+            let mut rest = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), len) };
+            // FILE_FULL_DIR_INFO
             loop {
-                let e = &bytes[off..];
-                let next = rd32(e, 0) as usize;
-                let nlen = rd32(e, 60) as usize / 2;
-                name16.clear();
-                name16.extend((0..nlen).map(|i| u16::from_le_bytes([e[64 + 2 * i], e[65 + 2 * i]])));
-                if name16 != [46] && name16 != [46, 46] {
-                    let name = String::from_utf16_lossy(&name16);
-                    let attrs = rd32(e, 56);
-                    let alloc = if attrs & 0x10 != 0 { 0 } else { rd64(e, 48) };
-                    f(&name, attrs, rd64(e, 40), alloc, crate::ntfs::unix(rd64(e, 24)), 0);
+                let next = u32le(rest, 0) as usize;
+                let mut attrs = u32le(rest, 56);
+                let chars = rest[68..68 + u32le(rest, 60) as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+                name.clear();
+                name.extend(char::decode_utf16(chars).map(|c| c.unwrap_or('\u{FFFD}')));
+                // bei Verknüpfungen steht an Stelle 64 ihre Art; dieses Bit heißt „zeigt woanders hin“
+                if attrs & 0x400 != 0 && u32le(rest, 64) & 0x2000_0000 == 0 {
+                    attrs &= !0x400;
+                }
+                let used = if attrs & 0x10 != 0 { 0 } else { u64le(rest, 48) };
+                if name != "." && name != ".." {
+                    f(name, attrs, u64le(rest, 40), used, unix(u64le(rest, 24)), 0);
                 }
                 if next == 0 {
                     break;
                 }
-                off += next;
+                rest = &rest[next..];
             }
         }
-    });
-    unsafe { CloseHandle(h) };
-    ok
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordner_wie_die_standardbibliothek() {
+        let dir = std::env::var("SystemRoot").unwrap() + r"\System32";
+        let mut ours = Vec::new();
+        assert!(list_dir(&dir, |n, a, s, _, _, _| ours.push((n.to_owned(), a & 0x10 != 0, if a & 0x10 != 0 { 0 } else { s }))));
+        let mut want: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                let m = e.metadata().unwrap();
+                (e.file_name().to_string_lossy().into_owned(), m.is_dir(), if m.is_dir() { 0 } else { m.len() })
+            })
+            .collect();
+        (ours.sort(), want.sort());
+        assert!(ours.len() > 1000 && ours == want);
+        assert!(!list_dir(r"C:\gibt es nicht", |_, _, _, _, _, _| ()));
+    }
+
+    #[test]
+    fn laufwerke_und_zeit() {
+        let c = std::env::var("SystemDrive").unwrap() + r"\";
+        assert!(drives().contains(&c));
+        let i = drive_info(&c).unwrap();
+        assert!(i.total > i.free && i.free > 0 && i.fs == "NTFS" && i.root == c);
+        assert_eq!(drive_info(r"C:\Windows").map(|d| d.root), None);
+        // gleiche Uhrzeit in UTC, einmal Winter, einmal Sommer: höchstens die Sommerzeit liegt dazwischen
+        let hour = |t| fmt_time(t)[11..13].parse::<i32>().unwrap();
+        assert!([0, 1, -23].contains(&(hour(1_783_339_200) - hour(1_767_700_800))));
+        assert_eq!(fmt_time(0), "");
+    }
 }

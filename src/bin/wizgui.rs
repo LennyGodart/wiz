@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use theme::{bytes, font, ic, icons, kind_of, num, percent, secs, strong, Theme, FINAL, KINDS, OTHER};
 use wiz::remove::{self, Job, Trouble};
+use wiz::search::Pattern;
 use wiz::sys::{self, DriveInfo};
 use wiz::{Metric, Progress, Tree, NONE};
 
@@ -541,6 +542,7 @@ impl App {
     fn find(&self, d: &Data) -> Hits {
         let t = &d.tree;
         let (q, focus) = (self.query.trim(), self.focus);
+        let want = Pattern::new(q);
         let mut all: Vec<(u64, u32)> = t
             .nodes
             .par_iter()
@@ -552,7 +554,7 @@ impl App {
                         Focus::Kind(k) => !n.is_dir() && d.kinds.get(n.ext as usize).copied().unwrap_or(OTHER) == k,
                         Focus::Ext(e) => !n.is_dir() && n.ext == e,
                     }
-                    && (q.is_empty() || wiz::name_matches(q, t.arena.get(n.name)))
+                    && (q.is_empty() || want.matches(t.arena.get(n.name)))
                     && t.dir(n.parent).is_some()
             })
             .map(|(i, _)| (t.weight(i as u32), i as u32))

@@ -1,6 +1,6 @@
 //! Speicher für Millionen Dateinamen und die Tabelle der Endungen.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
 /// Adressraum reservieren und erst bei Bedarf mit Speicher füllen.
@@ -41,6 +41,8 @@ mod space {
 pub struct Arena {
     base: *mut u8,
     next: AtomicUsize,
+    /// für jede Arena eine andere; die Adresse taugt dafür nicht, die nächste kann dieselbe haben
+    pub id: u64,
 }
 unsafe impl Send for Arena {}
 unsafe impl Sync for Arena {}
@@ -58,7 +60,8 @@ impl Arena {
     pub fn new() -> Self {
         let base = space::reserve(CAP);
         assert!(!base.is_null(), "kein Adressraum für Namen");
-        Arena { base, next: AtomicUsize::new(0) }
+        static COUNT: AtomicU64 = AtomicU64::new(1);
+        Arena { base, next: AtomicUsize::new(0), id: COUNT.fetch_add(1, Relaxed) }
     }
 
     /// `len` Bytes (auf volle Blöcke gerundet) belegen; liefert die Position.

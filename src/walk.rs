@@ -51,10 +51,10 @@ pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Tree {
 fn folder(path: &str, all: &Shared) -> Folder {
     let (arena, table) = (all.arena, all.table);
     thread_local! {
-        // angefangene Namensblöcke je Thread wiederverwenden: (Arena-Adresse, Position, Ende)
-        static SPOT: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+        // angefangene Namensblöcke je Thread wiederverwenden: (Nummer der Arena, Position, Ende)
+        static SPOT: std::cell::Cell<(u64, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
     }
-    let key = arena as *const Arena as usize;
+    let key = arena.id;
     let spot = SPOT.get();
     let mut w = if spot.0 == key { NameWriter::resume(arena, spot.1, spot.2) } else { NameWriter::new(arena) };
     let mut ec = ExtCache::small(table, arena);
