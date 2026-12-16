@@ -117,7 +117,7 @@ mod tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             for (i, s) in ALL.into_iter().enumerate() {
                 let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("zeichen").with(i)));
-                s.draw(&p, pos2(100.0, 100.0), 16.0, Color32::WHITE);
+                s.paint(&p, pos2(100.0, 100.0), 16.0, Color32::WHITE);
                 let mut all = Rect::NOTHING;
                 p.for_each_shape(|x| all = all.union(x.shape.visual_bounding_rect()));
                 assert!(all.is_positive(), "{s:?} zeichnet nichts");
