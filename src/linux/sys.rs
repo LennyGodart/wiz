@@ -171,7 +171,8 @@ fn is_snapshot(path: &Path) -> bool {
     const PARENT: std::ops::Range<usize> = 312..328; // Kennung des Originals, sonst lauter Nullen
     let Ok(f) = std::fs::File::open(path) else { return true };
     let mut info = [0u64; 63];
-    if unsafe { libc::ioctl(f.as_raw_fd(), GET_SUBVOL_INFO as _, info.as_mut_ptr()) } != 0 {
+    // gelingt es, kommt je nach Kernel 0 oder 1 zurück
+    if unsafe { libc::ioctl(f.as_raw_fd(), GET_SUBVOL_INFO as _, info.as_mut_ptr()) } < 0 {
         return true;
     }
     info.iter().flat_map(|w| w.to_ne_bytes()).skip(PARENT.start).take(PARENT.len()).any(|b| b != 0)
