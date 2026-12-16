@@ -34,7 +34,7 @@ Eine neuere Version einfach darüber installieren. Die Programme sind nicht sign
 
 **Windows** fragt beim Start nach Adminrechten. Nur damit darf wiz die Dateiliste der Platte direkt lesen. Wer ablehnt, bekommt den langsameren Weg über die Ordner. Dateien und Explorer öffnet wiz immer ohne Adminrechte.
 
-**Linux** hat keine solche Dateiliste, dort liest wiz immer Ordner für Ordner, mit allen Prozessorkernen. Ordner anderer Benutzer fehlen; alles misst `sudo wiz /` im Terminal. Andere eingehängte Laufwerke zählen nicht mit, sie haben oben einen eigenen Knopf.
+**Linux** hat keine solche Dateiliste, dort liest wiz immer Ordner für Ordner, mit allen Prozessorkernen. Ordner anderer Benutzer fehlen; alles misst `sudo wiz /` im Terminal. Andere eingehängte Laufwerke zählen nicht mit: Sie stehen als „eigenes Laufwerk“ in der Liste und haben oben einen Knopf. Bei btrfs gehören alle Teile eines Laufwerks zusammen, also auch `/home` zu `/`. Schnappschüsse zählen nicht.
 
 ![wiz unter Linux](docs/screenshots/linux.png)
 
@@ -55,7 +55,7 @@ Das meiste davon ist reines Lesen: Die Dateiliste dieser Platte ist 5,7 GB groß
 
 - **Messlatte:** das ganze Laufwerk nach Dateiarten, rechts der freie Platz. Ein Klick filtert Karte und Dateiliste.
 - **Karte:** jede Datei eine Fläche, so groß wie ihr Platzbedarf. Doppelklick oder Mausrad geht in einen Ordner hinein, Rücktaste wieder hinaus.
-- **Listen:** Ordnerbaum, alle Dateien nach Größe, Endungen. Suche mit Teilen des Namens oder `*.mp4`, Groß und Klein ist egal.
+- **Listen:** Ordnerbaum, alle Dateien, Endungen. Ein Klick auf einen Spaltenkopf sortiert, ein zweiter dreht um. Suche mit Teilen des Namens oder `*.mp4`, Groß und Klein ist egal.
 - **Belegt oder Dateigröße:** Komprimierte Dateien und solche, die nur in der Cloud liegen, belegen weniger, als sie groß sind.
 
 | Taste | |
@@ -67,7 +67,7 @@ Das meiste davon ist reines Lesen: Die Dateiliste dieser Platte ist 5,7 GB groß
 | Rücktaste | Karte eine Ebene höher |
 | Entf | Auswahl in den Papierkorb, mit Rückfrage |
 | Umschalt+Entf | Auswahl endgültig löschen, mit Rückfrage |
-| Esc | Suche oder Filter aufheben |
+| Esc | laufenden Scan stoppen, sonst Suche oder Filter aufheben |
 
 Ist eine Datei unter Windows noch geöffnet, nennt wiz das Programm und bietet an, es zu beenden. Beim endgültigen Löschen werden Verknüpfungen nur selbst entfernt, ihr Ziel bleibt unberührt, und in eingehängte Laufwerke geht wiz nicht hinein. Die Grundordner des Systems und das eigene Benutzerverzeichnis lassen sich nicht als Ganzes löschen.
 
