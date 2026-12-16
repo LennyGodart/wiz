@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=wiz
+Comment=Zeigt, was auf der Platte Platz braucht
+Comment[en]=Shows what takes up space on your disk
+Exec=wizgui %f
+Icon=wiz
+Terminal=false
+Categories=System;Utility;Filesystem;
+MimeType=inode/directory;
+StartupWMClass=wiz

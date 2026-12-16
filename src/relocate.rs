@@ -128,7 +128,7 @@ pub struct Report {
 pub fn mft(letter: char, dry: bool, mut say: impl FnMut(String)) -> Result<Report, String> {
     let v = Device::control(&format!(r"\\.\{letter}:"))?;
     let geo = crate::ntfs::geometry(&Device::direct(&format!(r"\\.\{letter}:"), 0)?.read(0, 4096)?)?;
-    let info = crate::sys::drive_info(letter).ok_or("Laufwerk unbekannt")?;
+    let info = crate::sys::drive_info(&format!(r"{letter}:\")).ok_or("Laufwerk unbekannt")?;
     let clusters = info.total / geo.cluster;
     let f = Device::attributes(&format!(r"\\.\{letter}:\$MFT::$DATA"))?;
     let before = extents(&f)?;

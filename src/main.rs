@@ -2,7 +2,7 @@ use wiz::{human, init_pool, report, scan, Progress};
 
 fn run(path: &str, depth: usize, k: usize, nfiles: usize, exts: usize) -> Result<String, String> {
     let prog = Progress::default();
-    let t = if path.ends_with(".bin") { wiz::mft::scan_image(path.as_ref(), &prog)? } else { scan(path, &prog)? };
+    let t = scan(path, &prog)?;
     let mut out = report(&t, t.root, depth, k, nfiles);
     for &e in t.ext_order.iter().take(exts) {
         let e = &t.exts[e as usize];
@@ -126,6 +126,7 @@ fn bench(path: &str, rounds: usize) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 /// Gegenprobe: zufällige Ordner über die normale Windows-Schnittstelle auflisten und vergleichen.
 fn check(path: &str, count: usize) -> Result<(), String> {
     use std::collections::HashMap;
@@ -142,7 +143,7 @@ fn check(path: &str, count: usize) -> Result<(), String> {
         let p = t.path_of(d);
         let mut ours: HashMap<String, u32> = t.kids(d).iter().map(|&k| (t.name(k).to_string(), k)).collect();
         let mut found = Vec::new();
-        if !wiz::sys::list_dir(&p.to_string_lossy(), |n, a, s, al, _| found.push((n.to_string(), a, s, al))) {
+        if !wiz::sys::list_dir(&p.to_string_lossy(), |n, a, s, al, _, _| found.push((n.to_string(), a, s, al))) {
             locked += 1;
             continue;
         }
@@ -185,12 +186,13 @@ fn check(path: &str, count: usize) -> Result<(), String> {
         }
     }
     println!("{seen} Ordner geprüft ({locked} gesperrt): {same} gleich, {size_bad} falsche Größe, {alloc_bad} anderer belegter Platz, {missing} fehlen, {extra} zu viel, {links} weitere Hardlink-Namen");
-    if let Some(i) = wiz::sys::drive_info(path.chars().next().unwrap_or('C')) {
+    if let Some(i) = wiz::sys::drive_info(&t.root_path.to_string_lossy()) {
         println!("Belegt: wir {} / Windows {}", t.alloc(t.root), i.total - i.free);
     }
     Ok(())
 }
 
+#[cfg(windows)]
 /// Rescan messen und danach gegen einen Vollscan prüfen. `churn` ändert dazwischen Dateien.
 fn rescans(path: &str, rounds: usize) -> Result<(), String> {
     let mut t = scan(path, &Progress::default())?;
@@ -249,6 +251,7 @@ fn rescans(path: &str, rounds: usize) -> Result<(), String> {
     std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())
 }
 
+#[cfg(windows)]
 /// MFT frisch ablegen (oder mit `dry` nur nachrechnen).
 fn relocate(path: &str, dry: bool) -> Result<(), String> {
     let letter = path.chars().next().filter(|c| c.is_ascii_alphabetic() && path[1..].trim_end_matches('\\') == ":").ok_or("bitte ein Laufwerk angeben, z. B. C:")?;
@@ -256,6 +259,35 @@ fn relocate(path: &str, dry: bool) -> Result<(), String> {
     let r = wiz::relocate::mft(letter.to_ascii_uppercase(), dry, |s| println!("{s}"))?;
     println!("{} MB umgezogen in {:.1} s, Stücke vorher {}, nachher {}", (r.moved * r.cluster) >> 20, t.elapsed().as_secs_f64(), r.before.len(), r.after.len());
     Ok(())
+}
+
+#[cfg(windows)]
+const HELP: &str = "wiz [PFAD | SERVER:/PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖSSTE_DATEIEN=20]
+  --bench N   N Durchgänge messen
+  --endungen N Endungen nach Platzbedarf
+  --pruefen N N zufällige Ordner mit Windows vergleichen
+  --rescan N  N Rescans messen und mit einem Vollscan vergleichen (legt kurz Testdateien an)
+  --mft-probe C:  nachrechnen, ob sich die Dateiliste des Laufwerks frisch ablegen lässt
+  --mft-neu C:    Dateiliste frisch ablegen, damit die SSD sie schneller liest
+  --mcp       MCP-Server über stdin/stdout";
+#[cfg(not(windows))]
+const HELP: &str = "wiz [PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖSSTE_DATEIEN=20]
+  --bench N   N Durchgänge messen
+  --endungen N Endungen nach Platzbedarf
+  --mcp       MCP-Server über stdin/stdout";
+
+// Dateiliste und Änderungsjournal gibt es nur bei NTFS unter Windows
+#[cfg(not(windows))]
+fn check(_: &str, _: usize) -> Result<(), String> {
+    Err("--pruefen geht nur unter Windows".into())
+}
+#[cfg(not(windows))]
+fn rescans(_: &str, _: usize) -> Result<(), String> {
+    Err("--rescan geht nur unter Windows".into())
+}
+#[cfg(not(windows))]
+fn relocate(_: &str, _: bool) -> Result<(), String> {
+    Err("das geht nur unter Windows".into())
 }
 
 fn main() {
@@ -283,7 +315,7 @@ fn main() {
             "--mft-probe" => moving = Some(true),
             "--mcp" => return mcp(),
             "-h" | "--help" => {
-                println!("wiz [PFAD | SERVER:/PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖSSTE_DATEIEN=20]\n  --bench N   N Durchgänge messen\n  --endungen N Endungen nach Platzbedarf\n  --pruefen N N zufällige Ordner mit Windows vergleichen\n  --rescan N  N Rescans messen und mit einem Vollscan vergleichen (legt kurz Testdateien an)\n  --mft-probe C:  nachrechnen, ob sich die Dateiliste des Laufwerks frisch ablegen lässt\n  --mft-neu C:    Dateiliste frisch ablegen, damit die SSD sie schneller liest\n  --mcp       MCP-Server über stdin/stdout");
+                println!("{HELP}");
                 return;
             }
             _ => path = a,

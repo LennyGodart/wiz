@@ -85,7 +85,7 @@ pub struct Tree {
     pub arena: Arc<Arena>,
     pub table: Arc<ExtTable>,
     /// Stand im Änderungsjournal; None = der nächste Scan muss alles lesen
-    pub mark: Option<crate::live::Mark>,
+    pub mark: Option<crate::Mark>,
     /// Knoten, die Ordner sein könnten, aufsteigend und ohne Doppelte. Keiner darf fehlen; leer = unbekannt.
     pub known: Vec<u32>,
     /// nur bei Servern: echte (Dateien, Ordner) je Knoten, denn Kleinkram kommt dort zusammengefasst an
@@ -610,7 +610,7 @@ mod tests {
         assert_eq!(t.kids(5), &[10, 14]);
         assert_eq!(t.kids(10), &[11, 13]);
         assert_eq!(t.biggest, vec![12, 14, 13]);
-        assert_eq!(t.path_of(12), PathBuf::from("C:\\a\\b\\gross.bin"));
+        assert_eq!(t.path_of(12), ["C:\\", "a", "b", "gross.bin"].iter().collect::<PathBuf>());
         assert!(t.dir(30).is_none() && t.kids(30).is_empty());
         assert_eq!(t.all_files(), vec![12, 13, 14]);
         let bin = &t.exts[t.ext_order[0] as usize];

@@ -4168,7 +4168,9 @@ version = "0.2.0"
 dependencies = [
  "eframe",
  "flate2",
+ "libc",
  "rayon",
+ "rustix 1.1.6",
  "serde_json",
  "winresource",
 ]

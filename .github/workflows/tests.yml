@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, linux]
   pull_request:
   workflow_dispatch:
 
@@ -19,3 +19,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Alle Tests
         run: cargo test --locked
+
+  test-linux:
+    name: Tests (Linux)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Alle Tests
+        run: cargo test --locked
+      - name: Eingehängte Laufwerke bleiben beim Löschen unberührt (braucht root)
+        run: |
+          test=$(cargo test --locked --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -1)
+          sudo "$test" --ignored

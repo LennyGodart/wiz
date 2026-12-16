@@ -18,7 +18,6 @@ extern "system" {
     fn GetLogicalDrives() -> u32;
     fn GetFileInformationByHandleEx(h: Handle, class: u32, out: *mut c_void, len: u32) -> i32;
     fn GetVolumeInformationW(root: *const u16, name: *mut u16, nlen: u32, serial: *mut u32, maxc: *mut u32, flags: *mut u32, fs: *mut u16, fslen: u32) -> i32;
-    fn GetDriveTypeW(root: *const u16) -> u32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
     fn GetProcessTimes(h: Handle, start: *mut u64, end: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     fn TerminateProcess(h: Handle, code: u32) -> i32;
@@ -188,10 +187,27 @@ pub fn close_users(path: &str, agreed: &[User]) -> Result<(), String> {
     .unwrap_or_else(|| Err("Windows konnte die Programme nicht ermitteln".into()))
 }
 
-/// Open a file with its default app.
+/// Läuft über den Explorer, damit nichts unsere Adminrechte erbt.
+fn explorer(args: &str) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer.exe").raw_arg(args).spawn();
+}
+/// Mit dem Standardprogramm öffnen.
 pub fn open(path: &str) {
-    let (op, p) = (wide("open"), wide(path));
-    unsafe { ShellExecuteW(0, op.as_ptr(), p.as_ptr(), null(), null(), 1) };
+    explorer(&format!("\"{path}\""));
+}
+/// Im Explorer zeigen.
+pub fn show(path: &str) {
+    explorer(&format!("/select,\"{path}\""));
+}
+
+/// Die Grundordner von Windows und das eigene Benutzerprofil sind als Ganzes tabu.
+pub fn protected(path: &str) -> bool {
+    let p = path.to_lowercase();
+    let env = |k: &str| std::env::var(k).unwrap_or_default().to_lowercase();
+    let disk = env("SystemDrive");
+    let base = ["windows", "users", "program files", "program files (x86)", "programdata", "recovery", "boot", "efi"];
+    p == env("USERPROFILE") || p.strip_prefix(&disk).and_then(|r| r.strip_prefix('\\')).is_some_and(|r| base.contains(&r))
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -244,25 +260,27 @@ pub fn link_count(path: &str) -> Option<u32> {
 
 #[derive(Clone, Debug, Default)]
 pub struct DriveInfo {
-    pub letter: char,
+    /// `C:\\`
+    pub root: String,
+    /// `C:`
+    pub name: String,
     pub label: String,
     pub fs: String,
     pub total: u64,
     pub free: u64,
-    /// 2 = Wechsellaufwerk, 3 = fest, 4 = Netzwerk, 5 = CD
-    pub kind: u32,
 }
 
-pub fn drive_info(letter: char) -> Option<DriveInfo> {
+/// Angaben zu einem ganzen Laufwerk (`C:\\`), sonst None.
+pub fn drive_info(root: &str) -> Option<DriveInfo> {
+    let letter = root.chars().next().filter(|c| root.len() == 3 && c.is_ascii_alphabetic() && root.ends_with(":\\"))?.to_ascii_uppercase();
     let root = format!("{letter}:\\");
     let w = wide(&root);
-    let kind = unsafe { GetDriveTypeW(w.as_ptr()) };
     let (mut label, mut fs, mut z) = ([0u16; 261], [0u16; 261], [0u32; 3]);
     let [a, b, c] = &mut z;
     unsafe { GetVolumeInformationW(w.as_ptr(), label.as_mut_ptr(), 261, a, b, c, fs.as_mut_ptr(), 261) };
     let (total, free) = disk_space(&root)?;
     let text = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(0)]);
-    Some(DriveInfo { letter, label: text(&label), fs: text(&fs), total, free, kind })
+    Some(DriveInfo { root, name: format!("{letter}:"), label: text(&label), fs: text(&fs), total, free })
 }
 
 /// Seriennummer des Volumes (untere 32 Bit), um ein physisches Laufwerk sicher zuzuordnen.
@@ -301,8 +319,8 @@ fn rd64(b: &[u8], o: usize) -> u64 {
 }
 
 /// List one directory with NtQueryDirectoryFile (FileDirectoryInformation, 256 KB batches).
-/// Calls f(name, attributes, size, allocated, last_write). Returns false if it couldn't be read.
-pub fn list_dir(path: &str, mut f: impl FnMut(&str, u32, u64, u64, u64)) -> bool {
+/// Calls f(name, attributes, size, allocated, last write in unix seconds, 0). Returns false if it couldn't be read.
+pub fn list_dir(path: &str, mut f: impl FnMut(&str, u32, u64, u64, u32, u64)) -> bool {
     let full = if path.starts_with(r"\\") { path.to_string() } else { format!(r"\\?\{path}") };
     let w = wide(&full);
     // FILE_LIST_DIRECTORY, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (needed for dirs)
@@ -337,7 +355,9 @@ pub fn list_dir(path: &str, mut f: impl FnMut(&str, u32, u64, u64, u64)) -> bool
                 name16.extend((0..nlen).map(|i| u16::from_le_bytes([e[64 + 2 * i], e[65 + 2 * i]])));
                 if name16 != [46] && name16 != [46, 46] {
                     let name = String::from_utf16_lossy(&name16);
-                    f(&name, rd32(e, 56), rd64(e, 40), rd64(e, 48), rd64(e, 24));
+                    let attrs = rd32(e, 56);
+                    let alloc = if attrs & 0x10 != 0 { 0 } else { rd64(e, 48) };
+                    f(&name, attrs, rd64(e, 40), alloc, crate::ntfs::unix(rd64(e, 24)), 0);
                 }
                 if next == 0 {
                     break;

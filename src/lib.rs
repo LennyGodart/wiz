@@ -1,17 +1,31 @@
 //! wiz: zeigt, was auf der Platte Platz braucht. Schnell.
+#[cfg(windows)]
 pub mod disk;
+#[cfg(windows)]
 pub mod live;
+#[cfg(windows)]
 pub mod mft;
 pub mod names;
+#[cfg(windows)]
 pub mod ntfs;
+#[cfg(windows)]
 pub mod relocate;
 pub mod remote;
 pub mod remove;
+#[cfg_attr(windows, path = "windows/sys.rs")]
+#[cfg_attr(not(windows), path = "linux/sys.rs")]
 pub mod sys;
 pub mod tree;
 pub mod walk;
 
+#[cfg(windows)]
+pub use live::Mark;
 pub use tree::{Metric, Node, Tree, NONE};
+
+/// Nur NTFS führt ein Änderungsjournal, sonst liest jeder Scan alles neu.
+#[cfg(not(windows))]
+#[derive(Clone, Debug, Default)]
+pub struct Mark;
 
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -76,17 +90,24 @@ pub fn init_pool() {
 /// „C:“ allein hieße „aktueller Ordner auf C:“, gemeint ist praktisch immer das ganze Laufwerk.
 pub fn fix_drive(path: &str) -> PathBuf {
     let mut p = PathBuf::from(path.trim().trim_matches('"'));
-    if p.as_os_str().len() == 2 && p.to_string_lossy().ends_with(':') {
+    if cfg!(windows) && p.as_os_str().len() == 2 && p.to_string_lossy().ends_with(':') {
         p.push("\\");
     }
     p
 }
 
+/// Gespeicherte MFT statt eines Laufwerks, zum Nachstellen von Fehlern.
+pub fn is_image(path: &str) -> bool {
+    cfg!(windows) && path.to_lowercase().ends_with(".bin") && std::path::Path::new(path).is_file()
+}
+
 /// Auf den neuesten Stand bringen. NTFS mit Adminrechten: nur die Änderungen holen, Bruchteil einer
 /// Sekunde. Geht das nicht, wird alles neu gelesen.
 pub fn rescan(old: &Tree, prog: &Progress) -> Result<Tree, String> {
+    #[cfg(windows)]
     let t0 = Instant::now();
     let s = old.root_path.to_string_lossy().into_owned();
+    #[cfg(windows)]
     if let (Some(_), Some(letter)) = (&old.mark, s.chars().next()) {
         match mft::rescan(letter.to_ascii_uppercase(), old, t0) {
             Ok(t) => return Ok(t),
@@ -99,6 +120,10 @@ pub fn rescan(old: &Tree, prog: &Progress) -> Result<Tree, String> {
 /// Liest alles neu von der Platte.
 /// Ganzes NTFS-Laufwerk + Adminrechte: MFT. Alles andere: Ordner für Ordner, Server über Shellport.
 pub fn scan(path: &str, prog: &Progress) -> Result<Tree, String> {
+    #[cfg(windows)]
+    if is_image(path) {
+        return mft::scan_image(path.as_ref(), prog);
+    }
     let p = fix_drive(path);
     if !p.is_dir() {
         if let Some(to) = remote::find(path)? {
@@ -108,8 +133,13 @@ pub fn scan(path: &str, prog: &Progress) -> Result<Tree, String> {
     }
     let p = std::path::absolute(&p).map_err(|e| e.to_string())?;
     let t0 = Instant::now();
+    #[cfg(not(windows))]
+    let note = "Ordner für Ordner".to_owned();
+    #[cfg(windows)]
     let s = p.to_string_lossy().into_owned();
+    #[cfg(windows)]
     let b = s.as_bytes();
+    #[cfg(windows)]
     let note = if b.len() == 3 && &b[1..] == b":\\" {
         let letter = b[0].to_ascii_uppercase() as char;
         if sys::is_admin() {
@@ -140,7 +170,7 @@ pub fn human(b: u64) -> String {
 }
 
 fn print_tree(out: &mut String, t: &Tree, id: u32, indent: &str, depth: usize, k: usize) {
-    let sep = if t.is_remote() { "/" } else { "\\" };
+    let sep = if t.is_remote() { "/" } else { std::path::MAIN_SEPARATOR_STR };
     if depth == 0 {
         return;
     }

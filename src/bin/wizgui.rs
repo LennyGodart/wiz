@@ -29,6 +29,23 @@ const STRIP: f32 = 30.0;
 const BAR: f32 = 14.0;
 /// Mehr Treffer zeigt die Liste nicht an, gezählt werden alle.
 const SHOWN: usize = 5000;
+#[cfg(windows)]
+mod words {
+    pub const SHOW: &str = "Im Explorer zeigen";
+    pub const SHOW_SELECTED: &str = "Auswahl im Explorer zeigen";
+    pub const RESCAN: &str = "F5 holt alle Änderungen seit dem letzten Scan\nUmschalt+F5 liest die ganze Platte neu";
+    /// Zielfeld: Text im leeren Feld und beim Draufzeigen
+    pub const TARGET: (&str, &str) = ("Ordner oder Server, z. B. NAS", "Laufwerk, Ordner oder Server aus Shellport, Enter startet den Scan\nZum Beispiel D:, NAS oder GameServer:/var\nEin Ordner lässt sich auch ins Fenster ziehen");
+}
+#[cfg(not(windows))]
+mod words {
+    pub const SHOW: &str = "Im Dateimanager zeigen";
+    pub const SHOW_SELECTED: &str = "Auswahl im Dateimanager zeigen";
+    pub const RESCAN: &str = "Alles neu lesen (F5)";
+    pub const TARGET: (&str, &str) = ("Ordner, z. B. /home", "Laufwerk oder Ordner, Enter startet den Scan\nEin Ordner lässt sich auch ins Fenster ziehen");
+}
+use words::{RESCAN, SHOW, SHOW_SELECTED, TARGET};
+
 /// So lange dauert das Hineinfahren in einen Ordner.
 const ZOOM: f32 = 0.18;
 
@@ -66,8 +83,9 @@ fn start(path: &str, metric: Metric, old: Option<Arc<Data>>, ctx: Arc<OnceLock<e
     let since = Instant::now();
     let (p, pr) = (path.to_owned(), prog.clone());
     std::thread::spawn(move || {
-        let r = if p.to_lowercase().ends_with(".bin") {
-            wiz::mft::scan_image(std::path::Path::new(&p), &pr)
+        let image = wiz::is_image(&p);
+        let r = if image {
+            wiz::scan(&p, &pr)
         } else if let Some(d) = &old {
             wiz::rescan(&d.tree, &pr)
         } else {
@@ -81,8 +99,8 @@ fn start(path: &str, metric: Metric, old: Option<Arc<Data>>, ctx: Arc<OnceLock<e
             }
             let kinds = tree.exts.iter().map(|e| kind_of(&e.name)).collect();
             let root = tree.root_path.to_string_lossy().into_owned();
-            let drive = (root.len() == 3).then(|| sys::drive_info(root.chars().next()?)).flatten();
-            Data { tree, kinds, drive, path: if p.to_lowercase().ends_with(".bin") { p } else { root } }
+            let drive = sys::drive_info(&root);
+            Data { tree, kinds, drive, path: if image { p } else { root } }
         });
         let _ = tx.send(r);
         if let Some(c) = ctx.get() {
@@ -211,7 +229,7 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
     } else {
         item(ui, (ic::OPEN, th.soft), "Datei öffnen", "", near, Act::Open(id));
     }
-    item(ui, (ic::FOLDER, th.folder), "Im Explorer zeigen", "", near, Act::Explorer(id));
+    item(ui, (ic::FOLDER, th.folder), SHOW, "", near, Act::Explorer(id));
     item(ui, (ic::COPY, th.soft), "Pfad kopieren", "", true, Act::Copy(id));
     rule(ui, th);
     let can = removable(t, id);
@@ -220,16 +238,11 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
 }
 
 /// Wurzel und Verwaltungsdateien von NTFS ($MFT, $LogFile …) lassen sich nicht löschen, auf Servern nichts.
-/// Die Grundordner von Windows und das eigene Benutzerprofil sind als Ganzes tabu.
 fn removable(t: &Tree, id: u32) -> bool {
-    if t.is_remote() || id == t.root || t.nodes[id as usize].parent == t.root && t.name(id).starts_with('$') {
+    if t.is_remote() || id == t.root || t.nodes[id as usize].parent == t.root && cfg!(windows) && t.name(id).starts_with('$') {
         return false;
     }
-    let p = t.label(id).to_lowercase();
-    let env = |k: &str| std::env::var(k).unwrap_or_default().to_lowercase();
-    let disk = env("SystemDrive");
-    let base = ["windows", "users", "program files", "program files (x86)", "programdata", "recovery", "boot", "efi"];
-    p != env("USERPROFILE") && p.strip_prefix(&disk).and_then(|r| r.strip_prefix('\\')).is_none_or(|r| !base.contains(&r))
+    !sys::protected(&t.label(id))
 }
 
 /// „VLC, Runtime Broker (gehört zu Windows)“
@@ -242,12 +255,6 @@ fn who(users: &[sys::User]) -> String {
         }
     }
     names.join(", ")
-}
-
-/// Läuft über den Explorer, damit nichts unsere Adminrechte erbt.
-fn explorer(args: &str) {
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("explorer.exe").raw_arg(args).spawn();
 }
 
 /// Schöne Schrittweite für die Skala: 1, 2 oder 5 mal Zehnerpotenz, in GB (1024) gerechnet.
@@ -271,7 +278,7 @@ impl App {
             for d in sys::drives() {
                 let (tx, c) = (tx.clone(), c.clone());
                 std::thread::spawn(move || {
-                    if let Some(d) = d.chars().next().and_then(sys::drive_info).filter(|d| d.total > 0) {
+                    if let Some(d) = sys::drive_info(&d).filter(|d| d.total > 0) {
                         let _ = tx.send(d);
                         c.request_repaint();
                     }
@@ -320,9 +327,9 @@ impl App {
 
     fn poll(&mut self) {
         while let Ok(d) = self.find.try_recv() {
-            self.drives.retain(|x| x.letter != d.letter);
+            self.drives.retain(|x| x.root != d.root);
             self.drives.push(d);
-            self.drives.sort_by_key(|d| d.letter);
+            self.drives.sort_by(|a, b| a.root.cmp(&b.root));
         }
         if let Some(res) = self.run.as_ref().and_then(|r| r.rx.try_recv().ok()) {
             self.run = None;
@@ -366,7 +373,7 @@ impl App {
         self.anim = None;
         self.input = d.path.clone();
         if let Some(new) = &d.drive {
-            if let Some(x) = self.drives.iter_mut().find(|x| x.letter == new.letter) {
+            if let Some(x) = self.drives.iter_mut().find(|x| x.root == new.root) {
                 *x = new.clone();
             }
         }
@@ -465,8 +472,8 @@ impl App {
                 self.rows = None;
             }
             Act::Zoom(id) => self.go(id),
-            Act::Open(id) => explorer(&format!("\"{}\"", path(self, id))),
-            Act::Explorer(id) => explorer(&format!("/select,\"{}\"", path(self, id))),
+            Act::Open(id) => sys::open(&path(self, id)),
+            Act::Explorer(id) => sys::show(&path(self, id)),
             Act::Copy(id) => {
                 ctx.copy_text(path(self, id));
                 self.say("Pfad kopiert", false);
@@ -508,6 +515,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light }));
             }
             Act::Admin => {
+                #[cfg(windows)]
                 if sys::relaunch_admin(&quote(&self.input)) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -570,33 +578,34 @@ impl App {
             ui.spacing_mut().item_spacing.x = 2.0;
             let now = self.run.as_ref().map(|r| r.path.clone()).or(d.map(|d| d.path.clone())).unwrap_or_default();
             // bei vielen Laufwerken im kleinen Fenster nur die Buchstaben
-            let slim = self.drives.len() as f32 * 64.0 + 644.0 > ui.available_width();
-            for x in &self.drives {
-                let (r, resp) = ui.allocate_exact_size(vec2(if slim { 32.0 } else { 62.0 }, BUTTON), Sense::click());
-                let here = now.len() <= 3 && now.to_uppercase().starts_with(x.letter);
+            let names: Vec<f32> = self.drives.iter().map(|x| fit(ui, &x.name, strong(13.0), th.text, 90.0).size().x.ceil().max(16.0)).collect();
+            let slim = names.iter().map(|w| w + 48.0).sum::<f32>() + 644.0 > ui.available_width();
+            for (x, &text) in self.drives.iter().zip(&names) {
+                let (r, resp) = ui.allocate_exact_size(vec2(text + if slim { 16.0 } else { 46.0 }, BUTTON), Sense::click());
+                let here = now.eq_ignore_ascii_case(&x.root);
                 let used = x.total.saturating_sub(x.free);
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, !busy, here, format!("Laufwerk {} scannen", x.letter)));
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, !busy, here, format!("Laufwerk {} scannen", x.name)));
                 let down = here || resp.is_pointer_button_down_on();
                 bevel(ui, &th, r, if resp.hovered() && !down { map::mix(th.raised, th.accent, 0.12) } else { th.raised }, down);
                 let push = if down { 1.0 } else { 0.0 };
-                left(ui, r.min.x + 8.0 + push, r.center().y + push, &format!("{}:", x.letter), if here { strong(13.0) } else { font(13.0) }, th.text, 24.0);
+                left(ui, r.min.x + 8.0 + push, r.center().y + push, &x.name, if here { strong(13.0) } else { font(13.0) }, th.text, text + 1.0);
                 let full = used as f32 / x.total.max(1) as f32;
                 if !slim {
-                    meter(ui, Rect::from_min_size(pos2(r.min.x + 28.0 + push, r.center().y - 4.0 + push), vec2(26.0, 9.0)), full, th.accent, th.mute, th.well);
+                    meter(ui, Rect::from_min_size(pos2(r.max.x - 34.0 + push, r.center().y - 4.0 + push), vec2(26.0, 9.0)), full, th.accent, th.mute, th.well);
                 }
                 focus_ring(ui, &th, &resp);
                 if resp.on_hover_text(format!("{} {}\n{} von {} belegt", if x.label.is_empty() { "Laufwerk" } else { &x.label }, x.fs, bytes(used), bytes(x.total))).clicked() && !busy {
-                    acts.push(Act::Scan(format!("{}:\\", x.letter)));
+                    acts.push(Act::Scan(x.root.clone()));
                 }
             }
             ui.add_space(6.0);
             let width = (ui.available_width() - 524.0).clamp(72.0, 380.0);
-            let r = field(ui, &mut self.input, egui::Id::unique("ziel"), "Ordner oder Server, z. B. NAS", width, 7, 7).on_hover_text("Laufwerk, Ordner oder Server aus Shellport, Enter startet den Scan\nZum Beispiel D:, NAS oder GameServer:/var\nEin Ordner lässt sich auch ins Fenster ziehen");
+            let r = field(ui, &mut self.input, egui::Id::unique("ziel"), TARGET.0, width, 7, 7).on_hover_text(TARGET.1);
             if r.lost_focus() && ui.input(|i| i.key_pressed(K::Enter)) {
                 acts.push(Act::Scan(self.input.clone()));
             }
             ui.add_space(4.0);
-            let scan = Button { icon: ic::RESCAN, ink: Some(th.accent), text: "Neu scannen", hint: "F5 holt alle Änderungen seit dem letzten Scan\nUmschalt+F5 liest die ganze Platte neu", off: busy, min: 116.0, ..Default::default() };
+            let scan = Button { icon: ic::RESCAN, ink: Some(th.accent), text: "Neu scannen", hint: RESCAN, off: busy, min: 116.0, ..Default::default() };
             if scan.show(ui, &th).clicked() {
                 let target = d.map_or_else(|| self.input.clone(), |d| d.path.clone());
                 acts.push(if ui.input(|i| i.modifiers.shift) { Act::Full(target) } else { Act::Scan(target) });
@@ -623,7 +632,7 @@ impl App {
             let id = sel.map_or(0, |x| x.1);
             let near = sel.is_some_and(|(t, _)| !t.is_remote());
             for (icon, ink, hint, on, a) in [
-                (ic::FOLDER, th.folder, "Auswahl im Explorer zeigen", near, Act::Explorer(id)),
+                (ic::FOLDER, th.folder, SHOW_SELECTED, near, Act::Explorer(id)),
                 (ic::COPY, th.text, "Pfad der Auswahl kopieren", sel.is_some(), Act::Copy(id)),
                 (ic::TRASH, th.text, "Auswahl in den Papierkorb (Entf)\nMit Umschalt+Entf endgültig löschen", sel.is_some_and(|(t, s)| removable(t, s)), Act::Ask(id, false)),
             ] {
@@ -666,8 +675,8 @@ impl App {
         let (head, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
         let y = head.center().y;
         let name = match drive {
-            Some(x) if !x.label.is_empty() => format!("{}: {}", x.letter, x.label),
-            Some(x) => format!("Laufwerk {}:", x.letter),
+            Some(x) if !x.label.is_empty() && x.label != x.name && cfg!(windows) => format!("{} {}", x.name, x.label),
+            Some(x) => format!("Laufwerk {}", x.root.trim_end_matches('\\')),
             None => d.path.clone(),
         };
         let free = drive.map_or(0.0, |dr| right(ui, head.max.x, y, &format!("{} frei von {}", bytes(dr.free), bytes(dr.total)), font(13.0), th.soft));
@@ -703,7 +712,7 @@ impl App {
         if used > mine {
             let r = whole(Rect::from_min_max(pos2(bar.min.x + px(mine) as f32, bar.min.y), pos2(bar.min.x + px(used) as f32, bar.max.y)));
             bevel(ui, &th, r, th.line, false);
-            ui.interact(r, ui.scope_id().with("rest"), Sense::hover()).on_hover_text(format!("Dateisystem und Reserviertes\n{}", bytes(used - mine)));
+            ui.interact(r, ui.scope_id().with("rest"), Sense::hover()).on_hover_text(format!("{}\n{}", if t.errors > 0 { "Dateisystem, Reserviertes und was sich nicht lesen ließ" } else { "Dateisystem und Reserviertes" }, bytes(used - mine)));
         }
 
         // Skala
@@ -1279,12 +1288,12 @@ impl App {
             let (done, total) = (run.prog.done.load(Relaxed), run.prog.total.load(Relaxed));
             progress(ui, &th, Rect::from_min_size(pos2(x, r.min.y + 88.0), vec2(w, 22.0)), (total > 0).then(|| done as f32 / total as f32));
             // ein Server meldet sich erst, wenn er fertig ist
-            let what = if done == 0 && !run.path.contains('\\') { "Shellport fragt nach deiner Freigabe, dann misst der Server".into() } else { format!("{} Einträge gelesen", num(done)) };
+            let what = if cfg!(windows) && done == 0 && !run.path.contains('\\') { "Shellport fragt nach deiner Freigabe, dann misst der Server".into() } else { format!("{} Einträge gelesen", num(done)) };
             left(ui, x, r.min.y + 132.0, &what, font(13.0), th.soft, w);
         } else {
             title_bar(ui, &th, bar, "Kein Scan geladen");
             left(ui, x, r.min.y + 56.0, "Das Ziel ließ sich nicht lesen.", font(13.0), th.text, w);
-            left(ui, x, r.min.y + 76.0, "Oben ein Laufwerk wählen oder einen Ordner oder Server eingeben.", font(13.0), th.soft, w);
+            left(ui, x, r.min.y + 76.0, if cfg!(windows) { "Oben ein Laufwerk wählen oder einen Ordner oder Server eingeben." } else { "Oben ein Laufwerk wählen oder einen Ordner eingeben." }, font(13.0), th.soft, w);
             let mut c = ui.new_child(egui::UiBuilder::new().id_salt("nochmal").max_rect(Rect::from_min_size(pos2(x, r.max.y - 42.0), vec2(w, BUTTON))));
             if (Button { icon: ic::RESCAN, ink: Some(th.accent), text: "Erneut versuchen", ..Default::default() }).show(&mut c, &th).clicked() {
                 acts.push(Act::Scan(self.input.clone()));
@@ -1488,11 +1497,17 @@ impl App {
         let frame = |left, right, top, bottom| egui::Frame::new().fill(th.panel).inner_margin(egui::Margin { left, right, top, bottom });
 
         egui::Panel::top("kopf").exact_size(40.0).frame(frame(8, 8, 0, 0)).show(ui, |ui| self.bar(ui, d.as_deref(), &mut acts));
-        if !self.admin && !d.as_ref().is_some_and(|d| d.tree.is_remote()) {
+        // Linux liest immer Ordner für Ordner; dort stört nur, was anderen Benutzern gehört
+        let locked = d.as_ref().map_or(0, |d| d.tree.errors);
+        if !self.admin && (cfg!(windows) || locked > 0) && !d.as_ref().is_some_and(|d| d.tree.is_remote()) {
             egui::Panel::top("rechte").exact_size(34.0).frame(frame(8, 8, 0, 0).fill(map::mix(th.panel, th.notice, 0.22))).show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
                     ui.painter().text(r.center(), Align2::CENTER_CENTER, ic::WARN, icons(15.0), th.text);
+                    if cfg!(not(windows)) {
+                        ui.label(format!("{} Ordner gehören anderen Benutzern und fehlen hier. Alles misst im Terminal: sudo wiz {}", num(locked), d.as_ref().map_or("/", |d| &d.path)));
+                        return;
+                    }
                     ui.label("Ohne Adminrechte liest wiz Ordner für Ordner. Das dauert deutlich länger und überspringt gesperrte Ordner");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if (Button { text: "Als Admin neu starten", ..Default::default() }).show(ui, &th).clicked() {
@@ -1525,27 +1540,28 @@ impl App {
     }
 }
 
+#[cfg(windows)]
 /// Abschließendes \ weglassen: \" würde das Anführungszeichen schlucken.
 fn quote(path: &str) -> String {
     format!("\"{}\"", path.trim_matches('"').trim_end_matches('\\'))
 }
 
 fn main() -> eframe::Result {
-    let (mut path, mut ask) = (None, true);
-    for a in std::env::args().skip(1) {
-        if a == "--ohne-admin" { ask = false } else { path = Some(a) }
-    }
-    let path = path.unwrap_or_else(|| std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()));
+    let path = std::env::args().skip(1).find(|a| a != "--ohne-admin");
+    #[cfg(windows)]
+    let ask = !std::env::args().any(|a| a == "--ohne-admin");
+    let path = path.unwrap_or_else(|| if cfg!(windows) { std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()) } else { "/".into() });
     // Nur mit Adminrechten lässt sich die Platte direkt lesen. Wer ablehnt, bekommt den langsamen Weg.
+    #[cfg(windows)]
     if ask && !sys::is_admin() && sys::relaunch_admin(&quote(&path)) {
         return Ok(());
     }
     wiz::init_pool();
     let ctx = Arc::new(OnceLock::new());
-    let path = if path.to_lowercase().ends_with(".bin") { path } else { wiz::fix_drive(&path).display().to_string() };
+    let path = if wiz::is_image(&path) { path } else { wiz::fix_drive(&path).display().to_string() };
     let run = start(&path, Metric::Alloc, None, ctx.clone());
     let opt = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("wiz").with_icon(egui::IconData { rgba: include_bytes!("../../assets/wiz-64.rgba").to_vec(), width: 64, height: 64 }).with_inner_size([1440.0, 900.0]).with_min_inner_size([960.0, 600.0]),
+        viewport: egui::ViewportBuilder::default().with_title("wiz").with_app_id("wiz").with_icon(egui::IconData { rgba: include_bytes!("../../assets/wiz-64.rgba").to_vec(), width: 64, height: 64 }).with_inner_size([1440.0, 900.0]).with_min_inner_size([960.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native("wiz", opt, Box::new(move |cc| Ok(Box::new(App::new(cc, path, run, ctx)))))
@@ -1733,6 +1749,7 @@ mod tests {
         assert_eq!(t.dir(t.root).unwrap().files, 1);
     }
 
+    #[cfg(windows)]
     #[test]
     fn gesperrte_datei_erklaeren_und_wiederholen() {
         use std::os::windows::fs::OpenOptionsExt;

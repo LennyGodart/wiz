@@ -3,10 +3,37 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
-    fn VirtualFree(addr: *mut u8, size: usize, kind: u32) -> i32;
+/// Adressraum reservieren und erst bei Bedarf mit Speicher füllen.
+#[cfg(windows)]
+mod space {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+        fn VirtualFree(addr: *mut u8, size: usize, kind: u32) -> i32;
+    }
+    pub fn reserve(size: usize) -> *mut u8 {
+        unsafe { VirtualAlloc(std::ptr::null_mut(), size, 0x2000, 1) } // MEM_RESERVE, PAGE_NOACCESS
+    }
+    pub unsafe fn commit(at: *mut u8, len: usize) -> bool {
+        !VirtualAlloc(at, len, 0x1000, 4).is_null() // MEM_COMMIT, PAGE_READWRITE
+    }
+    pub unsafe fn release(at: *mut u8, _: usize) {
+        VirtualFree(at, 0, 0x8000);
+    }
+}
+#[cfg(not(windows))]
+mod space {
+    use rustix::mm::{mmap_anonymous, munmap, MapFlags, ProtFlags};
+    pub fn reserve(size: usize) -> *mut u8 {
+        // Linux belegt jede Seite ohnehin erst beim ersten Schreiben
+        unsafe { mmap_anonymous(std::ptr::null_mut(), size, ProtFlags::READ | ProtFlags::WRITE, MapFlags::PRIVATE | MapFlags::NORESERVE) }.map_or(std::ptr::null_mut(), |p| p.cast())
+    }
+    pub unsafe fn commit(_: *mut u8, _: usize) -> bool {
+        true
+    }
+    pub unsafe fn release(at: *mut u8, size: usize) {
+        let _ = munmap(at.cast(), size);
+    }
 }
 
 /// 4 GB reservierter Adressraum, Speicher wird erst blockweise belegt. Viele Threads schreiben
@@ -29,7 +56,7 @@ impl Default for Arena {
 
 impl Arena {
     pub fn new() -> Self {
-        let base = unsafe { VirtualAlloc(std::ptr::null_mut(), CAP, 0x2000, 1) }; // MEM_RESERVE, PAGE_NOACCESS
+        let base = space::reserve(CAP);
         assert!(!base.is_null(), "kein Adressraum für Namen");
         Arena { base, next: AtomicUsize::new(0) }
     }
@@ -39,8 +66,7 @@ impl Arena {
         let len = len.next_multiple_of(BLOCK);
         let at = self.next.fetch_add(len, Relaxed);
         assert!(at + len <= CAP, "zu viele Namen");
-        let p = unsafe { VirtualAlloc(self.base.add(at), len, 0x1000, 4) }; // MEM_COMMIT, PAGE_READWRITE
-        assert!(!p.is_null(), "Speicher voll");
+        assert!(unsafe { space::commit(self.base.add(at), len) }, "Speicher voll");
         at
     }
 
@@ -74,7 +100,7 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        unsafe { VirtualFree(self.base, 0, 0x8000) };
+        unsafe { space::release(self.base, CAP) };
     }
 }
 

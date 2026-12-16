@@ -137,6 +137,7 @@ pub fn icons(size: f32) -> FontId {
 }
 
 /// Zeichen aus der Symbolschrift von Windows.
+#[cfg(windows)]
 pub mod ic {
     pub const FOLDER: &str = "\u{E8D5}";
     pub const OPEN: &str = "\u{E8A7}";
@@ -152,7 +153,44 @@ pub mod ic {
     pub const MOON: &str = "\u{E708}";
 }
 
+/// Zeichen aus den Schriften, die egui mitbringt.
+#[cfg(not(windows))]
+pub mod ic {
+    pub const FOLDER: &str = "\u{1F4C1}";
+    pub const OPEN: &str = "\u{1F5C1}";
+    pub const SEARCH: &str = "\u{1F50D}";
+    pub const COPY: &str = "\u{1F4CB}";
+    pub const TRASH: &str = "\u{1F5D1}";
+    pub const CLOSE: &str = "\u{2716}";
+    pub const RIGHT: &str = "\u{25B6}";
+    pub const RESCAN: &str = "\u{27F2}";
+    pub const WARN: &str = "\u{26A0}";
+    pub const UP: &str = "\u{2B06}";
+    pub const SUN: &str = "\u{2600}";
+    pub const MOON: &str = "\u{1F319}";
+}
+
+/// Eine Schrift wie Tahoma, soweit auf diesem Linux eine liegt.
+#[cfg(not(windows))]
+pub fn fonts(ctx: &egui::Context) {
+    let mut f = egui::FontDefinitions::default();
+    let rest = f.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    for (family, key, style) in [(FontFamily::Proportional, "schrift", ""), (FontFamily::Name("fest".into()), "schrift-fest", ":bold")] {
+        let found = std::process::Command::new("fc-match").args(["-f", "%{file}", &format!("Tahoma,Verdana,DejaVu Sans,Noto Sans,Liberation Sans{style}")]).output();
+        let file = found.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let mut chain = rest.clone();
+        if let Some(bytes) = Some(file).filter(|p| p.to_lowercase().ends_with(".ttf")).and_then(|p| std::fs::read(p).ok()) {
+            f.font_data.insert(key.into(), egui::FontData::from_owned(bytes).into());
+            chain.insert(0, key.into());
+        }
+        f.families.insert(family, chain);
+    }
+    f.families.insert(FontFamily::Name("zeichen".into()), rest);
+    ctx.set_fonts(f);
+}
+
 /// Tahoma, die Schrift klassischer Windows-Programme; zur Not Segoe UI.
+#[cfg(windows)]
 pub fn fonts(ctx: &egui::Context) {
     let dir = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
     let mut f = egui::FontDefinitions::default();

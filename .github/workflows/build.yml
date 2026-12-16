@@ -15,8 +15,6 @@ jobs:
   build-windows:
     name: Windows-Programm bauen
     runs-on: windows-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -32,20 +30,71 @@ jobs:
       - name: Installer ausprobieren
         shell: pwsh
         run: ./installer/pruefen.ps1
+      - name: Dateien sammeln
+        shell: bash
+        run: mkdir paket && cp target/installer/*.msi target/release/wizgui.exe target/release/wiz.exe paket/
       - uses: actions/upload-artifact@v7
         with:
           name: wiz-windows-x86_64
-          path: |
-            target/release/wizgui.exe
-            target/release/wiz.exe
-            target/installer/*.msi
+          path: paket/
           if-no-files-found: error
-      - name: GitHub-Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        env:
+
+  build-linux:
+    name: Linux-Programm bauen
+    # die älteste Ubuntu-Version, damit es auch auf älteren Systemen startet
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: sh linux/bauen.sh
+      - name: Paket installieren und das Fenster ansehen
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy xvfb imagemagick x11-utils ./target/linux/wiz_*_amd64.deb
+          wiz /usr -d 1 -k 5 -f 3
+          xvfb-run -s "-screen 0 1440x900x24" sh -c '
+            wizgui /usr > fenster.log 2>&1 & pid=$!
+            sleep 15
+            import -window root fenster.png
+            kill -0 $pid || { cat fenster.log; exit 1; }
+            kill $pid'
+          sudo apt-get remove -qy wiz
+          ! command -v wizgui
+          tar -xzf target/linux/wiz-*.tar.gz
+          sudo ./wiz-*-linux-x86_64/install.sh && /usr/local/bin/wiz /etc -d 1 -f 1
+          sudo ./wiz-*-linux-x86_64/install.sh --entfernen
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: linux-fenster
+          path: |
+            fenster.png
+            fenster.log
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wiz-linux-x86_64
+          path: target/linux/
+          if-no-files-found: error
+
+  release:
+    name: GitHub-Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wiz-*
+          merge-multiple: true
+          path: paket
+      - env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" target/installer/*.msi target/release/wizgui.exe target/release/wiz.exe \
-            --title "wiz $version" --notes-file ".github/release-notes/$version.md"
+          gh release create "$GITHUB_REF_NAME" paket/* --title "wiz $version" --notes-file ".github/release-notes/$version.md"

@@ -40,17 +40,18 @@ impl Drop for Shellport {
 
 impl Shellport {
     fn start() -> Result<Self, String> {
-        use std::os::windows::process::CommandExt;
         let exe = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(r"Programs\Shellport\Shellport.exe");
         if !exe.is_file() {
             return Err("für Server wird Shellport gebraucht, es ist nicht installiert".into());
         }
-        let mut child = Command::new(exe)
+        let mut cmd = Command::new(exe);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // kein Konsolenfenster
+        let mut child = cmd
             .arg("--mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(0x0800_0000) // kein Konsolenfenster
             .spawn()
             .map_err(|e| format!("Shellport lässt sich nicht starten: {e}"))?;
         let out = BufReader::new(child.stdout.take().unwrap());
@@ -79,8 +80,8 @@ impl Shellport {
 
 /// Meint der Text einen Server? Es reicht, ihn zu nennen: `nas`, `NAS:/volume1`, `was liegt auf dem nas in /volume1`.
 pub fn find(text: &str) -> Result<Option<Target>, String> {
-    // Windows-Pfade brauchen kein Shellport
-    if text.contains('\\') || text.trim().is_empty() || text.as_bytes().get(1) == Some(&b':') {
+    // Shellport gibt es nur für Windows, und Windows-Pfade brauchen es nicht
+    if cfg!(not(windows)) || text.contains('\\') || text.trim().is_empty() || text.as_bytes().get(1) == Some(&b':') {
         return Ok(None);
     }
     Ok(pick(text, &Shellport::start()?.hosts()?))
