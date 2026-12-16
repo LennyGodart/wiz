@@ -1,4 +1,80 @@
-//! Suchmuster für Namen. Groß und klein ist egal, auch bei Umlauten.
+//! Suchen im fertigen Baum. Beim Namen ist Groß und Klein egal, auch bei Umlauten.
+use crate::{Node, Tree};
+use rayon::prelude::*;
+use std::collections::HashSet;
+
+/// Was gesucht wird. Zeiten in Unix-Sekunden; `since` 0 und `until` `u32::MAX` heißen egal.
+pub struct Wanted {
+    pub name: Pattern,
+    pub dirs: bool,
+    /// mindestens so viel belegter Platz
+    pub min: u64,
+    pub since: u32,
+    pub until: u32,
+}
+
+#[derive(Default)]
+pub struct Found {
+    /// die größten zuerst, höchstens so viele wie verlangt
+    pub ids: Vec<u32>,
+    /// alle Treffer
+    pub count: usize,
+    pub sum: u64,
+}
+
+/// Alles unterhalb von `from`. Bei Ordnern zählt nur der oberste Treffer, sonst wäre sein Platz doppelt drin.
+pub fn find(t: &Tree, from: u32, want: &Wanted, most: usize) -> Found {
+    let dated = want.since > 0 || want.until < u32::MAX;
+    let fits = |i: u32, n: &Node| {
+        let when = t.mtime(i);
+        n.name != 0
+            && n.is_dir() == want.dirs
+            && i != from
+            && t.weight(i) >= want.min
+            && !(dated && (when == 0 || when < want.since || when > want.until))
+            && !(t.is_remote() && !n.is_dir() && n.mtime == 0) // „(12 kleinere Dateien)“
+            && want.name.matches(t.arena.get(n.name))
+            && t.dir(n.parent).is_some()
+            && t.is_under(i, from)
+    };
+    let mut hits: Vec<u32> = t.nodes.par_iter().enumerate().filter(|(i, n)| fits(*i as u32, n)).map(|(i, _)| i as u32).collect();
+    if want.dirs {
+        let all: HashSet<u32> = hits.iter().copied().collect();
+        hits.retain(|&i| {
+            let mut up = t.nodes[i as usize].parent;
+            while up != from && up != t.root && !all.contains(&up) {
+                up = t.nodes[up as usize].parent;
+            }
+            !all.contains(&up)
+        });
+    }
+    let (count, sum) = (hits.len(), hits.iter().map(|&i| t.weight(i)).sum());
+    hits.par_sort_unstable_by(|&a, &b| t.weight(b).cmp(&t.weight(a)).then(a.cmp(&b)));
+    hits.truncate(most);
+    Found { ids: hits, count, sum }
+}
+
+/// Platz je Dateiendung unterhalb von `from`: (Endung, belegt, Dateien), größte zuerst.
+pub fn types(t: &Tree, from: u32) -> Vec<(&str, u64, u64)> {
+    let none = || vec![(0u64, 0u64); t.exts.len()];
+    let all = t
+        .all_files()
+        .into_par_iter()
+        .filter(|&i| t.is_under(i, from))
+        .fold(none, |mut sums, i| {
+            if let Some(s) = sums.get_mut(t.nodes[i as usize].ext as usize) {
+                *s = (s.0 + t.weight(i), s.1 + 1);
+            }
+            sums
+        })
+        .reduce(none, |mut a, b| {
+            a.iter_mut().zip(b).for_each(|(a, b)| *a = (a.0 + b.0, a.1 + b.1));
+            a
+        });
+    let mut list: Vec<_> = t.exts.iter().zip(all).filter(|(_, s)| s.1 > 0).map(|(e, s)| (e.name.as_str(), s.0, s.1)).collect();
+    list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    list
+}
 
 /// Einmal vorbereitet, dann auf Millionen Namen angewendet. Ohne `*` und `?` reicht es, wenn der
 /// Text irgendwo vorkommt; mit ihnen muss der ganze Name passen.
@@ -63,7 +139,36 @@ impl Pattern {
 
 #[cfg(test)]
 mod tests {
-    use super::Pattern;
+    use super::*;
+
+    #[test]
+    fn finden() {
+        let top = std::env::temp_dir().join(format!("wiz-finden-{}", std::process::id()));
+        for d in ["a/cache/cache", "b/Cache"] {
+            std::fs::create_dir_all(top.join(d)).unwrap();
+        }
+        for (f, n) in [("a/film.mkv", 90_000), ("a/cache/x.tmp", 50_000), ("a/cache/cache/y.tmp", 20_000), ("b/Cache/z.TMP", 30_000)] {
+            std::fs::write(top.join(f), vec![1u8; n]).unwrap();
+        }
+        let mut t = crate::scan(top.to_str().unwrap(), &crate::Progress::default()).unwrap();
+        std::fs::remove_dir_all(&top).unwrap();
+        t.metric = crate::Metric::Size;
+        t.finish();
+        let want = |name: &str, dirs| Wanted { name: Pattern::new(name), dirs, min: 0, since: 0, until: u32::MAX };
+        let look = |from, w: &Wanted, most| {
+            let f = find(&t, from, w, most);
+            (f.ids.iter().map(|&i| t.name(i)).collect::<Vec<_>>(), f.count, f.sum)
+        };
+        assert_eq!(look(t.root, &want("*.tmp", false), 2), (vec!["x.tmp", "z.TMP"], 3, 100_000));
+        // der innere cache-Ordner steckt schon im äußeren
+        assert_eq!(look(t.root, &want("cache", true), 9), (vec!["cache", "Cache"], 2, 100_000));
+        let a = t.kids(t.root)[0];
+        assert_eq!(look(a, &want("*.tmp", false), 9).1, 2);
+        assert_eq!(look(t.root, &Wanted { min: 40_000, ..want("", false) }, 9).0, ["film.mkv", "x.tmp"]);
+        assert_eq!(look(t.root, &Wanted { until: 1000, ..want("", false) }, 9).1, 0);
+        assert_eq!(look(t.root, &Wanted { since: 1000, ..want("", false) }, 9).1, 4);
+        assert_eq!(types(&t, a), [("mkv", 90_000, 1), ("tmp", 70_000, 2)]);
+    }
 
     #[test]
     fn muster() {

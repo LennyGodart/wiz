@@ -247,6 +247,16 @@ pub fn relaunch_admin(args: &str) -> bool {
     })
 }
 
+/// Den belegten Arbeitsspeicher Windows überlassen. Was doch noch gebraucht wird, kommt beim Zugriff zurück.
+pub fn rest() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(process: isize, min: usize, max: usize) -> i32;
+    }
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+}
+
 /// Alle Laufwerke, wie Windows sie nennt: `C:\\`, `D:\\`, …
 pub fn drives() -> Vec<String> {
     let mut all = [0u16; 26 * 4 + 1];

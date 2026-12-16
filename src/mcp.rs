@@ -1,40 +1,36 @@
 //! wiz als Werkzeug für KI-Agenten (MCP): eine JSON-Nachricht je Zeile, hinein über die Eingabe,
 //! Antworten über die Ausgabe.
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 use std::io::{BufRead, Write};
-use std::time::Instant;
+use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wiz::remote::{self, Target};
-use wiz::{report, scan, Progress, Tree};
+use wiz::search::{self, Pattern, Wanted};
+use wiz::{human, report, scan, Progress, Tree};
 
 #[cfg(windows)]
-const ABOUT: &str = "Scan a folder or drive and report what takes up space: total size, folder tree sorted by size, and the biggest files. Read-only. Works on this Windows PC ('C:', 'C:\\Users') and on the Linux servers saved in Shellport, written as 'name:/path' (names as in Shellport's list_hosts, e.g. 'NAS:/volume1'). Servers are measured through the wiz plugin in Shellport, with sudo, so it sees everything; unless the person allowed it for good, Shellport asks them first, which can take a while. Scan a whole server or volume once, then ask for its subfolders: those answers come from the same scan without measuring again.";
+const PATH: &str = "Folder or drive, e.g. 'C:' or 'C:\\Users'. Also works on the Linux servers saved in Shellport, written as 'name:/path' (names as in Shellport's list_hosts, e.g. 'NAS:/volume1')";
 #[cfg(not(windows))]
-const ABOUT: &str = "Scan a folder or drive of this computer and report what takes up space: total size, folder tree sorted by size, and the biggest files. Read-only. Stays on the file system of the given folder; folders the current user may not read are counted as unreadable.";
-const PATH: &str = if cfg!(windows) { "Folder or drive to scan, e.g. 'C:', 'C:\\Users' or 'NAS:/volume1'" } else { "Folder to scan, e.g. '/' or '/home'" };
+const PATH: &str = "Folder, e.g. '/' or '/home'";
+const SCAN: &str = "Scan a folder, a whole drive or a server and report what takes up space: total size, folder tree sorted by size, the biggest files and the space per file type. Read-only. The scan is kept for a while: ask for its subfolders afterwards or search in it with find_files, that answers at once. So scan the whole drive or volume first when you expect more questions.";
+const SERVERS: &str = " Servers are measured through the wiz plugin in Shellport, with sudo, so it sees everything; unless the person allowed it for good, Shellport asks them first, which can take a while. Other drives mounted below the path are listed but not counted; scan them on their own. File types are not listed for servers.";
+const LOCAL: &str = " Stays on the file system of the given folder; folders the current user may not read are counted as unreadable.";
+const FIND: &str = "Find files or folders below a path by name, size and age, biggest first, with the number and total size of all matches. Read-only. Good for questions like 'which videos over 1 GB', 'what has not been touched for a year' or 'how much do all node_modules folders take' (kind 'folder'; a match inside another match is not counted twice). Uses the kept scan if the path lies in it, otherwise scans first. On servers only the biggest files are known by name, small ones are missing here.";
+const DRIVES: &str = "List the drives of this computer with file system, free and total space. Reads no files, answers at once. Servers are not included.";
 
-/// So lange gilt die Messung eines Servers für Fragen nach seinen Unterordnern.
-const FRESH: u64 = 30 * 60;
+/// So lange gilt eine Messung für weitere Fragen. Danach gibt wiz ihren Arbeitsspeicher frei.
+const FRESH: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 * 60 });
+/// So viele Messungen bleiben höchstens liegen.
+const KEPT: usize = 2;
 
-/// Wie ausführlich der Bericht wird.
-struct Detail {
-    depth: usize,
-    top: usize,
-    files: usize,
-}
-
-impl Detail {
-    fn of(args: &Value) -> Self {
-        let n = |key: &str, usual: usize| args[key].as_u64().map_or(usual, |n| n as usize);
-        Detail { depth: n("depth", 2), top: n("top", 15), files: n("files", 20) }
-    }
-    fn print(&self, t: &Tree, from: u32) -> String {
-        report(t, from, self.depth, self.top, self.files)
-    }
-}
-
-/// Die letzte Messung eines Servers. Eine neue dauert und braucht vielleicht eine Freigabe.
+/// Eine Messung, die noch für weitere Fragen gilt.
 struct Seen {
-    server: Target,
+    /// leerer Name = dieser Rechner
+    place: Target,
     tree: Tree,
     at: Instant,
 }
@@ -42,45 +38,153 @@ struct Seen {
 impl Seen {
     /// Liegt der gefragte Ordner in dieser Messung?
     fn folder(&self, want: &Target) -> Option<u32> {
-        if !self.server.host.eq_ignore_ascii_case(&want.host) || self.at.elapsed().as_secs() > FRESH {
+        if !self.place.host.eq_ignore_ascii_case(&want.host) || self.at.elapsed() > FRESH {
             return None;
         }
-        let below = want.path.strip_prefix(self.server.path.trim_end_matches('/'))?;
-        if !below.is_empty() && !below.starts_with('/') {
-            return None; // /var und /variante haben nur den Anfang gemeinsam
+        let t = &self.tree;
+        let here = want.host.is_empty();
+        let steps: Vec<&str> = if here {
+            Path::new(&want.path).strip_prefix(&self.place.path).ok()?.iter().map(|s| s.to_str()).collect::<Option<_>>()?
+        } else {
+            let below = want.path.strip_prefix(self.place.path.trim_end_matches('/'))?;
+            if !below.is_empty() && !below.starts_with('/') {
+                return None; // /var und /variante haben nur den Anfang gemeinsam
+            }
+            below.split('/').filter(|name| !name.is_empty()).collect()
+        };
+        let same = |a: &str, b: &str| a == b || cfg!(windows) && here && a.to_lowercase() == b.to_lowercase();
+        let id = steps.iter().try_fold(t.root, |dir, name| t.kids(dir).iter().copied().find(|&k| t.is_dir(k) && same(t.name(k), name)))?;
+        // anderes Laufwerk oder Verknüpfung: steht nur als Name im Baum und braucht eine eigene Messung
+        (id == t.root || t.nodes[id as usize].attrs & 0x400 == 0 || !t.kids(id).is_empty()).then_some(id)
+    }
+
+    fn age(&self) -> String {
+        match self.at.elapsed().as_secs() {
+            0..5 => String::new(),
+            s => format!("(gemessen vor {} min, neu messen mit fresh)\n", s / 60),
         }
-        below.split('/').filter(|name| !name.is_empty()).try_fold(self.tree.root, |dir, name| {
-            self.tree.kids(dir).iter().copied().find(|&k| self.tree.is_dir(k) && self.tree.name(k) == name)
-        })
     }
 }
 
+/// Die Anfrage, an der gerade gearbeitet wird, und wie man sie anhält.
+type Current = Arc<Mutex<Option<(Value, Arc<Progress>)>>>;
+
 #[derive(Default)]
 struct Server {
-    seen: Option<Seen>,
+    seen: Vec<Seen>,
+    current: Current,
+}
+
+/// Zahl aus den Angaben, sonst der übliche Wert.
+fn number(args: &Value, key: &str, usual: u64, most: u64) -> u64 {
+    args[key].as_u64().unwrap_or(usual).min(most)
+}
+
+/// Laufwerke mit freiem Platz. Ein Netzlaufwerk, das nicht antwortet, hält die anderen nicht auf.
+fn drives() -> String {
+    let (tx, rx) = channel();
+    let roots = wiz::sys::drives();
+    for root in roots.clone() {
+        let tx = tx.clone();
+        std::thread::spawn(move || tx.send(wiz::sys::drive_info(&root)));
+    }
+    drop(tx);
+    let until = Instant::now() + Duration::from_secs(3);
+    let mut got: Vec<_> = std::iter::from_fn(|| rx.recv_timeout(until.saturating_duration_since(Instant::now())).ok()).flatten().collect();
+    got.sort_by(|a, b| a.root.cmp(&b.root));
+    let mut out = String::new();
+    for d in &got {
+        let full = (d.total - d.free.min(d.total)) as f64 * 100.0 / d.total.max(1) as f64;
+        let _ = writeln!(out, "{}  {} frei von {}  ({full:.0} % voll)  {}  {}", d.root, human(d.free), human(d.total), d.fs, d.label);
+    }
+    for root in roots.iter().filter(|r| !got.iter().any(|d| d.root == **r)) {
+        let _ = writeln!(out, "{root}  keine Angaben (leer oder nicht erreichbar)");
+    }
+    out
 }
 
 /// Fehler der Schnittstelle selbst, im Gegensatz zu einem Scan, der nicht ging.
 struct Refused(i32, String);
 
 impl Server {
-    fn measure(&mut self, args: &Value) -> Result<String, String> {
+    /// Alte Messungen wegwerfen, sie belegen bei Millionen Dateien Hunderte MB.
+    fn forget(&mut self) {
+        self.seen.retain(|s| s.at.elapsed() <= FRESH);
+    }
+
+    /// Messung und Ordner zu diesem Pfad, aus einer vorhandenen oder neu.
+    fn look(&mut self, args: &Value, prog: &Progress) -> Result<(&Seen, u32), String> {
         let path = args["path"].as_str().ok_or("'path' is missing")?;
-        let detail = Detail::of(args);
-        let server = if wiz::fix_drive(path).is_dir() { None } else { remote::find(path)? };
-        let Some(server) = server else {
-            let t = scan(path, &Progress::default())?;
-            return Ok(detail.print(&t, t.root));
+        let folder = wiz::fix_drive(path);
+        let place = if folder.is_dir() {
+            let full = std::path::absolute(&folder).map_err(|e| e.to_string())?;
+            Target { host: String::new(), path: full.to_string_lossy().into_owned() }
+        } else {
+            remote::find(path)?.unwrap_or_else(|| Target { host: String::new(), path: path.into() })
         };
+        self.forget();
         if args["fresh"] != true {
-            if let Some((seen, id)) = self.seen.as_ref().and_then(|s| Some((s, s.folder(&server)?))) {
-                return Ok(format!("{}(gemessen vor {} min, neu messen mit fresh)\n", detail.print(&seen.tree, id), seen.at.elapsed().as_secs() / 60));
+            if let Some((i, id)) = self.seen.iter().enumerate().find_map(|(i, s)| Some((i, s.folder(&place)?))) {
+                return Ok((&self.seen[i], id));
             }
         }
-        let tree = remote::scan(&server, &Progress::default())?;
-        let text = detail.print(&tree, tree.root);
-        self.seen = Some(Seen { server, tree, at: Instant::now() });
-        Ok(text)
+        // erst freigeben, dann messen: nicht zwei Bäume desselben Rechners im Speicher
+        self.seen.retain(|s| !s.place.host.eq_ignore_ascii_case(&place.host));
+        self.seen.truncate(KEPT - 1);
+        let tree = if place.host.is_empty() { scan(&place.path, prog)? } else { remote::scan(&place, prog)? };
+        let root = tree.root;
+        self.seen.insert(0, Seen { place, tree, at: Instant::now() });
+        Ok((&self.seen[0], root))
+    }
+
+    fn measure(&mut self, args: &Value, prog: &Progress) -> Result<String, String> {
+        let n = |key, usual| number(args, key, usual, 500) as usize;
+        let (seen, id) = self.look(args, prog)?;
+        let t = &seen.tree;
+        let mut out = report(t, id, n("depth", 2).min(20), n("top", 15), n("files", 20));
+        let kinds = if t.is_remote() { vec![] } else { search::types(t, id) };
+        if !kinds.is_empty() && n("types", 10) > 0 {
+            out += "\nDateitypen:\n";
+            for (name, size, files) in kinds.into_iter().take(n("types", 10)) {
+                let _ = writeln!(out, "{:>10}  {}  {files} Dateien", human(size), if name.is_empty() { "(ohne Endung)" } else { name });
+            }
+        }
+        Ok(out + &seen.age())
+    }
+
+    fn find(&mut self, args: &Value, prog: &Progress) -> Result<String, String> {
+        let dirs = match args["kind"].as_str().unwrap_or("file") {
+            "file" => false,
+            "folder" => true,
+            other => return Err(format!("'kind' must be 'file' or 'folder', not '{other}'")),
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let ago = |key: &str| args[key].as_u64().map(|days| now.saturating_sub(days.saturating_mul(86_400)) as u32);
+        let want = Wanted {
+            name: Pattern::new(args["name"].as_str().unwrap_or_default().trim()),
+            dirs,
+            min: number(args, "min_mb", 0, 1 << 40) << 20,
+            since: ago("newer_than_days").unwrap_or(0),
+            until: ago("older_than_days").unwrap_or(u32::MAX),
+        };
+        let (seen, id) = self.look(args, prog)?;
+        let t = &seen.tree;
+        let hits = search::find(t, id, &want, number(args, "limit", 30, 500) as usize);
+        let mut out = format!("{} Treffer in {}, zusammen {} belegt\n\n", hits.count, t.label(id), human(hits.sum));
+        for &i in &hits.ids {
+            let when = match t.mtime(i) {
+                0 => "?".into(),
+                at => wiz::sys::fmt_time(at),
+            };
+            let _ = writeln!(out, "{:>10}  {when:>16}  {}", human(t.weight(i)), t.label(i));
+        }
+        if hits.count > hits.ids.len() {
+            let _ = writeln!(out, "… {} weitere", hits.count - hits.ids.len());
+        }
+        if t.is_remote() && !dirs {
+            out += "(Auf Servern sind nur die größten Dateien einzeln bekannt, kleine fehlen hier.)\n";
+        }
+        Ok(out + &seen.age())
     }
 
     fn answer(&mut self, method: &str, params: &Value) -> Result<Value, Refused> {
@@ -91,15 +195,18 @@ impl Server {
                 "capabilities": {"tools": {}},
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": [tool()]})),
-            "tools/call" if params["name"] == "scan_disk" => {
-                let (text, failed) = match self.measure(&params["arguments"]) {
-                    Ok(text) => (text, false),
-                    Err(why) => (why, true),
+            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/call" => {
+                let (args, prog) = (&params["arguments"], self.current.lock().unwrap().as_ref().map(|c| c.1.clone()).unwrap_or_default());
+                let done = match params["name"].as_str().unwrap_or_default() {
+                    "scan_disk" => self.measure(args, &prog),
+                    "find_files" => self.find(args, &prog),
+                    "list_drives" => Ok(drives()),
+                    other => return Err(Refused(-32602, format!("unknown tool {other}"))),
                 };
-                Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
+                let failed = done.is_err();
+                Ok(json!({"content": [{"type": "text", "text": done.unwrap_or_else(|why| why)}], "isError": failed}))
             }
-            "tools/call" => Err(Refused(-32602, format!("unknown tool {}", params["name"]))),
             _ => Err(Refused(-32601, format!("unknown method {method}"))),
         }
     }
@@ -112,7 +219,16 @@ impl Server {
             return None;
         }
         let (id, done) = match serde_json::from_str::<Value>(text) {
-            Ok(ask) => (ask.get("id")?.clone(), self.answer(ask["method"].as_str().unwrap_or_default(), &ask["params"])),
+            Ok(ask) => {
+                let (id, prog) = (ask.get("id")?.clone(), Arc::new(Progress::default()));
+                *self.current.lock().unwrap() = Some((id.clone(), prog.clone()));
+                let done = self.answer(ask["method"].as_str().unwrap_or_default(), &ask["params"]);
+                *self.current.lock().unwrap() = None;
+                if prog.stop.load(Relaxed) {
+                    return None; // abgebrochen, darauf wartet niemand mehr
+                }
+                (id, done)
+            }
             Err(e) => (Value::Null, Err(Refused(-32700, e.to_string()))),
         };
         let mut reply = json!({"jsonrpc": "2.0", "id": id});
@@ -124,33 +240,76 @@ impl Server {
     }
 }
 
-fn tool() -> Value {
-    let number = |about: &str| json!({"type": "integer", "description": about});
-    let mut t = json!({
-        "name": "scan_disk",
-        "description": ABOUT,
-        "annotations": {"readOnlyHint": true},
-        "inputSchema": {"type": "object", "required": ["path"], "properties": {
-            "path": {"type": "string", "description": PATH},
+fn tools() -> Value {
+    let number = |about: &str| json!({"type": "integer", "minimum": 0, "description": about});
+    let path = json!({"type": "string", "description": PATH});
+    let fresh = json!({"type": "boolean", "description": "Measure again instead of using the kept scan, e.g. after something was deleted"});
+    let tool = |name: &str, about: String, needs: Value, fields: Value| {
+        json!({"name": name, "description": about, "annotations": {"readOnlyHint": true}, "inputSchema": {"type": "object", "required": needs, "properties": fields}})
+    };
+    json!([
+        tool("scan_disk", format!("{SCAN}{}", if cfg!(windows) { SERVERS } else { LOCAL }), json!(["path"]), json!({
+            "path": path,
             "depth": number("Folder tree depth to show (default 2)"),
             "top": number("Entries shown per folder (default 15)"),
             "files": number("How many biggest files to list (default 20)"),
-        }},
-    });
-    if cfg!(windows) {
-        t["inputSchema"]["properties"]["fresh"] = json!({"type": "boolean", "description": "Servers only: measure again instead of using the last scan"});
+            "types": number("How many file types to list (default 10)"),
+            "fresh": fresh,
+        })),
+        tool("find_files", FIND.into(), json!(["path"]), json!({
+            "path": path,
+            "name": {"type": "string", "description": "Part of the name, or a pattern for the whole name with * and ?, e.g. '*.mkv'. Case does not matter. Leave out for all"},
+            "kind": {"type": "string", "enum": ["file", "folder"], "description": "Default file"},
+            "min_mb": number("Only matches that take up at least this many MB"),
+            "older_than_days": number("Last changed at least this many days ago. For a folder the newest file in it counts"),
+            "newer_than_days": number("Last changed within this many days"),
+            "limit": number("How many matches to list (default 30)"),
+            "fresh": fresh,
+        })),
+        tool("list_drives", DRIVES.into(), json!([]), json!({})),
+    ])
+}
+
+/// Bricht diese Zeile die laufende Anfrage ab? Wird schon beim Lesen geprüft, denn bis der Scan
+/// fertig ist, kommt sonst nichts dran.
+fn cancel(line: &str, current: &Current) {
+    if !line.contains("notifications/cancelled") {
+        return;
     }
-    t
+    let Ok(ask) = serde_json::from_str::<Value>(line) else { return };
+    if ask["method"] == "notifications/cancelled" {
+        if let Some((_, prog)) = current.lock().unwrap().as_ref().filter(|c| c.0 == ask["params"]["requestId"]) {
+            prog.stop.store(true, Relaxed);
+        }
+    }
 }
 
 /// Läuft, bis die Eingabe endet.
 pub fn serve() {
     let (mut server, mut out) = (Server::default(), std::io::stdout().lock());
-    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-        if let Some(reply) = server.line(&line) {
-            if writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
-                return; // niemand hört mehr zu
+    let (tx, rx) = channel();
+    let current = server.current.clone();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            cancel(&line, &current);
+            if tx.send(line).is_err() {
+                return;
             }
+        }
+    });
+    loop {
+        // solange eine Messung liegt, ab und zu nachsehen, ob sie zu alt ist
+        let line = if server.seen.is_empty() { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout(Duration::from_secs(30)) };
+        match line {
+            Ok(line) => {
+                if let Some(reply) = server.line(&line) {
+                    if writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
+                        return; // niemand hört mehr zu
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => server.forget(),
+            Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -176,5 +335,49 @@ mod tests {
         let good = ask(&call(json!({"path": env!("CARGO_MANIFEST_DIR").to_owned() + "/assets", "files": 1}))).unwrap();
         assert_eq!(good["result"]["isError"], false);
         assert!(good["result"]["content"][0]["text"].as_str().unwrap().contains("wiz.png"));
+    }
+
+    fn call(s: &mut Server, tool: &str, args: Value) -> (String, bool) {
+        let r = s.line(&json!({"id": 3, "method": "tools/call", "params": {"name": tool, "arguments": args}}).to_string()).unwrap();
+        (r["result"]["content"][0]["text"].as_str().unwrap().to_owned(), r["result"]["isError"] == true)
+    }
+
+    #[test]
+    fn eine_messung_viele_fragen() {
+        let top = std::env::temp_dir().join(format!("wiz-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(top.join("filme/alt")).unwrap();
+        std::fs::write(top.join("filme/alt/eins.mkv"), vec![1u8; 2 << 20]).unwrap();
+        std::fs::write(top.join("notiz.txt"), vec![1u8; 9000]).unwrap();
+        let (mut s, root) = (Server::default(), top.to_str().unwrap());
+        let below = top.join("filme").to_str().unwrap().to_owned();
+        let (text, bad) = call(&mut s, "scan_disk", json!({"path": root}));
+        assert!(!bad && text.contains("Dateitypen:") && text.contains("mkv  1 Dateien"), "{text}");
+        // der Unterordner kommt aus derselben Messung: die neue Datei fehlt noch
+        std::fs::write(top.join("filme/neu.mkv"), vec![1u8; 3 << 20]).unwrap();
+        let (text, _) = call(&mut s, "find_files", json!({"path": below, "name": "*.mkv", "min_mb": 1}));
+        assert!(text.starts_with("1 Treffer") && text.contains("eins.mkv"), "{text}");
+        assert_eq!(s.seen.len(), 1);
+        let (text, _) = call(&mut s, "find_files", json!({"path": below, "name": "*.mkv", "fresh": true}));
+        assert!(text.starts_with("2 Treffer"), "{text}");
+        assert!(call(&mut s, "find_files", json!({"path": root, "kind": "folder", "name": "alt"})).0.starts_with("1 Treffer"));
+        assert!(call(&mut s, "find_files", json!({"path": root, "older_than_days": 5})).0.starts_with("0 Treffer"));
+        assert!(call(&mut s, "find_files", json!({"path": root, "kind": "x"})).1);
+        // nach der Frist ist der Speicher wieder frei
+        std::thread::sleep(FRESH + Duration::from_millis(100));
+        s.forget();
+        assert!(s.seen.is_empty());
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[test]
+    fn laufwerke_und_abbrechen() {
+        let (text, bad) = call(&mut Server::default(), "list_drives", json!({}));
+        assert!(!bad && text.contains("frei von"), "{text}");
+        let current: Current = Arc::new(Mutex::new(Some((json!(7), Arc::default()))));
+        let stopped = || current.lock().unwrap().as_ref().unwrap().1.stop.load(Relaxed);
+        cancel(r#"{"method":"notifications/cancelled","params":{"requestId":6}}"#, &current);
+        assert!(!stopped());
+        cancel(r#"{"method":"notifications/cancelled","params":{"requestId":7}}"#, &current);
+        assert!(stopped());
     }
 }

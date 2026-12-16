@@ -245,6 +245,9 @@ struct App {
     before: Option<u64>,
     /// der letzte Scan wurde von Hand gestoppt
     halted: bool,
+    /// Fenster ist minimiert, der Arbeitsspeicher ist abgegeben
+    #[cfg(windows)]
+    resting: bool,
     version: u64,
     metric: Metric,
     tab: Tab,
@@ -361,6 +364,8 @@ impl App {
             data: None,
             before: None,
             halted: false,
+            #[cfg(windows)]
+            resting: false,
             version: 0,
             metric: Metric::Alloc,
             tab: Tab::Folders,
@@ -1689,6 +1694,16 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Läuft auch, wenn das Fenster nicht zu sehen ist.
+    #[cfg(windows)]
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let away = ctx.input(|i| i.viewport().minimized == Some(true)) && self.run.is_none();
+        if away && !self.resting {
+            sys::rest();
+        }
+        self.resting = away;
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.frame(ui);
     }

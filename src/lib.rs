@@ -180,7 +180,9 @@ pub fn report(t: &Tree, from: u32, depth: usize, k: usize, nfiles: usize) -> Str
     print_tree(&mut out, t, from, 0, depth, k);
     if nfiles > 0 {
         let _ = writeln!(out, "\nGrößte Dateien:");
-        for &i in t.biggest.iter().filter(|&&i| t.is_under(i, from) && !(t.is_remote() && t.mtime(i) == 0)).take(nfiles) {
+        // `biggest` gilt für den ganzen Scan, in einem Unterordner liegen davon vielleicht nur ein paar
+        let all = search::Wanted { name: search::Pattern::new(""), dirs: false, min: 0, since: 0, until: u32::MAX };
+        for i in search::find(t, from, &all, nfiles).ids {
             let _ = writeln!(out, "{:>10}  {}", human(t.weight(i)), t.label(i));
         }
     }

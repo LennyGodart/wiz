@@ -4,147 +4,145 @@
 
 # wiz
 
-**Zeigt, was auf der Platte Platz braucht. Schnell.**
+**Shows what takes up space on your disk. Fast.**
 
 [![Tests](https://github.com/LennyGodart/wiz/actions/workflows/tests.yml/badge.svg?branch=main&event=push)](https://github.com/LennyGodart/wiz/actions/workflows/tests.yml)
+[![Security](https://github.com/LennyGodart/wiz/actions/workflows/security.yml/badge.svg?branch=main&event=push)](https://github.com/LennyGodart/wiz/actions/workflows/security.yml)
 [![Release](https://img.shields.io/github/v/release/LennyGodart/wiz?label=Release)](https://github.com/LennyGodart/wiz/releases/latest)
-[![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[Installieren](#installieren) · [Tempo](#tempo) · [Bedienung](#bedienung) · [Kommandozeile](#kommandozeile) · [Für Entwickler](#für-entwickler)
+**English** · [Deutsch](README.de.md)
 
-*Fast disk space analyzer for Windows and Linux, written in Rust. The interface is in German.*
+[Install](#install) · [Speed](#speed) · [Using wiz](#using-wiz) · [AI agents](#for-ai-agents) · [Command line](#command-line) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
-![wiz mit einem gescannten Ordner](docs/screenshots/karte.png)
+![wiz with a scanned folder: the gauge by kind of file on top, the folder tree on the left, the map on the right](docs/screenshots/karte.png)
 
-## Installieren
+- **Fast.** A whole drive with 2.3 million files in under a second, after that only the changes.
+- **Light.** Nothing stays in memory after you close it, and no scan result is stored on the disk.
+- **No account, no ads, no tracking.** wiz sends nothing to the internet.
+- **Free and open.** MIT license, all the source is here.
 
-Alles liegt unter [Releases](https://github.com/LennyGodart/wiz/releases/latest).
+For Windows and Linux, written in Rust. The interface is in German for now.
 
-| System | Datei | |
+## Install
+
+Everything is under [Releases](https://github.com/LennyGodart/wiz/releases/latest).
+
+| System | File | |
 |---|---|---|
-| Windows 10 und 11 | `wiz-<Version>.msi` | starten und durchklicken |
-| Windows ohne Installation | `wizgui.exe` | einfach starten |
-| Ubuntu ab 22.04, Debian ab 12, Mint | `wiz_<Version>_amd64.deb` | `sudo apt install ./wiz_<Version>_amd64.deb` |
-| Fedora, openSUSE Tumbleweed | `wiz-<Version>-1.x86_64.rpm` | `sudo dnf install ./wiz-<Version>-1.x86_64.rpm`, bei openSUSE `sudo zypper install --allow-unsigned-rpm ./wiz-<Version>-1.x86_64.rpm` |
-| anderes Linux (x86-64) | `wiz-<Version>-linux-x86_64.tar.gz` | entpacken, dann `sudo ./install.sh` |
+| Windows 10 and 11 | `wiz-<version>.msi` | run it and click through |
+| Windows without installing | `wizgui.exe` | just run it |
+| Ubuntu 22.04 or newer, Debian 12 or newer, Mint | `wiz_<version>_amd64.deb` | `sudo apt install ./wiz_<version>_amd64.deb` |
+| Fedora, openSUSE Tumbleweed | `wiz-<version>-1.x86_64.rpm` | `sudo dnf install ./wiz-<version>-1.x86_64.rpm`, on openSUSE `sudo zypper install --allow-unsigned-rpm ./wiz-<version>-1.x86_64.rpm` |
+| other Linux (x86-64) | `wiz-<version>-linux-x86_64.tar.gz` | unpack, then `sudo ./install.sh` |
 
-Eine neuere Version einfach darüber installieren. Die Programme sind nicht signiert, deshalb kann Windows beim ersten Start warnen: „Weitere Informationen“, dann „Trotzdem ausführen“.
+To update, install the newer version over the old one. The programs are not signed, so Windows may warn at the first start: "More info", then "Run anyway".
 
-**Windows** fragt beim Start nach Adminrechten. Nur damit darf wiz die Dateiliste der Platte direkt lesen. Wer ablehnt, bekommt den langsameren Weg über die Ordner. Dateien und Explorer öffnet wiz immer ohne Adminrechte.
+**Windows** asks for administrator rights at the start. Only with them may wiz read the file list of the drive directly. If you decline, wiz takes the slower way through the folders. Files and Explorer are always opened without administrator rights.
 
-**Linux** hat keine solche Dateiliste, dort liest wiz immer Ordner für Ordner, mit allen Prozessorkernen. Ordner anderer Benutzer fehlen; alles misst `sudo wiz /` im Terminal. Andere eingehängte Laufwerke zählen nicht mit: Sie stehen als „eigenes Laufwerk“ in der Liste und haben oben einen Knopf. Bei btrfs gehören alle Teile eines Laufwerks zusammen, also auch `/home` zu `/`. Schnappschüsse zählen nicht.
+**Linux** has no such file list, so wiz always reads folder by folder, on all processor cores. Folders of other users are missing; `sudo wiz /` in the terminal measures everything. Other mounted drives are not counted: they are listed as a drive of their own and have a button at the top. On btrfs all parts of a drive belong together, so `/home` is part of `/`. Snapshots are not counted.
 
-![wiz unter Linux](docs/screenshots/linux.png)
+![wiz on Linux](docs/screenshots/linux.png)
 
-## Tempo
+## Speed
 
-Gemessen unter Windows 11 (Samsung 980 PRO, i9-11900K), ganzes Laufwerk C: mit 2,29 Mio. Dateien:
+Measured on Windows 11 (Samsung 980 PRO, i9-11900K), the whole drive C: with 2.29 million files:
 
-| | Zeit |
+| | Time |
 |---|---|
-| Voller Scan nach dem Start | 0,86 s |
-| F5 bei offener App | 0,06 s |
+| Full scan after the start | 0.86 s |
+| F5 while the app is open | 0.06 s |
 
-Das meiste davon ist reines Lesen: Die Dateiliste dieser Platte ist 5,7 GB groß, das Rechnen danach dauert unter 50 ms. Mit 4,87 Mio. Dateien waren es auf derselben Platte 1,15 s.
+Most of it is plain reading: the file list of this drive is 5.7 GB, the calculation afterwards takes less than 50 ms. With 4.87 million files it was 1.15 s on the same drive.
 
-**F5 holt unter Windows nur die Änderungen** seit dem letzten Scan, darüber führt Windows lückenlos Buch. Fehlt dort etwas, liest wiz alles neu. Umschalt+F5 liest immer alles neu. Auf der Platte wird kein Ergebnis gespeichert: Der erste Scan nach dem Start ist immer vollständig.
+**On Windows, F5 only fetches the changes** since the last scan, Windows keeps a complete record of them. If something is missing there, wiz reads everything again. Shift+F5 always reads everything. No result is stored on the disk: the first scan after the start is always a full one.
 
-## Bedienung
+### Memory
 
-- **Messlatte:** das ganze Laufwerk nach Dateiarten, rechts der freie Platz. Ein Klick filtert Karte und Dateiliste.
-- **Karte:** jede Datei eine Fläche, so groß wie ihr Platzbedarf. Doppelklick oder Mausrad geht in einen Ordner hinein, Rücktaste wieder hinaus.
-- **Listen:** Ordnerbaum, alle Dateien, Endungen. Ein Klick auf einen Spaltenkopf sortiert, ein zweiter dreht um. Suche mit Teilen des Namens oder `*.mp4`, Groß und Klein ist egal.
-- **Belegt oder Dateigröße:** Komprimierte Dateien und solche, die nur in der Cloud liegen, belegen weniger, als sie groß sind.
+Measured on the same drive, with administrator rights:
 
-| Taste | |
+| | Memory |
 |---|---|
-| F5 | Änderungen seit dem letzten Scan holen |
-| Umschalt+F5 | ganze Platte neu lesen (Linux: macht F5 immer) |
-| Strg+F | suchen |
-| Pfeile | durch den Ordnerbaum |
-| Rücktaste | Karte eine Ebene höher |
-| Entf | Auswahl in den Papierkorb, mit Rückfrage |
-| Umschalt+Entf | Auswahl endgültig löschen, mit Rückfrage |
-| Esc | laufenden Scan stoppen, sonst Suche oder Filter aufheben |
+| Window open | 520 MB |
+| for a moment while scanning | up to 850 MB |
+| Window minimized | 3 MB |
+| wiz closed | 0 |
 
-Ist eine Datei unter Windows noch geöffnet, nennt wiz das Programm und bietet an, es zu beenden. Beim endgültigen Löschen werden Verknüpfungen nur selbst entfernt, ihr Ziel bleibt unberührt, und in eingehängte Laufwerke geht wiz nicht hinein. Die Grundordner des Systems und das eigene Benutzerverzeichnis lassen sich nicht als Ganzes löschen.
+wiz reads the file list past the Windows cache, so it does not stay there either. When minimized it hands its memory to Windows and takes it back when you open it again. Without administrator rights wiz walks through every folder. Windows itself then remembers much of that (about 2.6 GB here) and gives it back as soon as a program needs the space.
 
-## Server ansehen
+## Using wiz
 
-Die Windows-Version kann auch Linux-Server messen. Dafür braucht sie Shellport ab 2.3, einen eigenen SSH-Client, der noch nicht öffentlich ist. Oben ins Feld kommt dann zum Beispiel `NAS:/volume1`.
+- **Gauge:** the whole drive by kind of file, free space on the right. A click filters the map and the file list.
+- **Map:** every file is an area as big as the space it takes. Double-click or the mouse wheel goes into a folder, Backspace goes back out.
+- **Lists:** folder tree, all files, extensions. A click on a column head sorts, a second one reverses. Search with part of a name or `*.mp4`, case does not matter.
+- **Space taken or file size:** compressed files and files that are only in the cloud take less space than their size.
 
-wiz ist dort ein Plugin. Beim ersten Server zeigt wiz den Ordner, der einmal in Shellport unter Einstellungen, Plugins hinzugefügt wird (im Terminal: `wiz --shellport-plugin`). Shellport zeigt das Skript und fragt vor jeder Messung, bis man einen Server auf „Immer“ stellt. Umgekehrt kann Shellport wiz auch selbst starten, per Rechtsklick auf einen Server.
+| Key | |
+|---|---|
+| F5 | fetch the changes since the last scan |
+| Shift+F5 | read the whole drive again (on Linux F5 always does) |
+| Ctrl+F | search |
+| Arrow keys | move through the folder tree |
+| Backspace | map one level up |
+| Del | move the selection to the recycle bin, asks first |
+| Shift+Del | delete the selection for good, asks first |
+| Esc | stop a running scan, otherwise clear search or filter |
 
-Auf dem Server wird nichts installiert und nichts verändert, dort läuft nur [`scan.sh`](src/shellport/scan.sh) mit `find` und `awk`. Wer eine Messung stoppt, bekommt sofort die Anzeige zurück; der Server liest seinen Durchgang mit niedrigster Priorität noch zu Ende.
+If a file is still open on Windows, wiz names the program and offers to close it. When deleting for good, only a link itself is removed, its target stays untouched, and wiz does not go into mounted drives. The base folders of the system and your own user folder cannot be deleted as a whole.
 
-Der Server liest mit vielen Kernen gleichzeitig. Andere Laufwerke im gemessenen Ordner zählen nicht mit, sie stehen als „eigenes Laufwerk“ in der Liste. Nur bei `/` zählt alles.
+## Looking at servers
 
-## Für KI-Agenten
+The Windows version can also measure Linux servers. It needs Shellport 2.3 or newer, an SSH client of our own that is not public yet. Then you type for example `NAS:/volume1` into the field at the top.
 
-wiz ist auch ein MCP-Werkzeug: Ein Agent kann damit nachsehen, welche Ordner Platz brauchen. Er darf nur lesen.
+There, wiz is a plugin. At the first server wiz shows the folder you add once in Shellport under Settings, Plugins (in the terminal: `wiz --shellport-plugin`). Shellport shows the script and asks before every scan until you set a server to "Always". The other way round, Shellport can start wiz with a right-click on a server.
+
+Nothing is installed or changed on the server, only [`scan.sh`](src/shellport/scan.sh) runs there, with `find` and `awk`. It reads on many cores at once, at the lowest priority. If you stop a scan you get the window back at once, while the server finishes its pass. Other drives inside the measured folder are not counted but listed as a drive of their own. Only `/` counts everything.
+
+## For AI agents
+
+wiz is also an MCP server: an agent like Claude Code can use it to see what takes up space. It may only read, it cannot delete anything through wiz.
 
 ```
 claude mcp add -s user wiz -- wiz --mcp
 ```
 
-Unter Windows steht statt `wiz` der volle Pfad, nach der Installation `"C:\Program Files\wiz\wiz.exe"`.
+On Windows use the full path instead of `wiz`, after installing `"C:\Program Files\wiz\wiz.exe"`.
 
-## Kommandozeile
-
-```
-wiz C: -d 2 -k 15 -f 20     Baum bis Ebene 2, je 15 Einträge, 20 größte Dateien
-wiz C: --endungen 30        Endungen nach Platzbedarf
-wiz C: --bench 5            fünf volle Scans hintereinander
-wiz C: --pruefen 20000      20.000 zufällige Ordner mit Windows vergleichen
-wiz C: --rescan 10          zehnmal Änderungen holen, dann mit einem vollen Scan vergleichen
-wiz C: --mft-probe          nachrechnen, ob sich die Dateiliste frisch ablegen lässt
-wiz C: --mft-neu            Dateiliste frisch ablegen (siehe unten)
-wiz --mcp                   Werkzeug für KI-Agenten
-```
-
-`--pruefen`, `--rescan` und `--mft-…` gibt es nur unter Windows.
-
-### Dateiliste frisch ablegen
-
-Nur Windows: Auf einer vollen, lange benutzten Platte liegt die Dateiliste (MFT) oft verstreut im Flash und lässt sich nur langsam lesen. `--mft-neu` legt sie einmal an einen freien, möglichst zusammenhängenden Platz. Das übernimmt Windows selbst über die Schnittstelle, die auch die Defragmentierung benutzt; wiz schreibt dabei nicht direkt auf die Platte. Auf der Testplatte dauerte es 161 s, danach war `chkdsk` ohne Befund. Ein Teil des Gewinns geht mit der Zeit wieder verloren. `--mft-probe` rechnet vorher nur nach und ändert nichts.
-
-## Für Entwickler
-
-```
-cargo build --release       target/release/wizgui.exe und wiz.exe
-installer/bauen.ps1         target/installer/wiz-<Version>.msi (braucht WiX 4)
-linux/bauen.sh              target/linux/*.deb, *.rpm und *.tar.gz
-cargo test
-```
-
-So arbeitet der Scan unter Windows:
-
-1. NTFS führt über alle Dateien ein einziges Verzeichnis, die MFT. wiz liest sie roh vom Laufwerk, mit vielen Aufträgen gleichzeitig und am Windows-Cache vorbei. Leere Bereiche werden übersprungen.
-2. Jeder Prozessorkern wertet seine Stücke selbst aus, sobald sie ankommen.
-3. Was sich gerade ändert und noch nicht auf der Platte steht, kommt aus dem Änderungsjournal dazu.
-4. Danach werden Ordner verknüpft und Summen gebildet (rund 45 ms bei 5 Mio. Dateien). Sortiert wird ein Ordner erst, wenn man ihn ansieht.
-
-Bei BitLocker und in anderen Sonderfällen liest wiz über das Laufwerk von Windows statt direkt vom Datenträger. Netzlaufwerke, exFAT und einzelne Ordner werden Ordner für Ordner gelesen, unter Linux alles.
-
-| Datei | Inhalt |
+| Tool | |
 |---|---|
-| `src/mft.rs`, `src/ntfs.rs` | MFT lesen und auswerten |
-| `src/disk.rs` | überlappendes Lesen |
-| `src/live.rs` | Änderungsjournal |
-| `src/relocate.rs` | Dateiliste frisch ablegen |
-| `src/remote.rs`, `src/shellport/` | Server über Shellport |
-| `src/remove.rs` | Löschen mit und ohne Papierkorb |
-| `src/tree.rs`, `src/names.rs` | Baum, Summen, Namen |
-| `src/walk.rs` | Scan Ordner für Ordner |
-| `src/search.rs` | Suchmuster |
-| `src/mcp.rs` | Werkzeug für KI-Agenten |
-| `src/windows/`, `src/linux/` | was sich je System unterscheidet |
-| `src/bin/wizgui.rs`, `src/gui/` | Oberfläche |
+| `scan_disk` | measures a folder, a drive or a server: folder tree, biggest files, space per file type |
+| `find_files` | finds files or folders by name, size and age, for example all videos over 1 GB or all `node_modules` together |
+| `list_drives` | drives with their free space, without a scan |
 
-`WIZ_PROFILE=1` zeigt die Zeit jedes Schritts.
+A scan serves further questions for 15 minutes, those answers come at once. After that wiz frees the memory. An agent usually runs without administrator rights, so its first scan of a whole drive takes longer than in the window.
 
-## Lizenz
+## Command line
 
-[MIT](LICENSE), Lenny Godart. Du darfst wiz benutzen, ändern und weitergeben, auch in eigenen Programmen. Der Hinweis auf den Urheber muss dabei bleiben.
+```
+wiz C: -d 2 -k 15 -f 20     tree down to level 2, 15 entries each, 20 biggest files
+wiz C: --endungen 30        extensions by space
+wiz C: --bench 5            five full scans in a row
+wiz C: --pruefen 20000      compare 20,000 random folders with Windows
+wiz C: --rescan 10          fetch changes ten times, then compare with a full scan
+wiz C: --mft-probe          check whether the file list can be laid out fresh
+wiz C: --mft-neu            lay out the file list fresh (see below)
+wiz --mcp                   MCP server for AI agents
+```
+
+`--pruefen`, `--rescan` and `--mft-…` only exist on Windows.
+
+### Laying out the file list fresh
+
+Windows only: on a full drive that has been in use for long, the file list (MFT) is often scattered across the flash and slow to read. `--mft-neu` moves it once to a free place, in one piece if possible. Windows does this itself through the interface that defragmentation uses; wiz never writes to the disk directly. On the test drive it took 161 s, and `chkdsk` found no problems afterwards. Part of the gain is lost again over time. `--mft-probe` only does the calculation and changes nothing.
+
+## Contributing
+
+Bugs and ideas are welcome as an [issue](https://github.com/LennyGodart/wiz/issues), changes as a pull request. How to build wiz, how the scan works and what each file is for is in [CONTRIBUTING.md](CONTRIBUTING.md). Please do not report security problems in public, see [SECURITY.md](SECURITY.md).
+
+wiz was made together with Claude, the AI model by Anthropic.
+
+## License
+
+[MIT](LICENSE), Lenny Godart. You may use, change and share wiz, also in your own programs. The copyright notice has to stay with it.
