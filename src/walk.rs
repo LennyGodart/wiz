@@ -1,7 +1,8 @@
 //! Ordner für Ordner lesen: ohne Adminrechte, für einzelne Ordner, Netzlaufwerke, exFAT.
 use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
 use crate::tree::{Node, Tree, DIR};
-use crate::{sys, Progress};
+use crate::sys::{self, Edge};
+use crate::Progress;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, MAIN_SEPARATOR};
@@ -24,13 +25,15 @@ struct Shared<'a> {
     table: &'a ExtTable,
     /// Dateien mit mehreren Namen, die schon gezählt sind
     twins: Mutex<HashSet<u64>>,
+    edges: sys::Edges,
 }
 
-pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Tree {
+pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Result<Tree, String> {
     let (arena, table) = (Arena::new(), ExtTable::default());
-    let all = Shared { prog, errors: AtomicU64::new(0), arena: &arena, table: &table, twins: Mutex::default() };
+    let all = Shared { prog, errors: AtomicU64::new(0), arena: &arena, table: &table, twins: Mutex::default(), edges: sys::Edges::new(root) };
     let rs = root.to_string_lossy().into_owned();
     let top = folder(&rs, &all);
+    prog.go_on()?;
     let errors = all.errors.into_inner();
     let own = if cfg!(windows) { 0 } else { sys::file_size(&rs).map_or(0, |x| x.1) };
     let mut nodes = vec![Node { alloc: own, name: NameWriter::new(&arena).push_str(&rs).at, attrs: DIR, ..Default::default() }];
@@ -45,10 +48,17 @@ pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Tree {
     t.errors = errors;
     t.method = method;
     t.secs = t0.elapsed().as_secs_f64();
-    t
+    Ok(t)
+}
+
+fn join(path: &str, name: &str) -> String {
+    if path.ends_with(MAIN_SEPARATOR) { format!("{path}{name}") } else { format!("{path}{MAIN_SEPARATOR}{name}") }
 }
 
 fn folder(path: &str, all: &Shared) -> Folder {
+    if all.prog.go_on().is_err() {
+        return Folder { items: Vec::new(), sub: Vec::new() };
+    }
     let (arena, table) = (all.arena, all.table);
     thread_local! {
         // angefangene Namensblöcke je Thread wiederverwenden: (Nummer der Arena, Position, Ende)
@@ -59,16 +69,21 @@ fn folder(path: &str, all: &Shared) -> Folder {
     let mut w = if spot.0 == key { NameWriter::resume(arena, spot.1, spot.2) } else { NameWriter::new(arena) };
     let mut ec = ExtCache::small(table, arena);
     let (mut items, mut dirs) = (Vec::new(), Vec::new());
-    let ok = sys::list_dir(path, |name, attrs, size, alloc, mtime, twin| {
+    let ok = sys::list_dir(path, |name, mut attrs, size, mut alloc, mtime, twin| {
         let dir = attrs & 0x10 != 0;
+        let mut inside = dir;
         if dir && attrs & 0x400 != 0 {
-            return; // Verknüpfung oder anderes Laufwerk: würde doppelt zählen oder im Kreis laufen
+            match all.edges.at(&join(path, name)) {
+                Edge::Into => attrs &= !0x400,
+                Edge::Show => (inside, alloc) = (false, 0),
+                Edge::Hide => return, // würde doppelt zählen oder im Kreis laufen
+            }
         }
         if twin != 0 && !all.twins.lock().unwrap().insert(twin) {
             return; // zweiter Name einer schon gezählten Datei
         }
         let st = w.push_str(name);
-        if dir {
+        if inside {
             dirs.push((items.len(), name.to_string()));
         }
         let (size, alloc, ext) = if dir { (0, alloc, 0) } else { (size, alloc, ec.id(st)) };
@@ -83,8 +98,7 @@ fn folder(path: &str, all: &Shared) -> Folder {
     let sub = dirs
         .into_par_iter()
         .map(|(i, name)| {
-            let p = if path.ends_with(MAIN_SEPARATOR) { format!("{path}{name}") } else { format!("{path}{MAIN_SEPARATOR}{name}") };
-            (i, folder(&p, all))
+            (i, folder(&join(path, &name), all))
         })
         .collect();
     Folder { items, sub }

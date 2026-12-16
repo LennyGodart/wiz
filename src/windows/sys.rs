@@ -340,6 +340,24 @@ thread_local! {
     static BATCH: RefCell<Batch> = RefCell::new(Batch { raw: vec![0; 32 << 10], name: String::new() });
 }
 
+/// Was mit einem Ordner geschieht, der woanders hinführt.
+#[allow(dead_code)]
+pub enum Edge {
+    Into,
+    Show,
+    Hide,
+}
+/// Unter Windows sind das immer Verknüpfungen, sie zählen dort, wo sie hinzeigen.
+pub struct Edges;
+impl Edges {
+    pub fn new(_: &std::path::Path) -> Self {
+        Edges
+    }
+    pub fn at(&self, _: &str) -> Edge {
+        Edge::Hide
+    }
+}
+
 /// Einen Ordner auflisten: f(Name, Attribute, Größe, belegt, Änderung in Unix-Sekunden, 0).
 /// Attribut 0x400 steht nur bei echten Verknüpfungen, nicht bei Ordnern aus der Cloud.
 /// Liefert false, wenn er sich nicht (ganz) lesen lässt.

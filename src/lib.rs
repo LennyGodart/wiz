@@ -30,7 +30,7 @@ pub struct Mark;
 
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,15 @@ pub struct Progress {
     pub done: AtomicU64,
     /// erwartete Einträge, 0 = unbekannt
     pub total: AtomicU64,
+    /// abbrechen, das Ergebnis will niemand mehr
+    pub stop: AtomicBool,
+}
+
+impl Progress {
+    /// Als `?` in jede längere Schleife.
+    pub fn go_on(&self) -> Result<(), String> {
+        if self.stop.load(Ordering::Relaxed) { Err("Scan gestoppt".into()) } else { Ok(()) }
+    }
 }
 
 /// Einmal beim Start: tiefe Ordner brauchen beim Ordner-Scan viel Stapelspeicher.
@@ -104,7 +113,7 @@ pub fn scan(path: &str, prog: &Progress) -> Result<Tree, String> {
     let folder = fix_drive(path);
     if !folder.is_dir() {
         return match remote::find(path)? {
-            Some(server) => remote::scan(&server),
+            Some(server) => remote::scan(&server, prog),
             None => Err(format!("Kein Ordner: {}", folder.display())),
         };
     }
@@ -117,6 +126,7 @@ pub fn scan(path: &str, prog: &Progress) -> Result<Tree, String> {
         let direct = if sys::is_admin() { mft::scan(letter, &folder, prog, start).map_err(|e| format!("MFT: {e}")) } else { Err("ohne Adminrechte".into()) };
         match direct {
             Ok(t) => return Ok(t),
+            Err(_) if prog.stop.load(Ordering::Relaxed) => return Err("Scan gestoppt".into()),
             Err(why) => method += &format!(" ({why})"),
         }
     }
@@ -124,7 +134,7 @@ pub fn scan(path: &str, prog: &Progress) -> Result<Tree, String> {
     for n in [&prog.done, &prog.total] {
         n.store(0, Ordering::Relaxed);
     }
-    Ok(walk::scan(&folder, prog, start, method))
+    walk::scan(&folder, prog, start, method)
 }
 
 /// Größe zum Lesen: `1.5 KB`.
@@ -147,13 +157,14 @@ fn print_tree(out: &mut String, t: &Tree, id: u32, level: usize, depth: usize, m
         let share = t.weight(kid) as f64 / all;
         let _ = writeln!(
             out,
-            "{:pad$}{:>10} {:5.1}% {:<20} {}{}",
+            "{:pad$}{:>10} {:5.1}% {:<20} {}{}{}",
             "",
             human(t.weight(kid)),
             share * 100.0,
             "#".repeat((share * 20.0).round() as usize),
             t.name(kid),
-            if t.is_dir(kid) { slash } else { "" }
+            if t.is_dir(kid) { slash } else { "" },
+            if t.elsewhere(kid) { "  (eigenes Laufwerk, nicht mitgezählt)" } else { "" }
         );
         print_tree(out, t, kid, level + 1, depth, most);
     }

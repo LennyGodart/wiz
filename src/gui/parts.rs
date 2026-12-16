@@ -2,7 +2,7 @@
 use crate::map::mix;
 use crate::signs::Sign;
 use crate::theme::{font, strong, Theme};
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Layout, Rect, Response, Sense, Stroke, StrokeKind, Ui};
+use eframe::egui::{self, pos2, vec2, Align, Color32, FontId, Layout, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 use std::sync::Arc;
 
 pub const BUTTON: f32 = 26.0;

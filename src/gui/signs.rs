@@ -1,6 +1,6 @@
 //! Symbole. Unter Windows kommen sie aus der Symbolschrift des Systems. Auf Linux gibt es keine,
 //! auf die man sich verlassen kann, dort zeichnet wiz sie selbst.
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke};
+use eframe::egui::{vec2, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke};
 use std::f32::consts::TAU;
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -19,6 +19,7 @@ pub enum Sign {
     Up,
     Sun,
     Moon,
+    Stop,
 }
 
 const DRAWN: bool = true;
@@ -43,6 +44,7 @@ impl Sign {
             Sign::Up => '\u{E74A}',
             Sign::Sun => '\u{E706}',
             Sign::Moon => '\u{E708}',
+            Sign::Stop => '\u{E71A}',
         };
         p.text(at, Align2::CENTER_CENTER, code, FontId::new(size, FontFamily::Name("zeichen".into())), c);
     }
@@ -63,6 +65,9 @@ impl Sign {
         };
         match self {
             Sign::None => {}
+            Sign::Stop => {
+                fill(2.5, 2.5, 13.5, 13.5);
+            }
             Sign::Folder => {
                 fill(0.5, 2.0, 6.5, 4.5);
                 fill(0.5, 4.0, 15.5, 14.0);
@@ -124,27 +129,28 @@ impl Sign {
 
 /// Alle nebeneinander, zum Ansehen.
 #[cfg(test)]
-pub const ALL: [Sign; 12] =
-    [Sign::Folder, Sign::Open, Sign::Search, Sign::Copy, Sign::Trash, Sign::Close, Sign::Right, Sign::Rescan, Sign::Warn, Sign::Up, Sign::Sun, Sign::Moon];
+pub const ALL: [Sign; 13] =
+    [Sign::Folder, Sign::Open, Sign::Search, Sign::Copy, Sign::Trash, Sign::Close, Sign::Right, Sign::Rescan, Sign::Warn, Sign::Up, Sign::Sun, Sign::Moon, Sign::Stop];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::{self, pos2};
 
     /// Nichts ragt weit über sein Feld hinaus, und jedes Symbol zeichnet etwas.
     #[test]
     fn bleiben_im_feld() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
-            for s in ALL {
-                let list = ui.painter().with_clip_rect(Rect::EVERYTHING);
-                let first = list.add(Shape::Noop);
-                s.draw(&list, pos2(100.0, 100.0), 16.0, Color32::WHITE);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            for (i, s) in ALL.into_iter().enumerate() {
+                let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("zeichen").with(i)));
+                s.draw(&p, pos2(100.0, 100.0), 16.0, Color32::WHITE);
                 let mut all = Rect::NOTHING;
-                list.for_each_shape(|x| all = all.union(x.shape.visual_bounding_rect()));
-                let _ = first;
-                assert!(all.is_finite(), "{s:?} zeichnet nichts");
+                p.for_each_shape(|x| all = all.union(x.shape.visual_bounding_rect()));
+                assert!(all.is_positive(), "{s:?} zeichnet nichts");
+                assert!(Rect::from_center_size(pos2(100.0, 100.0), vec2(19.0, 19.0)).contains_rect(all), "{s:?} ragt hinaus: {all:?}");
             }
         });
+        out.textures_delta.clear();
     }
 }

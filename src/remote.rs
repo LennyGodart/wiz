@@ -3,12 +3,14 @@
 //! die lesen und nichts verändern; installiert wird dort nichts.
 use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
 use crate::tree::{Node, Tree, DIR};
+use crate::Progress;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdout, Command, Stdio};
-use std::time::Instant;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 /// Ein Ordner auf einem Server aus Shellport.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,7 +30,21 @@ impl Target {
 /// Shellport als Hilfsprogramm, gesprochen wird über Ein- und Ausgabe (MCP).
 struct Shellport {
     child: Child,
+    inp: ChildStdin,
     out: BufReader<ChildStdout>,
+}
+
+/// Ein Werkzeug aufrufen. Err = Shellport oder du haben abgelehnt, oder der Befehl ging schief.
+fn ask(inp: &mut ChildStdin, out: &mut BufReader<ChildStdout>, tool: &str, args: Value) -> Result<String, String> {
+    let gone = "Shellport antwortet nicht";
+    let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}});
+    writeln!(inp, "{ask}").map_err(|_| gone)?;
+    let mut line = String::new();
+    out.read_line(&mut line).map_err(|_| gone)?;
+    let r: Value = serde_json::from_str(&line).map_err(|_| gone)?;
+    let r = &r["result"];
+    let text = r["content"][0]["text"].as_str().ok_or(gone)?.to_owned();
+    if r["isError"] == true { Err(text) } else { Ok(text) }
 }
 
 impl Drop for Shellport {
@@ -54,21 +70,31 @@ impl Shellport {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Shellport lässt sich nicht starten: {e}"))?;
-        let out = BufReader::new(child.stdout.take().unwrap());
-        Ok(Shellport { child, out })
+        let (inp, out) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+        Ok(Shellport { child, inp, out })
     }
 
-    /// Ein Werkzeug aufrufen. Err = Shellport oder du haben abgelehnt, oder der Befehl ging schief.
     fn call(&mut self, tool: &str, args: Value) -> Result<String, String> {
-        let gone = "Shellport antwortet nicht";
-        let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}});
-        writeln!(self.child.stdin.as_mut().unwrap(), "{ask}").map_err(|_| gone)?;
-        let mut line = String::new();
-        self.out.read_line(&mut line).map_err(|_| gone)?;
-        let r: Value = serde_json::from_str(&line).map_err(|_| gone)?;
-        let r = &r["result"];
-        let text = r["content"][0]["text"].as_str().ok_or(gone)?.to_owned();
-        if r["isError"] == true { Err(text) } else { Ok(text) }
+        ask(&mut self.inp, &mut self.out, tool, args)
+    }
+
+    /// Wie `call`, aber „Stoppen“ beendet das Hilfsprogramm und damit die Verbindung.
+    fn call_until_stopped(&mut self, tool: &str, args: Value, prog: &Progress) -> Result<String, String> {
+        let (tx, rx) = channel::<()>();
+        let Shellport { child, inp, out } = self;
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                while rx.recv_timeout(Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout) {
+                    if prog.go_on().is_err() {
+                        let _ = child.kill();
+                        return;
+                    }
+                }
+            });
+            let r = ask(inp, out, tool, args);
+            drop(tx);
+            prog.go_on().and(r)
+        })
     }
 
     /// (Name, Anmeldung als root)
@@ -228,7 +254,7 @@ fn build(text: &str, root: &str) -> Option<Tree> {
     Some(t)
 }
 
-pub fn scan(to: &Target) -> Result<Tree, String> {
+pub fn scan(to: &Target, prog: &Progress) -> Result<Tree, String> {
     let t0 = Instant::now();
     if to.path.contains('\0') {
         return Err("Pfad enthält ein ungültiges Zeichen".into());
@@ -237,7 +263,7 @@ pub fn scan(to: &Target) -> Result<Tree, String> {
     if !to.root {
         args["reason"] = format!("wiz misst, was in {} Platz braucht. Der Befehl liest nur Namen und Größen und ändert nichts.", to.path).into();
     }
-    let text = Shellport::start()?.call(if to.root { "run_command" } else { "run_sudo_command" }, args).map_err(|e| {
+    let text = Shellport::start()?.call_until_stopped(if to.root { "run_command" } else { "run_sudo_command" }, args, prog).map_err(|e| {
         if e.contains("declined") { format!("{}: nicht freigegeben, Shellport wartet 2 Minuten auf dein Ja", to.host) } else { format!("{}: {}", to.host, e.trim()) }
     })?;
     let (out, errs) = text.split_once("--- stdout ---\n").map(|x| x.1).and_then(|x| x.split_once("\n--- stderr ---\n")).ok_or("Antwort von Shellport ist unverständlich")?;

@@ -275,6 +275,7 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
                 lane.start(off, (len as usize).next_multiple_of(4096), i)?;
             }
             let Some((i, got, buf)) = lane.finish()? else { break };
+            prog.go_on()?;
             let (_, first, len) = plan[i];
             if got < len as usize {
                 return Err("zu wenig gelesen".into());

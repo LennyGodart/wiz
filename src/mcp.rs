@@ -77,7 +77,7 @@ impl Server {
                 return Ok(format!("{}(gemessen vor {} min, neu messen mit fresh)\n", detail.print(&seen.tree, id), seen.at.elapsed().as_secs() / 60));
             }
         }
-        let tree = remote::scan(&server)?;
+        let tree = remote::scan(&server, &Progress::default())?;
         let text = detail.print(&tree, tree.root);
         self.seen = Some(Seen { server, tree, at: Instant::now() });
         Ok(text)

@@ -1,9 +1,11 @@
 //! Alles, was wiz unter Linux vom System braucht.
 use rustix::fs::{statvfs, StatVfs};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 /// Ein Programm, das eine Datei offen hat. Unter Linux hält das niemanden vom Löschen ab,
 /// die Liste bleibt deshalb immer leer.
@@ -69,20 +71,110 @@ pub fn mounts() -> Vec<Mount> {
     parse_mounts(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default())
 }
 
-/// Echte Platten und Netzlaufwerke, ohne Kernel-Kram, Startpartition und mehrfach Eingehängtes.
+impl Mount {
+    /// Echte Platte oder Netzlaufwerk, kein Kernel-Kram.
+    fn is_disk(&self) -> bool {
+        const NET: [&str; 9] = ["nfs", "nfs4", "cifs", "smb3", "9p", "virtiofs", "fuse.sshfs", "fuse.mergerfs", "fuse.rclone"];
+        self.source.starts_with("/dev/") && self.fs != "squashfs" || self.fs == "zfs" || NET.contains(&&*self.fs)
+    }
+}
+
+/// Die Laufwerke für die Knöpfe oben: ohne Startpartition und mehrfach Eingehängtes.
 fn real(all: Vec<Mount>) -> Vec<Mount> {
-    const NET: [&str; 9] = ["nfs", "nfs4", "cifs", "smb3", "9p", "virtiofs", "fuse.sshfs", "fuse.mergerfs", "fuse.rclone"];
     let mut v: Vec<Mount> = all
         .into_iter()
-        .filter(|m| m.at == "/" || (m.source.starts_with("/dev/") && m.fs != "squashfs" || m.fs == "zfs" || NET.contains(&&*m.fs)) && m.at != "/boot" && !m.at.starts_with("/boot/") && m.at != "/efi")
+        .filter(|m| m.at == "/" || m.is_disk() && m.at != "/boot" && !m.at.starts_with("/boot/") && m.at != "/efi")
         .collect();
     v.sort_by(|a, b| a.at.cmp(&b.at));
     // „/“ kann zweimal vorkommen, es gilt das zuletzt eingehängte
     v.dedup_by(|b, a| a.at == b.at && { std::mem::swap(a, b); true });
-    let mut seen = HashSet::new();
-    // btrfs zeigt unter demselben Gerät verschiedene Teile, alles andere ist derselbe Inhalt nochmal
-    v.retain(|m| seen.insert((m.dev.clone(), if m.fs == "btrfs" { m.root.clone() } else { String::new() })));
+    let mut seen: Vec<(String, String, String)> = Vec::new();
+    v.retain(|m| {
+        // btrfs zeigt unter demselben Gerät verschiedene Teile. Liegt einer unter dem anderen, zählt der
+        // Scan von oben ihn mit (Fedora: / und /home). Alles andere ist derselbe Inhalt nochmal.
+        let again = seen.iter().any(|(dev, root, at)| *dev == m.dev && (m.fs != "btrfs" || *root == m.root || Path::new(&m.at).starts_with(at)));
+        seen.push((m.dev.clone(), m.root.clone(), m.at.clone()));
+        !again
+    });
     v
+}
+
+/// Was mit einem Ordner geschieht, in dem ein anderes Dateisystem anfängt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edge {
+    /// gehört zum selben Laufwerk, mitzählen
+    Into,
+    /// eigenes Laufwerk: zeigen, aber nicht mitzählen
+    Show,
+    /// Kernel, Schnappschüsse, schon Gezähltes
+    Hide,
+}
+
+/// Die Grenzen unterhalb eines Ordners.
+pub struct Edges {
+    top: PathBuf,
+    /// derselbe Ordner ohne Verknüpfungen, so wie er in der Liste der Laufwerke steht
+    real: PathBuf,
+    disks: HashSet<PathBuf>,
+    mounts: HashSet<PathBuf>,
+    /// btrfs: jeder Teil hat eine eigene Gerätenummer. Hier steht, unter welchem Pfad er zählt.
+    parts: Option<HashMap<u64, PathBuf>>,
+    seen: Mutex<HashSet<u64>>,
+}
+
+fn dev(p: &Path) -> Option<u64> {
+    std::fs::symlink_metadata(p).ok().map(|m| m.dev())
+}
+
+impl Edges {
+    pub fn new(top: &Path) -> Self {
+        let real = top.canonicalize().unwrap_or_else(|_| top.into());
+        let all = mounts();
+        let home = all.iter().filter(|m| real.starts_with(&m.at)).max_by_key(|m| m.at.len());
+        let parts = home.filter(|m| m.fs == "btrfs").map(|home| {
+            let mut own: Vec<&Mount> = all.iter().filter(|m| m.dev == home.dev && Path::new(&m.at).starts_with(&real)).collect();
+            // derselbe Teil an zwei Orten: es zählt der, wo er ganz zu sehen ist
+            own.sort_by_key(|m| (m.root.len(), m.at.len()));
+            let mut parts = HashMap::new();
+            parts.extend(dev(&real).map(|d| (d, real.clone())));
+            for m in own {
+                if let Some(d) = dev(Path::new(&m.at)) {
+                    parts.entry(d).or_insert_with(|| PathBuf::from(&m.at));
+                }
+            }
+            parts
+        });
+        let disks = all.iter().filter(|m| m.is_disk()).map(|m| PathBuf::from(&m.at)).collect();
+        let mounts = all.into_iter().map(|m| m.at.into()).collect();
+        Edges { top: top.into(), real, disks, mounts, parts, seen: Mutex::default() }
+    }
+
+    pub fn at(&self, path: &str) -> Edge {
+        let path = Path::new(path);
+        let path = path.strip_prefix(&self.top).map_or_else(|_| path.into(), |p| self.real.join(p));
+        if let (Some(parts), Some(dev)) = (&self.parts, dev(&path)) {
+            match parts.get(&dev) {
+                Some(owner) => return if *owner == path { Edge::Into } else { Edge::Hide },
+                // nicht eingehängt: ein Teil mitten im Baum
+                None if !self.mounts.contains(&path) => return if !is_snapshot(&path) && self.seen.lock().unwrap().insert(dev) { Edge::Into } else { Edge::Hide },
+                None => {}
+            }
+        }
+        if self.disks.contains(&path) { Edge::Show } else { Edge::Hide }
+    }
+}
+
+/// Schnappschüsse teilen sich den Platz mit dem Original, mitgezählt käme ein Vielfaches der Platte heraus.
+/// Im Zweifel ja.
+fn is_snapshot(path: &Path) -> bool {
+    const GET_SUBVOL_INFO: u64 = 2 << 30 | 504 << 16 | 0x94 << 8 | 60;
+    const PARENT: std::ops::Range<usize> = 312..328; // Kennung des Originals, sonst lauter Nullen
+    let Ok(f) = std::fs::File::open(path) else { return true };
+    let mut info = [0u64; 63];
+    if unsafe { libc::ioctl(f.as_raw_fd(), GET_SUBVOL_INFO as _, info.as_mut_ptr()) } != 0 {
+        return true;
+    }
+    info.iter().flat_map(|w| w.to_ne_bytes()).skip(PARENT.start).take(PARENT.len()).any(|b| b != 0)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -121,7 +213,7 @@ pub fn file_size(path: &str) -> Option<(u64, u64)> {
 }
 
 /// Einen Ordner auflisten: f(Name, Art, Größe, belegt, Änderung in Unix-Sekunden, Kennung bei mehreren Namen).
-/// Art 0x10 = Ordner, 0x400 = dort hängt ein anderes Laufwerk. Liefert false, wenn er sich nicht lesen lässt.
+/// Art 0x10 = Ordner, 0x400 = dort fängt ein anderes Dateisystem an. Liefert false, wenn er sich nicht lesen lässt.
 pub fn list_dir(path: &str, mut f: impl FnMut(&str, u32, u64, u64, u32, u64)) -> bool {
     let (Ok(me), Ok(list)) = (std::fs::metadata(path), std::fs::read_dir(path)) else { return false };
     let mut ok = true;
@@ -137,7 +229,7 @@ pub fn list_dir(path: &str, mut f: impl FnMut(&str, u32, u64, u64, u32, u64)) ->
             (true, false) => 0x410,
             _ => 0,
         };
-        let twin = if !m.is_dir() && m.nlink() > 1 { m.ino() } else { 0 };
+        let twin = if !m.is_dir() && m.nlink() > 1 { m.ino() ^ m.dev().wrapping_mul(0x9E37_79B9_7F4A_7C15) } else { 0 };
         f(&e.file_name().to_string_lossy(), kind, m.size(), m.blocks() * 512, m.mtime().clamp(0, u32::MAX as i64) as u32, twin);
     }
     ok
@@ -224,6 +316,42 @@ mod tests {
 kaputte zeile";
         let m: Vec<String> = real(parse_mounts(text)).into_iter().map(|m| m.at).collect();
         assert_eq!(m, ["/", "/data", "/home", "/mnt/Meine Filme", "/mnt/nas"]);
+        // Fedora: alles ein Laufwerk, also ein Knopf
+        let text = "60 1 0:33 /root / rw shared:1 - btrfs /dev/nvme0n1p3 rw
+61 60 0:33 /home /home rw - btrfs /dev/nvme0n1p3 rw
+62 60 259:2 / /boot rw - ext4 /dev/nvme0n1p2 rw";
+        assert_eq!(real(parse_mounts(text)).into_iter().map(|m| m.at).collect::<Vec<_>>(), ["/"]);
+    }
+
+    /// Braucht root und btrfs-progs: ein Laufwerk aufgebaut wie bei Fedora, dazu Schnappschuss und fremde Platte.
+    #[test]
+    #[ignore]
+    fn btrfs_wie_bei_fedora() {
+        let d = std::env::temp_dir().join(format!("wiz-btrfs-{}", std::process::id()));
+        let script = r#"set -e
+            mkdir -p "$1/alles" "$1/w"; cd "$1"
+            truncate -s 300M platte; mkfs.btrfs -q platte; mount -o loop platte alles
+            btrfs -q subvolume create alles/root; btrfs -q subvolume create alles/home
+            mkdir -p alles/root/home alles/root/fremd alles/root/kern alles/root/doppelt alles/root/usr
+            head -c 3000000 /dev/urandom > alles/root/usr/programm
+            head -c 5000000 /dev/urandom > alles/home/film
+            btrfs -q subvolume create alles/home/teil; head -c 2000000 /dev/urandom > alles/home/teil/innen
+            btrfs -q subvolume snapshot alles/home alles/root/schnappschuss
+            dev=$(findmnt -no SOURCE alles)
+            mount -o subvol=root "$dev" w; mount -o subvol=home "$dev" w/home; mount -o subvol=home "$dev" w/doppelt
+            mount -t tmpfs tmpfs w/kern; echo x > w/kern/x
+            truncate -s 20M zweite; mkfs.ext4 -q zweite; mount -o loop zweite w/fremd
+            sync"#;
+        let ok = Command::new("bash").args(["-c", script, "bash"]).arg(&d).status().unwrap().success();
+        let w = d.join("w");
+        let t = crate::scan(w.to_str().unwrap(), &Default::default());
+        let off = Command::new("bash").args(["-c", "umount -R \"$1/w\"; umount \"$1/alles\"; rm -rf --one-file-system \"$1\"", "bash"]).arg(&d).status().unwrap();
+        assert!(ok && off.success());
+        let t = t.unwrap();
+        let mut top: Vec<(&str, bool)> = t.kids(t.root).iter().map(|&k| (t.name(k), t.elsewhere(k))).collect();
+        top.sort();
+        assert_eq!(top, [("fremd", true), ("home", false), ("usr", false)]);
+        assert_eq!((t.size(t.root), t.dir(t.root).unwrap().files), (10_000_000, 3));
     }
 
     #[test]

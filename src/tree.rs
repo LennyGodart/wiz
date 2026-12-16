@@ -241,6 +241,12 @@ impl Tree {
     }
 
     /// Liegt auf einem Server, also nicht zum Öffnen oder Löschen.
+    /// Hier hängt ein anderes Laufwerk, sein Inhalt fehlt in diesem Baum. Nur unter Linux, Windows führt
+    /// unter demselben Bit Verknüpfungen.
+    pub fn elsewhere(&self, i: u32) -> bool {
+        cfg!(not(windows)) && self.is_dir(i) && self.nodes[i as usize].attrs & 0x400 != 0
+    }
+
     pub fn is_remote(&self) -> bool {
         self.counts.is_some()
     }

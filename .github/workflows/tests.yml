@@ -29,7 +29,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Alle Tests
         run: cargo test --locked
-      - name: Eingehängte Laufwerke bleiben beim Löschen unberührt (braucht root)
+      - name: Eingehängte Laufwerke und btrfs wie bei Fedora (braucht root)
         run: |
+          sudo apt-get update -q && sudo apt-get install -qy btrfs-progs e2fsprogs
           test=$(cargo test --locked --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -1)
           sudo "$test" --ignored

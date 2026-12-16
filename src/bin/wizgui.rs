@@ -121,6 +121,51 @@ enum Tab {
     Types,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum By {
+    Name,
+    Date,
+    Files,
+    Size,
+}
+
+/// Wonach eine Liste sortiert ist; `up` = Kleinstes, Ältestes, A zuerst.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Order {
+    by: By,
+    up: bool,
+}
+
+impl Order {
+    const BIG: Order = Order { by: By::Size, up: false };
+
+    /// Klick auf einen Spaltenkopf: dieselbe Spalte dreht um, eine neue beginnt mit dem Üblichen.
+    fn click(&mut self, by: By) {
+        *self = if self.by == by { Order { by, up: !self.up } } else { Order { by, up: by == By::Name } };
+    }
+
+    fn turn(self, o: std::cmp::Ordering) -> std::cmp::Ordering {
+        if self.up { o } else { o.reverse() }
+    }
+}
+
+/// Der Anfang eines Namens als Zahl: entscheidet fast jeden Vergleich, ohne den Namen anzufassen.
+fn initials(name: &str) -> u64 {
+    let mut b = [0u8; 8];
+    let mut at = 0;
+    for c in name.chars().flat_map(char::to_lowercase) {
+        let mut one = [0u8; 4];
+        for x in c.encode_utf8(&mut one).bytes() {
+            if at == 8 {
+                return u64::from_be_bytes(b);
+            }
+            b[at] = x;
+            at += 1;
+        }
+    }
+    u64::from_be_bytes(b)
+}
+
 /// Was die Oberfläche tun will. Erst nach dem Zeichnen ausgeführt.
 enum Act {
     /// beim selben Laufwerk reichen die Änderungen
@@ -139,6 +184,8 @@ enum Act {
     /// gescheitertes Löschen wiederholen; `true` beendet vorher die genannten Programme
     Again(bool),
     Halt,
+    /// laufenden Scan abbrechen
+    Stop,
     Focus(Focus),
     Metric(Metric),
     Dark(bool),
@@ -196,9 +243,15 @@ struct App {
     data: Option<Arc<Data>>,
     /// belegter Platz beim vorigen Scan desselben Ziels
     before: Option<u64>,
+    /// der letzte Scan wurde von Hand gestoppt
+    halted: bool,
     version: u64,
     metric: Metric,
     tab: Tab,
+    /// je Reiter
+    sort: [Order; 3],
+    /// Endungen in der gewählten Reihenfolge
+    exts: Option<Vec<u32>>,
     open: HashSet<u32>,
     rows: Option<Vec<Row>>,
     sel: Option<u32>,
@@ -228,7 +281,9 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
         }
     };
     let near = !t.is_remote();
-    if t.is_dir(id) {
+    if t.elsewhere(id) {
+        item(ui, (Sign::Rescan, th.accent), "Dieses Laufwerk messen", "", true, Act::Scan(t.label(id)));
+    } else if t.is_dir(id) {
         item(ui, (Sign::Folder, th.folder), "Auf der Karte öffnen", "", true, Act::Zoom(id));
     } else {
         item(ui, (Sign::Open, th.soft), "Datei öffnen", "", near, Act::Open(id));
@@ -303,9 +358,12 @@ impl App {
             run: Some(run),
             data: None,
             before: None,
+            halted: false,
             version: 0,
             metric: Metric::Alloc,
             tab: Tab::Folders,
+            sort: [Order::BIG; 3],
+            exts: None,
             open: HashSet::new(),
             rows: None,
             sel: None,
@@ -392,6 +450,7 @@ impl App {
         self.version += 1;
         self.rows = None;
         self.hits = None;
+        self.exts = None;
         self.hover = None;
     }
 
@@ -419,6 +478,7 @@ impl App {
             return;
         }
         self.note = None;
+        self.halted = false;
         self.input = path.clone();
         let old = self.data.clone().filter(|d| !full && d.path == path);
         self.run = Some(start(&path, self.metric, old, self.ctx.clone()));
@@ -501,6 +561,16 @@ impl App {
                     b.job.stop.store(true, Relaxed);
                 }
             }
+            Act::Stop => {
+                if let Some(run) = self.run.take() {
+                    run.prog.stop.store(true, Relaxed);
+                    self.halted = true;
+                    if let Some(d) = &self.data {
+                        self.input = d.path.clone();
+                        self.say("Scan gestoppt, zu sehen ist weiter der vorige Stand", false);
+                    }
+                }
+            }
             Act::Focus(f) => {
                 self.focus = if self.focus == f { Focus::All } else { f };
                 self.hits = None;
@@ -529,13 +599,28 @@ impl App {
 
     /// Sichtbare Zeilen des Ordnerbaums.
     fn build_rows(&self, t: &Tree) -> Vec<Row> {
+        let sort = self.sort[Tab::Folders as usize];
+        let sorted = |id: u32| -> Vec<u32> {
+            let mut v = t.kids(id).to_vec(); // schon nach Größe
+            match sort.by {
+                By::Size if sort.up => v.reverse(),
+                By::Size => {}
+                By::Name => v.sort_by_cached_key(|&i| t.name(i).to_lowercase()),
+                By::Date => v.sort_by_key(|&i| t.mtime(i)),
+                By::Files => v.sort_by_key(|&i| t.dir(i).map_or(0, |d| d.files as u64 + 1)),
+            }
+            if sort.by != By::Size && !sort.up {
+                v.reverse();
+            }
+            v
+        };
         let mut out = Vec::new();
         let mut stack = vec![(t.root, 0u16, 0u64)];
         while let Some((id, lvl, more)) = stack.pop() {
             out.push((id, lvl, more));
             if self.open.contains(&id) {
                 let bit = 1u64.checked_shl(lvl as u32 + 1).unwrap_or(0);
-                stack.extend(t.kids(id).iter().rev().enumerate().map(|(i, &k)| (k, lvl + 1, if i == 0 { more } else { more | bit })));
+                stack.extend(sorted(id).into_iter().rev().enumerate().map(|(i, k)| (k, lvl + 1, if i == 0 { more } else { more | bit })));
             }
         }
         out
@@ -544,7 +629,7 @@ impl App {
     /// Suche und Filter über alle Dateien (bei Textsuche auch Ordner).
     fn find(&self, d: &Data) -> Hits {
         let t = &d.tree;
-        let (q, focus) = (self.query.trim(), self.focus);
+        let (q, focus, sort) = (self.query.trim(), self.focus, self.sort[Tab::Files as usize]);
         let want = Pattern::new(q);
         let mut all: Vec<(u64, u32)> = t
             .nodes
@@ -560,12 +645,22 @@ impl App {
                     && (q.is_empty() || want.matches(t.arena.get(n.name)))
                     && t.dir(n.parent).is_some()
             })
-            .map(|(i, _)| (t.weight(i as u32), i as u32))
+            .map(|(i, n)| {
+                let key = match sort.by {
+                    By::Name => initials(t.arena.get(n.name)),
+                    By::Date => n.mtime as u64,
+                    _ => t.weight(i as u32),
+                };
+                (key, i as u32)
+            })
             .collect();
         // Ordner nicht mitzählen, ihr Inhalt steckt sonst doppelt drin
-        let sum = all.par_iter().filter(|x| !t.is_dir(x.1)).map(|x| x.0).sum();
+        let sum = all.par_iter().filter(|x| !t.is_dir(x.1)).map(|x| t.weight(x.1)).sum();
         let count = all.len();
-        let order = |a: &(u64, u32), b: &(u64, u32)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+        let order = |a: &(u64, u32), b: &(u64, u32)| {
+            let names = || if sort.by == By::Name { t.name(a.1).to_lowercase().cmp(&t.name(b.1).to_lowercase()) } else { std::cmp::Ordering::Equal };
+            sort.turn(a.0.cmp(&b.0).then_with(names)).then(a.1.cmp(&b.1))
+        };
         if count > SHOWN {
             all.select_nth_unstable_by(SHOWN, order);
             all.truncate(SHOWN);
@@ -610,8 +705,15 @@ impl App {
                 acts.push(Act::Scan(self.input.clone()));
             }
             ui.add_space(4.0);
-            let scan = Button { icon: Sign::Rescan, ink: Some(th.accent), text: "Neu scannen", hint: RESCAN, off: busy, min: 116.0, ..Default::default() };
-            if scan.show(ui, &th).clicked() {
+            let scan = if busy {
+                Button { icon: Sign::Stop, ink: Some(th.danger), text: "Stoppen", hint: "Scan abbrechen (Esc)", min: 122.0, ..Default::default() }
+            } else {
+                Button { icon: Sign::Rescan, ink: Some(th.accent), text: "Neu scannen", hint: RESCAN, min: 122.0, ..Default::default() }
+            };
+            let clicked = scan.show(ui, &th).clicked();
+            if clicked && busy {
+                acts.push(Act::Stop);
+            } else if clicked {
                 let target = d.map_or_else(|| self.input.clone(), |d| d.path.clone());
                 acts.push(if ui.input(|i| i.modifiers.shift) { Act::Full(target) } else { Act::Scan(target) });
             }
@@ -822,19 +924,57 @@ impl App {
     }
 
     /// Spaltenköpfe, rechtsbündig ab dem rechten Rand.
-    fn head(&self, ui: &mut Ui, first: &str, cols: &[(&str, f32)]) {
+    /// Ein Klick darauf sortiert. Liefert true, wenn sich die Reihenfolge geändert hat.
+    fn head(&mut self, ui: &mut Ui, first: &str, cols: &[(&str, f32, By)]) -> bool {
         let th = self.th;
+        let sort = self.sort[self.tab as usize];
+        let mut to = None;
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
         ui.painter().rect_filled(r, 0, th.raised);
         let y = r.center().y;
         let mut x = r.max.x - BAR;
-        for (name, w) in cols {
-            right(ui, x - 8.0, y, name, font(12.0), th.soft);
+        let mut cell = |ui: &mut Ui, c: Rect, name: &str, by: By| {
+            let resp = ui.interact(c, egui::Id::unique("kopf").with(name), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Nach {name} sortieren")));
+            if resp.hovered() {
+                ui.painter().rect_filled(c, 0, map::mix(th.raised, th.accent, 0.14));
+            }
+            focus_ring(ui, &th, &resp);
+            if resp.clicked() {
+                to = Some(by);
+            }
+        };
+        // Pfeil an der Spalte, nach der sortiert ist: Spitze oben = Kleinstes oder A zuerst
+        let arrow = |ui: &Ui, x: f32| {
+            let (tip, base) = if sort.up { (-2.5, 2.0) } else { (2.5, -2.0) };
+            let points = vec![pos2(x - 4.0, y + base), pos2(x + 4.0, y + base), pos2(x, y + tip)];
+            ui.painter().add(egui::Shape::convex_polygon(points, th.accent, Stroke::NONE));
+        };
+        for (i, &(name, w, by)) in cols.iter().enumerate() {
+            // die erste Spalte reicht bis über die Bildlaufleiste
+            cell(ui, Rect::from_min_max(pos2(x - w + 1.0, r.min.y), pos2(if i == 0 { r.max.x } else { x }, r.max.y - 1.0)), name, by);
+            // „Anteil“ sortiert wie „Größe“, der Pfeil steht nur einmal
+            let on = sort.by == by && cols.iter().position(|c| c.2 == by) == Some(i);
+            let w0 = right(ui, x - 8.0, y, name, font(12.0), if on { th.text } else { th.soft });
+            if on {
+                arrow(ui, x - 8.0 - w0 - 8.0);
+            }
             x -= w;
             ui.painter().rect_filled(Rect::from_min_max(pos2(x, r.min.y + 3.0), pos2(x + 1.0, r.max.y - 4.0)), 0, th.line);
         }
-        left(ui, r.min.x + 8.0, y, first, font(12.0), th.soft, x - r.min.x - 16.0);
+        cell(ui, Rect::from_min_max(r.min, pos2(x, r.max.y - 1.0)), "Name", By::Name);
+        let on = sort.by == By::Name;
+        let w0 = left(ui, r.min.x + 8.0, y, first, font(12.0), if on { th.text } else { th.soft }, x - r.min.x - 32.0);
+        if on {
+            arrow(ui, r.min.x + 8.0 + w0 + 10.0);
+        }
         ui.painter().rect_filled(Rect::from_min_max(pos2(r.min.x, r.max.y - 1.0), r.max), 0, th.edge);
+        let Some(by) = to else { return false };
+        self.sort[self.tab as usize].click(by);
+        self.rows = None;
+        self.hits = None;
+        self.exts = None;
+        true
     }
 
     /// Grund der Zeile, dazu die drei Textfarben, die darauf gelten.
@@ -857,19 +997,19 @@ impl App {
     fn folders(&mut self, ui: &mut Ui, d: &Data, acts: &mut Vec<Act>) {
         let th = self.th;
         let t = &d.tree;
+        let wide = ui.available_width();
+        let (date, files) = (wide > 580.0, wide > 450.0);
+        let mut cols = vec![("Größe", 72.0, By::Size), ("Anteil", 116.0, By::Size)];
+        if files {
+            cols.push(("Dateien", 76.0, By::Files));
+        }
+        if date {
+            cols.push(("Geändert", 88.0, By::Date));
+        }
+        self.head(ui, "Name", &cols);
         if self.rows.is_none() {
             self.rows = Some(self.build_rows(t));
         }
-        let wide = ui.available_width();
-        let (date, files) = (wide > 580.0, wide > 450.0);
-        let mut cols = vec![("Größe", 72.0), ("Anteil", 116.0)];
-        if files {
-            cols.push(("Dateien", 76.0));
-        }
-        if date {
-            cols.push(("Geändert", 88.0));
-        }
-        self.head(ui, "Name", &cols);
         let fixed: f32 = cols.iter().map(|c| c.1).sum::<f32>();
         let rows = self.rows.as_ref().unwrap();
         let mut area = Self::scroller("ordner");
@@ -933,7 +1073,11 @@ impl App {
                     chip(ui, x + 24.0, y, KINDS[k as usize].1);
                 }
                 let name = if id == t.root { d.path.as_str() } else { t.name(id) };
-                left(ui, x + 36.0, y, name, font(13.0), text, r.max.x - fixed - x - 40.0);
+                let room = r.max.x - fixed - x - 40.0;
+                let w0 = left(ui, x + 36.0, y, name, font(13.0), text, room);
+                if t.elsewhere(id) {
+                    left(ui, x + 46.0 + w0, y, "eigenes Laufwerk, Doppelklick misst es", font(12.0), mute, room - w0 - 10.0);
+                }
                 let mut cx = r.max.x - 8.0;
                 right(ui, cx, y, &bytes(t.weight(id)), font(13.0), text);
                 cx -= cols[0].1;
@@ -960,7 +1104,7 @@ impl App {
                     }
                 }
                 if resp.double_clicked() && !on_knob {
-                    acts.push(if dir { Act::Toggle(id) } else { Act::Open(id) });
+                    acts.push(if t.elsewhere(id) { Act::Scan(t.label(id)) } else if dir { Act::Toggle(id) } else { Act::Open(id) });
                 }
                 resp.context_menu(|ui| menu(ui, &th, t, id, acts));
             }
@@ -974,7 +1118,11 @@ impl App {
             self.hits = Some(self.find(d));
         }
         let h = self.hits.as_ref().unwrap();
-        self.head(ui, &format!("{} Treffer, {}", num(h.count as u64), bytes(h.sum)), &[("Größe", 72.0), ("Geändert", 88.0)]);
+        let title = format!("Name ({} Treffer, {})", num(h.count as u64), bytes(h.sum));
+        if self.head(ui, &title, &[("Größe", 72.0, By::Size), ("Geändert", 88.0, By::Date)]) {
+            self.hits = Some(self.find(d));
+        }
+        let h = self.hits.as_ref().unwrap();
         if h.ids.is_empty() {
             let r = ui.available_rect_before_wrap();
             left(ui, r.min.x + 8.0, r.min.y + 18.0, "Nichts gefunden. Suche oder Filter mit Esc aufheben", font(13.0), th.soft, r.width() - 16.0);
@@ -1012,9 +1160,21 @@ impl App {
         let th = self.th;
         let t = &d.tree;
         let all = t.weight(t.root).max(1);
-        self.head(ui, "Endung", &[("Größe", 72.0), ("Anteil", 116.0), ("Dateien", 76.0)]);
-        Self::scroller("endungen").show_rows(ui, ROW, t.ext_order.len(), |ui, range| {
-            for &i in &t.ext_order[range] {
+        self.head(ui, "Endung", &[("Größe", 72.0, By::Size), ("Anteil", 116.0, By::Size), ("Dateien", 76.0, By::Files)]);
+        let sort = self.sort[Tab::Types as usize];
+        let order = self.exts.take().unwrap_or_else(|| {
+            let mut v = t.ext_order.clone(); // schon nach Größe
+            let x = |i: u32| &t.exts[i as usize];
+            match sort.by {
+                By::Name => v.sort_by(|&a, &b| sort.turn(x(a).name.cmp(&x(b).name))),
+                By::Files => v.sort_by(|&a, &b| sort.turn(x(a).files.cmp(&x(b).files))),
+                _ if sort.up => v.reverse(),
+                _ => {}
+            }
+            v
+        });
+        Self::scroller("endungen").show_rows(ui, ROW, order.len(), |ui, range| {
+            for &i in &order[range] {
                 let e = &t.exts[i as usize];
                 let v = if t.metric == Metric::Alloc { e.alloc } else { e.size };
                 let on = self.focus == Focus::Ext(i);
@@ -1037,6 +1197,7 @@ impl App {
                 }
             }
         });
+        self.exts = Some(order);
     }
 
     // ---------- Karte ----------
@@ -1294,13 +1455,17 @@ impl App {
             progress(ui, &th, Rect::from_min_size(pos2(x, r.min.y + 88.0), vec2(w, 22.0)), (total > 0).then(|| done as f32 / total as f32));
             // ein Server meldet sich erst, wenn er fertig ist
             let what = if cfg!(windows) && done == 0 && !run.path.contains('\\') { "Shellport fragt nach deiner Freigabe, dann misst der Server".into() } else { format!("{} Einträge gelesen", num(done)) };
-            left(ui, x, r.min.y + 132.0, &what, font(13.0), th.soft, w);
+            left(ui, x, r.min.y + 132.0, &what, font(13.0), th.soft, w - 110.0);
+            let mut c = ui.new_child(egui::UiBuilder::new().id_salt("stoppen").max_rect(Rect::from_min_max(pos2(r.max.x - 116.0, r.min.y + 119.0), r.max)));
+            if (Button { icon: Sign::Stop, ink: Some(th.danger), text: "Stoppen", min: 100.0, ..Default::default() }).show(&mut c, &th).clicked() {
+                acts.push(Act::Stop);
+            }
         } else {
-            title_bar(ui, &th, bar, "Kein Scan geladen");
-            left(ui, x, r.min.y + 56.0, "Das Ziel ließ sich nicht lesen.", font(13.0), th.text, w);
+            title_bar(ui, &th, bar, if self.halted { "Scan gestoppt" } else { "Kein Scan geladen" });
+            left(ui, x, r.min.y + 56.0, if self.halted { "Es wurde nichts verändert." } else { "Das Ziel ließ sich nicht lesen." }, font(13.0), th.text, w);
             left(ui, x, r.min.y + 76.0, if cfg!(windows) { "Oben ein Laufwerk wählen oder einen Ordner oder Server eingeben." } else { "Oben ein Laufwerk wählen oder einen Ordner eingeben." }, font(13.0), th.soft, w);
             let mut c = ui.new_child(egui::UiBuilder::new().id_salt("nochmal").max_rect(Rect::from_min_size(pos2(x, r.max.y - 42.0), vec2(w, BUTTON))));
-            if (Button { icon: Sign::Rescan, ink: Some(th.accent), text: "Erneut versuchen", ..Default::default() }).show(&mut c, &th).clicked() {
+            if (Button { icon: Sign::Rescan, ink: Some(th.accent), text: if self.halted { "Von vorn scannen" } else { "Erneut versuchen" }, ..Default::default() }).show(&mut c, &th).clicked() {
                 acts.push(Act::Scan(self.input.clone()));
             }
         }
@@ -1436,9 +1601,14 @@ impl App {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(K::F)) {
             ctx.memory_mut(|m| m.request_focus(find));
         }
+        let esc = ctx.input(|i| i.key_pressed(K::Escape));
+        if esc && self.run.is_some() {
+            acts.push(Act::Stop);
+            return;
+        }
         let Some(d) = d else { return };
         let t = &d.tree;
-        if ctx.input(|i| i.key_pressed(K::Escape)) {
+        if esc {
             if !self.query.is_empty() {
                 self.query.clear();
                 self.hits = None;
@@ -1698,6 +1868,84 @@ mod tests {
         assert_eq!(t.dir(t.root).unwrap().files, 4);
         assert!(s.id("neu.zip") > 0);
         assert!(s.app.before.is_some());
+    }
+
+    #[test]
+    fn spaltenkopf_sortiert() {
+        let mut s = Stage::new("sortieren");
+        std::fs::write(s.dir.join("Äpfel.txt"), "x").unwrap();
+        std::fs::File::options().append(true).open(s.dir.join("gross/ton.mp3")).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+        s.key(K::F5);
+        s.settle();
+        let head = |s: &mut Stage, name: &str| {
+            s.time += 2.0;
+            let at = s.ctx.read_response(egui::Id::unique("kopf").with(name)).unwrap_or_else(|| panic!("{name} fehlt")).rect.center();
+            s.click(at, 1);
+            s.step(vec![]);
+        };
+        let rows = |s: &Stage| -> Vec<String> {
+            let t = &s.app.data.as_ref().unwrap().tree;
+            s.app.rows.as_ref().unwrap()[1..].iter().map(|r| t.name(r.0).to_owned()).collect()
+        };
+        assert_eq!(rows(&s), ["gross", "klein", "Äpfel.txt"]);
+        head(&mut s, "Größe");
+        assert_eq!(rows(&s), ["Äpfel.txt", "klein", "gross"]);
+        head(&mut s, "Name");
+        assert_eq!(rows(&s), ["gross", "klein", "Äpfel.txt"]);
+        head(&mut s, "Dateien");
+        assert_eq!(rows(&s), ["gross", "klein", "Äpfel.txt"]);
+        head(&mut s, "Dateien");
+        assert_eq!(rows(&s), ["Äpfel.txt", "klein", "gross"]);
+
+        let files = |s: &Stage| -> Vec<String> {
+            let t = &s.app.data.as_ref().unwrap().tree;
+            s.app.hits.as_ref().unwrap().ids.iter().map(|&i| t.name(i).to_owned()).collect()
+        };
+        s.app.tab = Tab::Files;
+        s.settle();
+        assert_eq!(files(&s)[0], "film.mp4");
+        head(&mut s, "Name");
+        assert_eq!(files(&s), ["film.mp4", "text.txt", "ton.mp3", "Äpfel.txt"]);
+        head(&mut s, "Geändert");
+        assert_eq!(files(&s)[3], "ton.mp3");
+        head(&mut s, "Geändert");
+        assert_eq!(files(&s)[0], "ton.mp3");
+
+        s.app.tab = Tab::Types;
+        s.settle();
+        head(&mut s, "Name");
+        let d = s.app.data.clone().unwrap();
+        assert_eq!(s.app.exts.as_ref().unwrap().iter().map(|&i| d.tree.exts[i as usize].name.as_str()).collect::<Vec<_>>(), ["mp3", "mp4", "txt"]);
+    }
+
+    #[test]
+    fn scan_stoppen() {
+        let mut s = Stage::new("stoppen");
+        let (version, here) = (s.app.version, s.app.input.clone());
+        let big = if cfg!(windows) { r"C:\Windows" } else { "/usr" };
+        s.app.act(&s.ctx.clone(), Act::Scan(big.into()));
+        let prog = s.app.run.as_ref().unwrap().prog.clone();
+        s.key(K::Escape);
+        assert!(s.app.run.is_none() && prog.stop.load(Relaxed));
+        s.settle();
+        // der alte Stand bleibt, und der nächste Scan läuft ganz normal
+        assert_eq!((s.app.version, &s.app.input), (version, &here));
+        s.key(K::F5);
+        s.settle();
+        assert_eq!(s.app.version, version + 1);
+
+        // gleich nach dem Start gibt es noch nichts zu zeigen
+        let run = start(big, Metric::Alloc, None, Arc::new(OnceLock::new()));
+        let prog = run.prog.clone();
+        s.app = App::blank(Arc::new(OnceLock::new()), theme::DARK, true, big.into(), run, channel().1);
+        s.step(vec![]);
+        s.key(K::Escape);
+        s.settle();
+        assert!(s.app.halted && s.app.data.is_none());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let n = prog.done.load(Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(prog.done.load(Relaxed), n, "im Hintergrund wird weitergelesen");
     }
 
     #[test]
