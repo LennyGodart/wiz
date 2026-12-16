@@ -27,6 +27,7 @@ Alles liegt unter [Releases](https://github.com/LennyGodart/wiz/releases/latest)
 | Windows 10 und 11 | `wiz-<Version>.msi` | starten und durchklicken |
 | Windows ohne Installation | `wizgui.exe` | einfach starten |
 | Ubuntu ab 22.04, Debian ab 12, Mint | `wiz_<Version>_amd64.deb` | `sudo apt install ./wiz_<Version>_amd64.deb` |
+| Fedora, openSUSE Tumbleweed | `wiz-<Version>-1.x86_64.rpm` | `sudo dnf install ./wiz-<Version>-1.x86_64.rpm`, bei openSUSE `sudo zypper install --allow-unsigned-rpm ./wiz-<Version>-1.x86_64.rpm` |
 | anderes Linux (x86-64) | `wiz-<Version>-linux-x86_64.tar.gz` | entpacken, dann `sudo ./install.sh` |
 
 Eine neuere Version einfach darüber installieren. Die Programme sind nicht signiert, deshalb kann Windows beim ersten Start warnen: „Weitere Informationen“, dann „Trotzdem ausführen“.
@@ -108,7 +109,7 @@ Nur Windows: Auf einer vollen, lange benutzten Platte liegt die Dateiliste (MFT)
 ```
 cargo build --release       target/release/wizgui.exe und wiz.exe
 installer/bauen.ps1         target/installer/wiz-<Version>.msi (braucht WiX 4)
-linux/bauen.sh              target/linux/*.deb und *.tar.gz
+linux/bauen.sh              target/linux/*.deb, *.rpm und *.tar.gz
 cargo test
 ```
 

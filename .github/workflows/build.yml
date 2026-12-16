@@ -55,10 +55,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
+      - run: sudo apt-get update -q && sudo apt-get install -qy rpm
       - run: sh linux/bauen.sh
       - name: Paket installieren und das Fenster ansehen
         run: |
-          sudo apt-get update -q
           sudo apt-get install -qy xvfb imagemagick x11-utils ./target/linux/wiz_*_amd64.deb
           wiz /usr -d 1 -k 5 -f 3
           xvfb-run -s "-screen 0 1440x900x24" sh -c '
@@ -72,6 +72,31 @@ jobs:
           tar -xzf target/linux/wiz-*.tar.gz
           sudo ./wiz-*-linux-x86_64/install.sh && /usr/local/bin/wiz /etc -d 1 -f 1
           sudo ./wiz-*-linux-x86_64/install.sh --entfernen
+      - name: RPM auf Fedora und openSUSE ausprobieren
+        run: |
+          rpm -qp --requires target/linux/*.rpm
+          cat > rpm-test.sh <<'EOF'
+          set -eux
+          if command -v dnf; then
+            dnf install -qy /p/*.rpm xorg-x11-server-Xvfb ImageMagick mesa-dri-drivers
+          else
+            zypper -qn --no-gpg-checks install --allow-unsigned-rpm /p/*.rpm xvfb-run ImageMagick Mesa-dri Mesa-libGL1
+          fi
+          wiz /usr -d 1 -k 3 -f 1
+          Xvfb :9 -screen 0 1440x900x24 & sleep 3
+          DISPLAY=:9 wizgui /usr > /p/$1.log 2>&1 & pid=$!
+          sleep 20
+          DISPLAY=:9 import -window root /p/$1.png
+          kill -0 $pid || { cat /p/$1.log; exit 1; }
+          kill $pid
+          rpm -e wiz
+          ! command -v wizgui
+          EOF
+          mkdir rpm-test && cp target/linux/*.rpm rpm-test/
+          for os in fedora:latest opensuse/tumbleweed:latest; do
+            name=$(echo "$os" | tr ':/' '--')
+            docker run --rm -v "$PWD/rpm-test:/p" -v "$PWD/rpm-test.sh:/t.sh" "$os" bash /t.sh "$name"
+          done
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -79,6 +104,8 @@ jobs:
           path: |
             fenster.png
             fenster.log
+            rpm-test/*.png
+            rpm-test/*.log
           retention-days: 7
       - uses: actions/upload-artifact@v7
         with:

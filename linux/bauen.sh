@@ -1,5 +1,6 @@
 #!/bin/sh
-# Packt die gebauten Programme: target/linux/wiz_<Version>_amd64.deb und wiz-<Version>-linux-x86_64.tar.gz
+# Packt die gebauten Programme nach target/linux: wiz_<Version>_amd64.deb, wiz-<Version>-1.x86_64.rpm
+# und wiz-<Version>-linux-x86_64.tar.gz. Braucht dpkg-deb und rpmbuild.
 set -eu
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -38,4 +39,8 @@ Description: Zeigt, was auf der Platte Platz braucht
 EOF
 dpkg-deb --root-owner-group --build "$deb" "$out/wiz_${version}_amd64.deb"
 rm -r "$deb"
+
+rpmbuild -bb --quiet --target x86_64 --define "version $version" --define "quelle $PWD" \
+    --define "_topdir $PWD/$out/rpm" --define "_rpmdir $PWD/$out" --define "_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm" linux/wiz.spec
+rm -rf "$out/rpm"
 ls -l "$out"
