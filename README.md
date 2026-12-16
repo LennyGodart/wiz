@@ -79,6 +79,8 @@ wiz ist dort ein Plugin. Beim ersten Server zeigt wiz den Ordner, der einmal in 
 
 Auf dem Server wird nichts installiert und nichts verändert, dort läuft nur [`scan.sh`](src/shellport/scan.sh) mit `find` und `awk`. Wer eine Messung stoppt, bekommt sofort die Anzeige zurück; der Server liest seinen Durchgang mit niedrigster Priorität noch zu Ende.
 
+Der Server liest mit vielen Kernen gleichzeitig. Andere Laufwerke im gemessenen Ordner zählen nicht mit, sie stehen als „eigenes Laufwerk“ in der Liste. Nur bei `/` zählt alles.
+
 ## Für KI-Agenten
 
 wiz ist auch ein MCP-Werkzeug: Ein Agent kann damit nachsehen, welche Ordner Platz brauchen. Er darf nur lesen.
