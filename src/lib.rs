@@ -2,6 +2,8 @@
 #[cfg(windows)]
 pub mod disk;
 #[cfg(windows)]
+pub mod install;
+#[cfg(windows)]
 pub mod live;
 #[cfg(windows)]
 pub mod mft;
@@ -17,6 +19,7 @@ pub mod search;
 #[cfg_attr(not(windows), path = "linux/sys.rs")]
 pub mod sys;
 pub mod tree;
+pub mod update;
 pub mod walk;
 
 #[cfg(windows)]

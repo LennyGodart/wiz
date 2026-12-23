@@ -19,6 +19,7 @@ pub enum Sign {
     Sun,
     Moon,
     Stop,
+    Download,
 }
 
 impl Sign {
@@ -78,6 +79,11 @@ impl Sign {
                 path(&[(8.0, 1.5), (15.5, 14.5), (0.5, 14.5)], true);
                 path(&[(8.0, 6.0), (8.0, 10.5)], false);
                 fill(7.3, 12.0, 8.7, 13.3);
+            }
+            Sign::Download => {
+                path(&[(8.0, 1.5), (8.0, 11.0)], false);
+                path(&[(3.5, 6.5), (8.0, 11.0), (12.5, 6.5)], false);
+                path(&[(2.0, 14.5), (14.0, 14.5)], false);
             }
             Sign::Up => {
                 path(&[(8.0, 14.5), (8.0, 2.0)], false);

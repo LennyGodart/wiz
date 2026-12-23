@@ -55,7 +55,10 @@ Bei BitLocker und in anderen Sonderfällen liest wiz über das Laufwerk von Wind
 | `src/walk.rs` | Scan Ordner für Ordner |
 | `src/search.rs` | Suche nach Name, Größe und Alter |
 | `src/mcp.rs` | Werkzeug für KI-Agenten |
+| `src/update.rs`, `src/install.rs`, `src/gui/updates.rs` | Auto-Update: prüfen, Unterschrift, einspielen, Fenster |
 | `src/windows/`, `src/linux/` | was sich je System unterscheidet |
 | `src/bin/wizgui.rs`, `src/gui/` | Oberfläche |
 
-`WIZ_PROFILE=1` zeigt die Zeit jedes Schritts.
+`WIZ_PROFILE=1` zeigt die Zeit jedes Schritts. `WIZ_UPDATE_FEED=file:///…/latest.json` lässt das Update eine eigene Datei statt GitHub fragen, zum Ausprobieren.
+
+Eine neue Version: Tag `v<Version>` setzen, GitHub baut sie als Entwurf. Dann unterschreibt `installer/unterschreiben.ps1 <Version>` den Installer und gibt das Release frei. Das kann nur, wer den privaten Schlüssel hat.

@@ -9,6 +9,8 @@ mod parts;
 mod signs;
 #[path = "../gui/theme.rs"]
 mod theme;
+#[path = "../gui/updates.rs"]
+mod updates;
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Key as K, Layout, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 use map::{Focus, Map};
@@ -190,6 +192,8 @@ enum Act {
     Metric(Metric),
     Dark(bool),
     Admin,
+    /// beim Start nach neuen Versionen suchen, an oder aus
+    Updates,
 }
 
 struct Hits {
@@ -273,6 +277,7 @@ struct App {
     /// Ordner des Plugins, das in Shellport noch fehlt
     plugin: Option<String>,
     note: Option<(String, bool, Instant)>,
+    updates: updates::Updater,
 }
 
 // ---------- Bausteine ----------
@@ -349,7 +354,10 @@ impl App {
                 });
             }
         });
-        Self::blank(ctx, th, sys::is_admin(), path, run, find)
+        let admin = sys::is_admin();
+        let mut app = Self::blank(ctx, th, admin, path, run, find);
+        app.updates = updates::Updater::start(&cc.egui_ctx, admin);
+        app
     }
 
     fn blank(ctx: Arc<OnceLock<egui::Context>>, th: Theme, admin: bool, path: String, run: Running, find: Receiver<DriveInfo>) -> Self {
@@ -388,6 +396,7 @@ impl App {
             stuck: None,
             plugin: None,
             note: None,
+            updates: updates::Updater::idle(),
         }
     }
 
@@ -599,6 +608,10 @@ impl App {
                 self.th.apply(ctx);
                 ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light }));
             }
+            Act::Updates => {
+                self.updates.toggle(ctx);
+                self.say(if self.updates.on() { "wiz sucht beim Start nach neuen Versionen" } else { "wiz sucht nicht mehr nach neuen Versionen" }, false);
+            }
             Act::Admin => {
                 #[cfg(windows)]
                 if sys::relaunch_admin(&quote(&self.input)) {
@@ -710,7 +723,7 @@ impl App {
                 }
             }
             ui.add_space(6.0);
-            let width = (ui.available_width() - 524.0).clamp(72.0, 380.0);
+            let width = (ui.available_width() - 554.0).clamp(72.0, 380.0);
             let r = field(ui, &mut self.input, egui::Id::unique("ziel"), TARGET.0, width, 7, 7).on_hover_text(TARGET.1);
             if r.lost_focus() && ui.input(|i| i.key_pressed(K::Enter)) {
                 acts.push(Act::Scan(self.input.clone()));
@@ -771,6 +784,11 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if (Button { icon: if th.dark { Sign::Sun } else { Sign::Moon }, hint: if th.dark { "Helle Farben" } else { "Dunkle Farben" }, ..Default::default() }).show(ui, &th).clicked() {
                     acts.push(Act::Dark(!th.dark));
+                }
+                let on = self.updates.on();
+                let hint = if on { "Sucht beim Start nach neuen Versionen von wiz\nKlick schaltet das aus" } else { "Sucht nicht nach neuen Versionen von wiz\nKlick schaltet das ein" };
+                if (Button { icon: Sign::Download, ink: Some(if on { th.accent } else { th.soft }), hint, down: on, ..Default::default() }).show(ui, &th).clicked() {
+                    acts.push(Act::Updates);
                 }
             });
         });
@@ -1753,6 +1771,8 @@ impl App {
             egui::CentralPanel::default().frame(frame(0, 0, 0, 0)).show(ui, |ui| self.waiting(ui, &mut acts));
         }
         self.set_up(&ctx, &mut acts);
+        let free = self.run.is_none() && self.ask.is_none() && self.stuck.is_none() && self.plugin.is_none() && self.bin.is_none();
+        self.updates.show(&ctx, &th, free);
         drop(d); // damit Löschen und Umrechnen den Baum ändern dürfen
         for a in acts {
             self.act(&ctx, a);
@@ -2065,6 +2085,26 @@ mod tests {
             s.key(K::Escape); // schließt nur, was auch zu sehen ist
             assert!(s.app.plugin.is_none(), "leer: {leer}");
         }
+    }
+
+    #[test]
+    fn update_fenster_wartet_auf_den_scan() {
+        let mut s = Stage::new("update");
+        let r = wiz::update::Release { version: "9.9.9".into(), notes: "- neu".into(), msi: None, sig: None };
+        updates::offer(&mut s.app.updates, r);
+        // während eines Scans bleibt es zu
+        let big = if cfg!(windows) { r"C:\Windows" } else { "/usr" };
+        s.app.act(&s.ctx.clone(), Act::Scan(big.into()));
+        s.step(vec![]);
+        assert!(s.ctx.read_response(egui::Id::unique("neu")).is_none() && !s.ctx.memory(|m| m.top_modal_layer().is_some()));
+        s.key(K::Escape);
+        s.settle();
+        s.step(vec![]);
+        s.step(vec![]);
+        assert!(s.ctx.memory(|m| m.top_modal_layer().is_some()), "nach dem Scan kommt das Fenster");
+        assert!(updates::has_offer(&s.app.updates));
+        s.key(K::Escape); // heißt „Später“
+        assert!(!updates::has_offer(&s.app.updates));
     }
 
     #[cfg(windows)]

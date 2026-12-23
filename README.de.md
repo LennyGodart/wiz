@@ -21,7 +21,7 @@
 
 - **Schnell.** Ein ganzes Laufwerk mit 2,3 Mio. Dateien in unter einer Sekunde, danach nur noch die Änderungen.
 - **Sparsam.** Nach dem Schließen bleibt nichts im Arbeitsspeicher, kein Ergebnis wird auf der Platte gespeichert.
-- **Ohne Konto, Werbung und Datensammeln.** wiz schickt nichts ins Internet.
+- **Ohne Konto, Werbung und Datensammeln.** Im Internet fragt wiz nur bei GitHub nach einer neueren Version, und das lässt sich abschalten.
 - **Kostenlos und offen.** MIT-Lizenz, der ganze Quelltext liegt hier.
 
 ## Installieren
@@ -36,7 +36,13 @@ Alles liegt unter [Releases](https://github.com/LennyGodart/wiz/releases/latest)
 | Fedora, openSUSE Tumbleweed | `wiz-<Version>-1.x86_64.rpm` | `sudo dnf install ./wiz-<Version>-1.x86_64.rpm`, bei openSUSE `sudo zypper install --allow-unsigned-rpm ./wiz-<Version>-1.x86_64.rpm` |
 | anderes Linux (x86-64) | `wiz-<Version>-linux-x86_64.tar.gz` | entpacken, dann `sudo ./install.sh` |
 
-Eine neuere Version einfach darüber installieren. Die Programme sind nicht signiert, deshalb kann Windows beim ersten Start warnen: „Weitere Informationen“, dann „Trotzdem ausführen“.
+Die Programme sind nicht von Microsoft signiert, deshalb kann Windows beim ersten Start warnen: „Weitere Informationen“, dann „Trotzdem ausführen“.
+
+### Updates
+
+Beim Start fragt wiz im Hintergrund bei GitHub, ob es eine neuere Version gibt. Wenn ja, zeigt ein Fenster nach dem Scan, was neu ist. Installiert wird erst nach einem Klick auf **Jetzt aktualisieren**. **Später** fragt beim nächsten Start wieder, **Diese Version überspringen** wartet auf die übernächste. Der Knopf mit dem Pfeil oben rechts schaltet die Suche aus und ein.
+
+Vor dem Installieren prüft wiz, ob der Installer die Unterschrift von wiz trägt. Der Schlüssel dafür liegt nicht bei GitHub, so kann auch jemand, der das GitHub-Konto übernimmt, kein falsches Update unterschieben. Geht etwas schief, bleibt die alte Version. Unter Linux sagt das Fenster nur, dass es eine neue Version gibt, aktualisiert wird wie bisher über das Paket. Eine neuere Version lässt sich auch jederzeit von Hand darüber installieren.
 
 **Windows** fragt beim Start nach Adminrechten. Nur damit darf wiz die Dateiliste der Platte direkt lesen. Wer ablehnt, bekommt den langsameren Weg über die Ordner. Dateien und Explorer öffnet wiz immer ohne Adminrechte.
 

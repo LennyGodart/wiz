@@ -216,6 +216,21 @@ fn main() {
             "--mft-neu" => moving = Some(false),
             "--mft-probe" => moving = Some(true),
             "--mcp" => return mcp::serve(),
+            // nur für das Auto-Update, siehe src/install.rs
+            #[cfg(windows)]
+            "--update-install" => {
+                let (msi, version, pid) = (args.next().unwrap_or_default(), args.next().unwrap_or_default(), args.next().and_then(|p| p.parse().ok()).unwrap_or(0));
+                if let Err(why) = wiz::update::stage(std::path::Path::new(&msi), &version, pid) {
+                    eprintln!("{why}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            #[cfg(windows)]
+            "--update-run" => {
+                let (version, pid) = (args.next().unwrap_or_default(), args.next().and_then(|p| p.parse().ok()).unwrap_or(0));
+                return wiz::update::run_helper(&version, pid);
+            }
             // so ruft Shellport wiz als Plugin auf
             "--shellport" => {
                 match wiz::remote::handle() {

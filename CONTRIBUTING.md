@@ -55,7 +55,10 @@ With BitLocker and in other special cases wiz reads through the Windows volume i
 | `src/walk.rs` | scan folder by folder |
 | `src/search.rs` | search by name, size and age |
 | `src/mcp.rs` | tools for AI agents |
+| `src/update.rs`, `src/install.rs`, `src/gui/updates.rs` | auto-update: check, signature, install, window |
 | `src/windows/`, `src/linux/` | what differs per system |
 | `src/bin/wizgui.rs`, `src/gui/` | interface |
 
-`WIZ_PROFILE=1` shows the time of every step.
+`WIZ_PROFILE=1` shows the time of every step. `WIZ_UPDATE_FEED=file:///…/latest.json` makes the update ask a file of your own instead of GitHub, for trying it out.
+
+A new version: push the tag `v<version>`, GitHub builds it as a draft. Then `installer/unterschreiben.ps1 <version>` signs the installer and publishes the release. Only whoever holds the private key can do that.

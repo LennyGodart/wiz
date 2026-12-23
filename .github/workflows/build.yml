@@ -2,7 +2,9 @@ name: Build
 
 # Baut die Programme und legt sie als Download (Artifact) bereit.
 # Ein Tag v<Version> erzeugt zusätzlich ein GitHub-Release mit dem Text aus
-# .github/release-notes/<Version>.md.
+# .github/release-notes/<Version>.md. Das Release bleibt ein Entwurf, bis
+# installer/unterschreiben.ps1 den Installer auf dem PC des Herausgebers
+# unterschrieben und es freigegeben hat: ohne Unterschrift kein Auto-Update.
 on:
   push:
     tags: ["v*"]
@@ -131,4 +133,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" paket/* --title "wiz $version" --notes-file ".github/release-notes/$version.md"
+          gh release create "$GITHUB_REF_NAME" --draft paket/* --title "wiz $version" --notes-file ".github/release-notes/$version.md"

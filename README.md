@@ -21,7 +21,7 @@
 
 - **Fast.** A whole drive with 2.3 million files in under a second, after that only the changes.
 - **Light.** Nothing stays in memory after you close it, and no scan result is stored on the disk.
-- **No account, no ads, no tracking.** wiz sends nothing to the internet.
+- **No account, no ads, no tracking.** The only thing wiz asks the internet is whether GitHub has a newer version, and that can be switched off.
 - **Free and open.** MIT license, all the source is here.
 
 For Windows and Linux, written in Rust. The interface is in German for now.
@@ -38,7 +38,13 @@ Everything is under [Releases](https://github.com/LennyGodart/wiz/releases/lates
 | Fedora, openSUSE Tumbleweed | `wiz-<version>-1.x86_64.rpm` | `sudo dnf install ./wiz-<version>-1.x86_64.rpm`, on openSUSE `sudo zypper install --allow-unsigned-rpm ./wiz-<version>-1.x86_64.rpm` |
 | other Linux (x86-64) | `wiz-<version>-linux-x86_64.tar.gz` | unpack, then `sudo ./install.sh` |
 
-To update, install the newer version over the old one. The programs are not signed, so Windows may warn at the first start: "More info", then "Run anyway".
+The programs are not signed by Microsoft, so Windows may warn at the first start: "More info", then "Run anyway".
+
+### Updates
+
+At the start wiz asks GitHub in the background whether there is a newer version. If there is, a window shows what is new, once the scan is done. Nothing is installed until you click **Update now**; **Later** asks again at the next start, **Skip this version** waits for the one after. The button with the arrow at the top right switches the check off and on.
+
+Before installing, wiz checks that the installer carries the wiz signature. The key for it is not on GitHub, so even someone who took over the GitHub account could not slip in a fake update. If anything goes wrong, the old version stays. On Linux the window only says that there is a new version; update through your package as before. You can always install a newer version over the old one by hand, too.
 
 **Windows** asks for administrator rights at the start. Only with them may wiz read the file list of the drive directly. If you decline, wiz takes the slower way through the folders. Files and Explorer are always opened without administrator rights.
 
