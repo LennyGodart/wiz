@@ -13,7 +13,8 @@ enum State {
     Offer(Release),
     Loading { rel: Release, file: PathBuf, rx: Receiver<Result<(), String>> },
     Failed(Release, String),
-    /// wie das letzte Update ausgegangen ist; `true` = schiefgegangen
+    /// wie das letzte Update ausgegangen ist; `true` = schiefgegangen. Unter Linux installiert wiz nicht selbst.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Done(String, bool),
 }
 
