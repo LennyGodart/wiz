@@ -4369,7 +4369,7 @@ dependencies = [
 
 [[package]]
 name = "wiz"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ed25519-dalek",
  "eframe",
