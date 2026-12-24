@@ -277,3 +277,45 @@ pub fn offer(u: &mut Updater, r: Release) {
 pub fn has_offer(u: &Updater) -> bool {
     matches!(u.state, Some(State::Offer(_)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(p: &std::path::Path) -> String {
+        format!("file:///{}", p.display().to_string().replace('\\', "/").trim_start_matches('/'))
+    }
+
+    /// Ein Installer mit falscher Unterschrift wird nicht genommen, der Grund steht im Fenster.
+    #[test]
+    fn falsche_unterschrift_wird_abgelehnt() {
+        let dir = std::env::temp_dir().join(format!("wiz-upd-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (msi, sig) = (dir.join("a.msi"), dir.join("a.msi.sig"));
+        std::fs::write(&msi, b"kein echter installer").unwrap();
+        std::fs::write(&sig, "00".repeat(64)).unwrap();
+        let r = Release { version: "9.9.9".into(), notes: String::new(), msi: Some((url(&msi), 20)), sig: Some(url(&sig)) };
+        let (ctx, mut u) = (egui::Context::default(), Updater::idle());
+        u.load(&ctx, r);
+        for _ in 0..500 {
+            u.poll(&ctx);
+            if !matches!(u.state, Some(State::Loading { .. })) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        match &u.state {
+            Some(State::Failed(_, why)) => assert!(why.contains("Unterschrift"), "{why}"),
+            _ => panic!("muss abgelehnt werden"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ohne Netz oder mit kaputter Antwort: still, kein Fenster.
+    #[test]
+    fn ohne_netz_still() {
+        std::env::set_var("WIZ_UPDATE_FEED", "file:///C:/gibt/es/nicht.json");
+        assert!(update::check().is_none());
+        std::env::remove_var("WIZ_UPDATE_FEED");
+    }
+}
