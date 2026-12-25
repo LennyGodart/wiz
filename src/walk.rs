@@ -106,6 +106,7 @@ pub(crate) struct Block {
 /// Wo mitgezählt wird, was ein Ordner belegt.
 #[derive(Clone, Copy)]
 enum Sum<'a> {
+    #[cfg_attr(not(windows), allow(dead_code))]
     None,
     /// ganz oben: jeder Unterordner bekommt seine eigene Summe in `Progress::tops`
     Top,

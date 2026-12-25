@@ -423,6 +423,10 @@ struct App {
     plugin: Option<String>,
     note: Option<(String, bool, Instant)>,
     updates: updates::Updater,
+    /// so heißt das Fenster gerade
+    title: String,
+    /// seit wann etwas läuft
+    busy: Option<Instant>,
 }
 
 // ---------- Bausteine ----------
@@ -592,11 +596,35 @@ impl App {
             plugin: None,
             note: None,
             updates: updates::Updater::idle(),
+            title: String::new(),
+            busy: None,
         }
     }
 
     fn say(&mut self, text: impl Into<String>, bad: bool) {
         self.note = Some((text.into(), bad, Instant::now()));
+    }
+
+    /// Taskleiste: wie weit ein langer Scan ist, und Bescheid geben, wenn etwas Langes fertig ist.
+    fn announce(&mut self, ctx: &egui::Context) {
+        let title = match (&self.run, &self.data) {
+            (Some(r), _) if r.since.elapsed() > Duration::from_secs(2) => match r.prog.share() {
+                Some(s) => format!("{} % – {} – wiz", (s * 100.0) as u32, r.path),
+                None => format!("{} wird gescannt – wiz", r.path),
+            },
+            (_, Some(d)) => format!("{} – wiz", d.path),
+            _ => "wiz".into(),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+        if self.run.is_some() || self.bin.is_some() || self.tidy.busy() {
+            self.busy.get_or_insert_with(Instant::now);
+            ctx.request_repaint_after(Duration::from_millis(500));
+        } else if self.busy.take().is_some_and(|t| t.elapsed() > Duration::from_secs(5)) && ctx.input(|i| i.viewport().focused) != Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
     }
 
     fn poll(&mut self) {
@@ -2356,13 +2384,11 @@ impl App {
 
 impl eframe::App for App {
     /// Läuft auch, wenn das Fenster nicht zu sehen ist.
-    #[cfg(windows)]
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        let away = ctx.input(|i| i.viewport().minimized == Some(true)) && self.run.is_none();
-        if away && !self.resting {
-            sys::rest();
-        }
-        self.resting = away;
+        self.poll();
+        self.announce(ctx);
+        #[cfg(windows)]
+        self.rest(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -2371,6 +2397,16 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Minimiert braucht wiz fast keinen Arbeitsspeicher.
+    #[cfg(windows)]
+    fn rest(&mut self, ctx: &egui::Context) {
+        let away = ctx.input(|i| i.viewport().minimized == Some(true)) && self.run.is_none();
+        if away && !self.resting {
+            sys::rest();
+        }
+        self.resting = away;
+    }
+
     fn frame(&mut self, ui: &mut Ui) {
         let start = Instant::now();
         self.paint(ui);
@@ -2781,6 +2817,35 @@ mod tests {
         s.key(K::Escape);
         assert!(prog.stop.load(Relaxed) && texts(&s.step(vec![])).contains("viele"));
         drop(tx);
+    }
+
+    #[test]
+    fn taskleiste() {
+        let mut s = Stage::new("leiste");
+        let look = |s: &mut Stage, focused: bool| {
+            let mut raw = egui::RawInput::default();
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
+            let out = s.ctx.run_ui(raw, |ui| s.app.announce(ui.ctx()));
+            let all: Vec<_> = out.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
+            let flash = all.iter().any(|c| matches!(c, egui::ViewportCommand::RequestUserAttention(_)));
+            (all.into_iter().find_map(|c| if let egui::ViewportCommand::Title(t) = c { Some(t) } else { None }), flash)
+        };
+        let path = s.app.data.as_ref().unwrap().path.clone();
+        assert_eq!(look(&mut s, false), (Some(format!("{path} – wiz")), false));
+        assert_eq!(look(&mut s, false), (None, false), "nur bei einer Änderung");
+        let long = |s: &mut Stage, focused: bool| {
+            let prog = Arc::new(Progress::default());
+            (prog.done.store(427, Relaxed), prog.total.store(1000, Relaxed));
+            s.app.run = Some(Running { path: "D:\\".into(), prog, rx: channel().1, since: Instant::now() - Duration::from_secs(9), other: true });
+            assert_eq!(look(s, focused), (Some("42 % – D:\\ – wiz".into()), false));
+            s.app.busy = Some(Instant::now() - Duration::from_secs(9));
+            s.app.run = None;
+        };
+        long(&mut s, false);
+        assert_eq!(look(&mut s, false), (Some(format!("{path} – wiz")), true));
+        assert!(!look(&mut s, false).1, "nur einmal");
+        long(&mut s, true); // wer zusieht, braucht kein Blinken
+        assert!(!look(&mut s, true).1);
     }
 
     #[test]
