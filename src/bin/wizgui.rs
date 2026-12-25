@@ -396,7 +396,7 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
             }
         }
     }
-    Report { res: bad.map_or(Ok(()), Err), kept, gone, unfit }
+    Report { res: bad.map_or(Ok(()), Err), kept, gone, unfit, away: false }
 }
 
 struct Report {
@@ -407,6 +407,14 @@ struct Report {
     gone: usize,
     /// gehen nicht in den Papierkorb und liegen noch da: warum
     unfit: Vec<String>,
+    /// Das Laufwerk ist abgezogen oder nicht verbunden. Dann sieht alles nur so aus, als wäre es weg.
+    away: bool,
+}
+
+impl Report {
+    fn at(self, root: &std::path::Path) -> Self {
+        if root.is_dir() { self } else { Report { away: true, gone: 0, ..self } }
+    }
 }
 
 struct Deleting {
@@ -2690,10 +2698,11 @@ impl App {
         self.note = None;
         let job = Arc::new(Job::default());
         let ((tx, rx), c, j, forever, since) = (channel(), ctx.clone(), job.clone(), w.forever, SystemTime::now());
+        let root = self.data.as_ref().map(|d| d.tree.root_path.clone()).unwrap_or_default();
         if w.several() {
             let list = w.list.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(clear(&list, forever, &j));
+                let _ = tx.send(clear(&list, forever, &j).at(&root));
                 sys::refresh_bin();
                 c.request_repaint();
             });
@@ -2707,7 +2716,7 @@ impl App {
             });
             let res = closed.and_then(|()| if forever { remove::forever(&path, &j) } else { remove::to_bin(&path, size) });
             let gone = res.is_ok() as usize;
-            let _ = tx.send(Report { res, kept: 0, gone, unfit: vec![] });
+            let _ = tx.send(Report { res, kept: 0, gone, unfit: vec![], away: false }.at(&root));
             c.request_repaint();
         });
         self.bin = Some(Deleting { wish: w, since, job, rx });
@@ -2729,7 +2738,11 @@ impl App {
     }
 
     /// `done`: so viele Dateien sind weg.
-    fn removed(&mut self, w: Wish, Report { res, kept, unfit, .. }: Report, done: u64) {
+    fn removed(&mut self, w: Wish, Report { res, kept, unfit, away, .. }: Report, done: u64) {
+        if away {
+            let at = self.data.as_ref().map(|d| d.path.clone()).unwrap_or_default();
+            return self.say(format!("{at} ist nicht mehr erreichbar. Was davon noch da ist, zeigt F5, sobald es wieder verbunden ist"), true);
+        }
         let fresh = w.version == self.version;
         if w.several() {
             // von manchem bleibt der Ordner oder etwas Benutztes übrig: nachsehen statt rechnen
@@ -4465,7 +4478,7 @@ mod tests {
         let target = Target { path: s.dir.join("gross").display().to_string(), files: 2, size: 1_200_000, inside: false, twin: None, note: None };
         let wish = |s: &Stage, list: Vec<Target>| Wish { ids: vec![id; list.len()], version: s.app.version, list, name: "gross".into(), dir: true, files: 2, size: 1_200_000, forever: false, tidy: false };
         let why = format!("{}, an diesem Ort gibt es keinen", remove::NO_BIN);
-        let no = || Report { res: Err(Trouble { why: why.clone(), left: 1, ..Default::default() }), kept: 0, gone: 0, unfit: vec![] };
+        let no = || Report { res: Err(Trouble { why: why.clone(), left: 1, ..Default::default() }), kept: 0, gone: 0, unfit: vec![], away: false };
         let w = wish(&s, vec![target.clone()]);
         s.app.removed(w, no(), 0);
         s.step(vec![]);
@@ -4508,9 +4521,29 @@ mod tests {
         s.key(K::Escape);
         let w = wish(&s, vec![target.clone(), target]);
         let open = Err(Trouble { why: "wird gerade benutzt".into(), left: 3, ..Default::default() });
-        s.app.removed(w, Report { res: open, kept: 0, gone: 1, unfit: vec![why] }, 1);
+        s.app.removed(w, Report { res: open, kept: 0, gone: 1, unfit: vec![why], away: false }, 1);
         let note = &s.app.note.as_ref().unwrap().0;
         assert!(note.contains("1 Eintrag bleibt: geht nicht in den Papierkorb") && note.contains("3 Dateien sind in Benutzung"), "{note}");
+    }
+
+    /// Stick abgezogen oder NAS aus: Nichts ist gelöscht, auch wenn es niemand mehr findet.
+    #[test]
+    fn laufwerk_abgezogen() {
+        let mut s = Stage::new("weg");
+        let (gross, klein, away) = (s.id("gross"), s.id("klein"), s.dir.with_extension("abgezogen"));
+        std::fs::rename(&s.dir, &away).unwrap();
+        for ids in [vec![gross], vec![gross, klein]] {
+            s.app.act(&s.ctx.clone(), Act::Delete(Ask { ids, forever: true, tidy: false }));
+            finish_delete(&mut s);
+            let note = &s.app.note.as_ref().unwrap().0;
+            assert!(note.contains("nicht mehr erreichbar"), "{note}");
+            assert_eq!(s.app.data.as_ref().unwrap().tree.dir(0).unwrap().files, 3);
+            assert!(s.app.gone.is_empty() && s.app.stuck.is_none());
+        }
+        std::fs::rename(&away, &s.dir).unwrap();
+        s.app.act(&s.ctx.clone(), Act::Delete(Ask { ids: vec![gross], forever: true, tidy: false }));
+        finish_delete(&mut s);
+        assert!(!s.dir.join("gross").exists() && s.dir.join("klein/text.txt").exists());
     }
 
     #[cfg(windows)]

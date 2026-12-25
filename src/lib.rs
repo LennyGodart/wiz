@@ -222,6 +222,7 @@ pub fn scan(path: &str, prog: &Progress) -> Result<Tree, String> {
     if !folder.is_dir() {
         return match remote::find(path)? {
             Some(server) => remote::scan(&server, prog),
+            None if folder.has_root() && folder.parent().is_none() => Err(format!("{} ist nicht da oder nicht verbunden", folder.display())),
             None => Err(format!("Kein Ordner: {}", folder.display())),
         };
     }
