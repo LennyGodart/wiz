@@ -3,10 +3,14 @@
 use super::*;
 use parts::{tick, Tick};
 use wiz::clean::{Group, How};
+use wiz::pack::{games, guess, Stock};
 use wiz::twins::{self, Found, Search, Twin};
 
 const TALL: f32 = 38.0;
 const TWINS: &str = "Doppelte Dateien";
+const GAMES: &str = "Spiele kleiner ablegen";
+/// So groß muss ein Spiel sein und so viel muss es sparen.
+const GAME: u64 = if cfg!(test) { 1 << 20 } else { 1 << 30 };
 
 /// Was aufgeklappt ist; Gruppen am Namen, gleiche Dateien an der ersten.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,6 +27,8 @@ enum Line {
     Twins,
     Set(usize),
     Copy(u32),
+    Games,
+    Game(usize),
 }
 
 /// Was ein Klick in der Liste auslöst.
@@ -32,6 +38,14 @@ enum Do {
     Find,
     Stop,
     Windows,
+    Pack(u32),
+}
+
+/// Ein Spiel und was das Packen ungefähr spart.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Game {
+    id: u32,
+    gain: u64,
 }
 
 #[derive(Default)]
@@ -39,6 +53,11 @@ pub struct Tidy {
     groups: Option<Vec<Group>>,
     found: Option<Found>,
     job: Option<(Arc<Progress>, Receiver<Result<Found, String>>)>,
+    /// geschätzt wird im Hintergrund, sobald der Reiter offen ist
+    games: Option<Vec<Game>>,
+    tasting: Option<(Arc<Progress>, Receiver<Vec<(Game, String, u64)>>)>,
+    /// schon geschätzt: Pfad -> (belegt, gespart)
+    tasted: HashMap<String, (u64, u64)>,
     open: HashSet<Fold>,
     marks: HashSet<u32>,
 }
@@ -46,6 +65,7 @@ pub struct Tidy {
 impl Drop for Tidy {
     fn drop(&mut self) {
         self.halt();
+        self.forget_games();
     }
 }
 
@@ -64,9 +84,62 @@ impl Tidy {
         }
     }
 
+    fn forget_games(&mut self) {
+        self.games = None;
+        if let Some((prog, _)) = self.tasting.take() {
+            prog.stop.store(true, Relaxed);
+        }
+    }
+
+    /// Bei welchen Spielen lohnt sich das Packen? Gelesen werden je Spiel nur ein paar Stücke.
+    fn taste(&mut self, d: Arc<Data>, ctx: &egui::Context) {
+        if let Some((_, rx)) = &self.tasting {
+            if let Some(got) = sent(rx) {
+                self.tasting = None;
+                let mut all = Vec::new();
+                for (g, path, used) in got.unwrap_or_default() {
+                    self.tasted.insert(path, (used, g.gain));
+                    all.push(g);
+                }
+                all.retain(|g| g.gain >= GAME);
+                all.sort_by_key(|g| (std::cmp::Reverse(g.gain), g.id));
+                self.games = Some(all);
+            }
+            return;
+        }
+        if self.games.is_some() || !cfg!(windows) {
+            return;
+        }
+        let (prog, (tx, rx), ctx, known) = (Arc::new(Progress::default()), channel(), ctx.clone(), self.tasted.clone());
+        let p = prog.clone();
+        std::thread::spawn(move || {
+            let t = &d.tree;
+            let look = |id: u32| {
+                let (path, used) = (t.label(id), t.alloc(id));
+                let gain = known.get(&path).filter(|k| k.0 == used).map(|k| k.1);
+                (id, path, used, gain.ok_or_else(|| Stock::new(t, id)))
+            };
+            let all: Vec<_> = games(t, GAME).into_iter().map(look).collect();
+            drop(d); // solange ihn jemand hält, wartet das Eintragen von Änderungen
+            let taste = |(id, path, used, gain): (u32, String, u64, Result<u64, Stock>)| {
+                let gain = match gain {
+                    Ok(g) => g,
+                    // was direkt in die Grafikkarte lädt, bleibt besser, wie es ist
+                    Err(s) if s.direct => 0,
+                    Err(s) => guess(&s.plain, 150, &p).ok()?,
+                };
+                Some((Game { id, gain }, path, used))
+            };
+            let _ = tx.send(all.into_iter().map_while(taste).collect());
+            ctx.request_repaint();
+        });
+        self.tasting = Some((prog, rx));
+    }
+
     /// Anderes Laufwerk oder neue Nummern: nichts davon gilt mehr.
     pub fn reset(&mut self) {
         self.halt();
+        self.forget_games();
         (self.groups, self.found) = (None, None);
         self.marks.clear();
     }
@@ -101,6 +174,7 @@ impl Tidy {
     /// Der Baum ist derselbe, aber einzelnes darin hat sich geändert.
     pub fn refresh(&mut self, t: &Tree) {
         self.groups = None;
+        self.forget_games();
         self.marks.retain(|&i| t.exists(i));
         if let Some(f) = &mut self.found {
             f.sets.iter_mut().for_each(|s| s.files.retain(|f| f.here(t, s.size)));
@@ -184,6 +258,13 @@ impl Tidy {
                 }
             }
         }
+        let games = self.games.as_ref().map_or(0, Vec::len);
+        if games > 0 {
+            out.push(Line::Games);
+            if self.open.contains(&Fold::Group(GAMES)) {
+                out.extend((0..games).map(Line::Game));
+            }
+        }
         out
     }
 
@@ -193,7 +274,7 @@ impl Tidy {
             Line::Group(g) => self.groups.as_ref().map_or(vec![], |all| all[g].ids.clone()),
             Line::Item(_, id) | Line::Copy(id) => vec![id],
             // nicht alle auf einmal: Kopien in Projekten und Spielen sind oft Absicht
-            Line::Twins => vec![],
+            Line::Twins | Line::Games | Line::Game(_) => vec![],
             Line::Set(s) => self.sets()[s].files[on as usize..].iter().map(|f| f.id).collect(),
         };
         for &i in &ids {
@@ -344,6 +425,17 @@ impl App {
                     id: None,
                 }
             }
+            Line::Games => {
+                let all = y.games.as_deref().unwrap_or_default();
+                let side = if all.len() == 1 { "1 Spiel".to_owned() } else { format!("{} Spiele", all.len()) };
+                let below = "Löscht nichts, Windows packt sie zusammen. Rechts steht, was es etwa spart".into();
+                View { key: key.with(GAMES), level: 0.0, name: GAMES.into(), below, size: Some(all.iter().map(|g| g.gain).sum()), side, tick: None, fold: Some(Fold::Group(GAMES)), id: None }
+            }
+            Line::Game(i) => {
+                let g = y.games.as_ref().unwrap()[i];
+                let (name, below) = (t.name(g.id).into(), t.label(t.nodes[g.id as usize].parent));
+                View { key: key.with(("spiel", g.id)), level: 1.0, name, below, size: Some(g.gain), side: format!("von {}", bytes(t.alloc(g.id))), tick: None, fold: None, id: Some(g.id) }
+            }
             Line::Copy(id) => View { key: key.with(("kopie", id)), level: 2.0, name: t.name(id).into(), below: t.label(t.nodes[id as usize].parent), size: None, side: date(id), tick: Some(y.state([id].into_iter(), 0)), fold: None, id: Some(id) },
         }
     }
@@ -357,6 +449,9 @@ impl App {
             return;
         }
         self.tidy.ready(t);
+        if let Some(d) = self.data.clone() {
+            self.tidy.taste(d, ui.ctx());
+        }
         let sum: u64 = self.tidy.groups.iter().flatten().filter(|g| g.how != How::Windows).map(|g| g.sum).sum();
         let head = Rect::from_min_size(all.min, vec2(all.width(), 22.0));
         ui.painter().rect_filled(head, 0, th.raised);
@@ -398,6 +493,7 @@ impl App {
                 Do::Mark(l, on) => self.tidy.mark(l, on),
                 Do::Find => self.tidy.find(t, ui.ctx()),
                 Do::Stop => self.tidy.halt(),
+                Do::Pack(id) => acts.push(Act::Pack(id)),
                 Do::Windows => sys::open("ms-settings:storagesense"),
             }
             ui.ctx().request_repaint();
@@ -443,6 +539,7 @@ impl App {
             Line::Twins if self.tidy.busy() => Some((Button { icon: Sign::Stop, ink: Some(th.danger), text: "Stoppen", min: 100.0, ..Default::default() }, Do::Stop)),
             Line::Twins if self.tidy.found.is_none() => Some((Button { icon: Sign::Search, text: "Suchen", min: 100.0, off: self.run.is_some(), ..Default::default() }, Do::Find)),
             Line::Twins => Some((Button { icon: Sign::Rescan, ink: Some(th.accent), hint: "Noch einmal suchen", off: self.run.is_some(), ..Default::default() }, Do::Find)),
+            Line::Game(g) => Some((Button { icon: Sign::Pack, text: "Packen …", min: 100.0, off: self.moving() || self.run.is_some(), ..Default::default() }, Do::Pack(self.tidy.games.as_ref().unwrap()[g].id))),
             Line::Group(g) if cfg!(windows) && self.tidy.groups.as_ref().unwrap()[g].how == How::Windows => Some((Button { icon: Sign::Open, hint: "Speicher-Einstellungen von Windows öffnen", ..Default::default() }, Do::Windows)),
             _ => None,
         };
@@ -593,6 +690,59 @@ mod tests {
 
     fn left(s: &Stage) -> usize {
         ["eins/a.mov", "zwei/a.mov"].iter().filter(|p| s.dir.join(p).exists()).count()
+    }
+
+    /// Spiele, die sich lohnen, stehen von selbst da, und nach dem Packen nicht mehr.
+    #[cfg(windows)]
+    #[test]
+    fn spiele_vorschlagen() {
+        let mut s = Stage::set("spiele", |d| {
+            let mut x = 1u64;
+            let noise = std::iter::repeat_with(|| {
+                x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(31) ^ 5;
+                x as u8
+            });
+            for (p, b) in [("Weltraum/daten.pak", vec![7u8; 3 << 20]), ("Klein/daten.pak", vec![7; 1000]), ("Filme/film.bik", noise.take(3 << 20).collect()), ("Direkt/dstorage.dll", vec![7; 3 << 20])] {
+                let p = d.join("steamapps/common").join(p);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, b).unwrap();
+            }
+            std::fs::create_dir_all(d.join("common/Anderes")).unwrap();
+            std::fs::write(d.join("common/Anderes/x"), vec![7u8; 3 << 20]).unwrap();
+        });
+        s.app.tab = Tab::Tidy;
+        let list = |s: &mut Stage| {
+            for _ in 0..500 {
+                s.step(vec![]);
+                if let Some(g) = &s.app.tidy.games {
+                    return g.iter().map(|g| s.app.data.as_ref().unwrap().tree.name(g.id).to_owned()).collect::<Vec<_>>();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("wird nicht fertig");
+        };
+        assert_eq!(list(&mut s), ["Weltraum"]);
+        click(&mut s, GAMES, 80.0);
+        let id = s.id("Weltraum");
+        s.step(vec![]);
+        let r = s.ctx.read_response(egui::Id::unique("zeile").with(("spiel", id))).expect("Zeile fehlt").rect;
+        s.click(pos2(r.max.x - 60.0, r.center().y), 1);
+        assert!(s.app.pack.asking());
+        for _ in 0..500 {
+            s.step(vec![]);
+            if s.app.pack.ready().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ctx = s.ctx.clone();
+        s.app.pack.start(&ctx, false);
+        while s.app.moving() {
+            s.step(vec![]);
+        }
+        s.settle();
+        assert!(list(&mut s).is_empty(), "{:?}", s.app.tidy.games);
+        assert!(!s.app.tidy.lines().iter().any(|l| matches!(l, Line::Games)));
     }
 
     /// Verschwindet die Zeile aus der Liste, muss auch ihr Häkchen weg sein.

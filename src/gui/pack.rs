@@ -60,7 +60,7 @@ impl Packer {
             let mut stock = Stock::new(&d.tree, id);
             drop(d);
             stock.check(&p);
-            let gain = guess(&stock.plain, &p).unwrap_or(0);
+            let gain = guess(&stock.plain, 600, &p).unwrap_or(0);
             let _ = tx.send((stock, gain));
             c.request_repaint();
         });

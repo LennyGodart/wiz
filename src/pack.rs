@@ -14,8 +14,11 @@ use std::sync::Mutex;
 
 /// In Stücken dieser Größe packt Windows, jedes für sich.
 const CHUNK: usize = 16 << 10;
-/// So viele Stücke liest die Schätzung höchstens.
-const TASTE: u64 = 600;
+/// Ordner, in denen jedes Spiel seinen eigenen Ordner hat. Sagt der Name allein zu wenig, dahinter der Ordner darüber.
+const SHELVES: [(&str, &str); 9] = [
+    ("common", "steamapps"), ("Epic Games", ""), ("XboxGames", ""), ("Riot Games", ""), ("EA Games", ""), ("GOG Games", ""), ("Games", "GOG Galaxy"),
+    ("games", "Ubisoft Game Launcher"), ("Roberts Space Industries", ""),
+];
 /// Kleinere Dateien packt Windows nicht.
 const LEAST: u64 = 4096;
 /// Die werden ständig beschrieben, gepackt blieben sie nicht lange.
@@ -56,6 +59,18 @@ pub fn able(t: &Tree, id: u32) -> bool {
     let system = std::env::var("SystemRoot").unwrap_or_default().to_lowercase();
     let low = path.to_lowercase();
     !t.is_remote() && t.exists(id) && t.nodes[id as usize].tag & (LINK | CLOUD) == 0 && Path::new(&path).parent().is_some() && (system.is_empty() || !Path::new(&low).starts_with(&system)) && sys::can_pack(&path)
+}
+
+/// Spiele ab dieser Größe, bei denen noch nichts gepackt ist, größte zuerst.
+pub fn games(t: &Tree, least: u64) -> Vec<u32> {
+    let end = |p: Option<&Path>| p.and_then(|p| p.file_name()?.to_str().map(str::to_owned)).unwrap_or_default();
+    let name = |i: u32| if i == t.root { end(Some(&t.root_path)) } else { t.name(i).to_owned() };
+    let above = |i: u32| if i == t.root { end(t.root_path.parent()) } else { name(t.nodes[i as usize].parent) };
+    let shelf = |i: u32| SHELVES.iter().any(|s| s.0.eq_ignore_ascii_case(&name(i)) && (s.1.is_empty() || s.1.eq_ignore_ascii_case(&above(i))));
+    let shelves: Vec<u32> = t.known.par_iter().with_min_len(4096).copied().filter(|&i| t.dir(i).is_some() && shelf(i)).collect();
+    let mut v: Vec<u32> = shelves.iter().flat_map(|&i| t.kids(i)).copied().filter(|&i| t.is_dir(i) && t.alloc(i) >= least && t.alloc(i) >= t.size(i) / 20 * 19 && able(t, i)).collect();
+    v.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
+    v
 }
 
 impl Stock {
@@ -109,8 +124,8 @@ fn taste(path: &str, at: u64) -> Option<f64> {
     (!b.is_empty()).then(|| 1.0 - sys::squeeze(&b).min(b.len()) as f64 / b.len() as f64)
 }
 
-/// Wie viel das Packen ungefähr spart: gleichmäßig verteilte Stücke probehalber packen.
-pub fn guess(items: &[Item], prog: &Progress) -> Result<u64, String> {
+/// Wie viel das Packen ungefähr spart: höchstens `most` gleichmäßig verteilte Stücke probehalber packen.
+pub fn guess(items: &[Item], most: u64, prog: &Progress) -> Result<u64, String> {
     let mut ends = Vec::with_capacity(items.len());
     let mut all = 0;
     for i in items {
@@ -120,7 +135,7 @@ pub fn guess(items: &[Item], prog: &Progress) -> Result<u64, String> {
     if all == 0 {
         return Ok(0);
     }
-    let n = (all / CHUNK as u64).clamp(1, TASTE);
+    let n = (all / CHUNK as u64).clamp(1, most);
     let parts: Vec<f64> = pool(items)?.install(|| {
         let one = |k: u64| {
             prog.go_on().ok()?;
@@ -197,7 +212,7 @@ mod tests {
         assert!(able(&t, t.root) && s.packed.is_empty() && !s.direct);
         assert_eq!(s.plain.len(), 4, "die virtuelle Platte und die kleine Datei bleiben außen vor");
         let prog = Progress::default();
-        let guess = guess(&s.plain, &prog).unwrap();
+        let guess = guess(&s.plain, 600, &prog).unwrap();
         // in eine schreibt gerade jemand
         let open = File::options().append(true).open(d.join("innen/schreibt.txt")).unwrap();
         let r = run(&s.plain, false, &prog).unwrap();
@@ -260,7 +275,7 @@ mod tests {
         let dir = std::env::var("WIZ_PACK").unwrap();
         let t = crate::scan(&dir, &Progress::default()).unwrap();
         let (s, at) = (Stock::new(&t, t.root), std::time::Instant::now());
-        let g = guess(&s.plain, &Progress::default()).unwrap();
+        let g = guess(&s.plain, 600, &Progress::default()).unwrap();
         println!("geschätzt {:.2} GB in {:?}", g as f64 / 1e9, at.elapsed());
         let at = std::time::Instant::now();
         let r = run(&s.plain, false, &Progress::default()).unwrap();
