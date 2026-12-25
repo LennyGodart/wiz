@@ -2320,6 +2320,21 @@ impl App {
         let m = self.map.as_ref().unwrap();
         let p = ui.painter().with_clip_rect(area);
 
+        // Rasten am Mausrad, ein Touchpad schickt Bruchteile. Während die Karte gleitet, wird höchstens
+        // eine vorgemerkt, sonst führe ein frei drehendes Rad durch alles hindurch.
+        let notches = |e: &egui::Event| match e {
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => delta.y / 40.0,
+            egui::Event::MouseWheel { delta, .. } => delta.y,
+            _ => 0.0,
+        };
+        let roll: f32 = ui.input(|i| i.events.iter().map(notches).sum());
+        self.wheel = match () {
+            _ if !resp.hovered() => 0.0,
+            _ if roll * self.wheel < 0.0 => roll,
+            _ => self.wheel + roll,
+        }
+        .clamp(-2.0, 2.0);
+
         // Hineinfahren: der Ordner wächst auf seinen Platz. Hinaus: umgekehrt.
         if let Some(a) = &self.anim {
             let k = a.since.elapsed().as_secs_f32() / ZOOM;
@@ -2377,9 +2392,8 @@ impl App {
             });
         }
         // Mausrad: hinein in den Ordner unter dem Zeiger, hinaus eine Ebene
-        let roll = if resp.hovered() { ui.input(|i| i.smooth_scroll_delta().y) } else { 0.0 };
-        self.wheel = if roll == 0.0 || roll.signum() != self.wheel.signum() { roll } else { self.wheel + roll };
-        if self.wheel.abs() > 40.0 {
+        if self.wheel.abs() > 0.99 {
+            let before = acts.len();
             if self.wheel > 0.0 {
                 let mut i = h;
                 while i != self.root && t.nodes[i as usize].parent != self.root {
@@ -2391,7 +2405,7 @@ impl App {
             } else if self.root != t.root {
                 acts.push(Act::Zoom(t.nodes[self.root as usize].parent));
             }
-            self.wheel = 0.0;
+            self.wheel = if acts.len() > before { self.wheel - self.wheel.signum() } else { 0.0 };
         }
         if resp.double_clicked() {
             acts.push(Act::Zoom(if t.is_dir(h) { h } else { t.nodes[h as usize].parent }));
@@ -3839,6 +3853,67 @@ mod tests {
         assert!(about("schicht").unwrap().starts_with("overlay2: Images"));
         assert_eq!((about("docker"), about("film.mp4")), (None, None));
         assert!(wiz::known::itself(&d.tree, s.id("overlay2")).is_some() && wiz::known::itself(&d.tree, s.id("schicht")).is_none());
+    }
+
+    /// Jede Raste am Mausrad zählt, auch einzeln und auch, während die Karte noch gleitet.
+    #[test]
+    fn mausrad_auf_der_karte() {
+        let mut s = Stage::new("rad");
+        s.settle();
+        let (top, gross, innen) = (s.app.root, s.id("gross"), s.id("innen"));
+        let roll = |s: &mut Stage, lines: f32| {
+            s.step(vec![Event::MouseWheel { source: egui::MouseWheelSource::Wheel, unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, lines), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
+        };
+        let rest = |s: &mut Stage| {
+            for _ in 0..12 {
+                s.step(vec![]);
+            }
+            s.settle();
+        };
+        let at = s.on_map("innen");
+        s.step(vec![Event::PointerMoved(at)]);
+        // eine Raste, eine Ebene
+        roll(&mut s, 1.0);
+        rest(&mut s);
+        assert_eq!(s.app.root, gross);
+        let at = s.on_map("innen");
+        s.step(vec![Event::PointerMoved(at)]);
+        roll(&mut s, 1.0);
+        rest(&mut s);
+        assert_eq!(s.app.root, innen);
+        // zwei schnell nacheinander: die zweite kommt an, während die Karte noch gleitet
+        roll(&mut s, -1.0);
+        roll(&mut s, -1.0);
+        rest(&mut s);
+        assert_eq!(s.app.root, top);
+        // ganz oben ist Schluss, und nichts bleibt übrig
+        roll(&mut s, -5.0);
+        rest(&mut s);
+        assert_eq!(s.app.root, top);
+        let at = s.on_map("innen");
+        s.step(vec![Event::PointerMoved(at)]);
+        roll(&mut s, 1.0);
+        rest(&mut s);
+        assert_eq!(s.app.root, gross);
+        // ein frei drehendes Rad fährt nicht durch alles hindurch
+        roll(&mut s, -1.0);
+        rest(&mut s);
+        // ein Touchpad schickt kleine Stücke
+        let at = s.on_map("innen");
+        s.step(vec![Event::PointerMoved(at)]);
+        for _ in 0..3 {
+            roll(&mut s, 0.25);
+        }
+        rest(&mut s);
+        assert_eq!(s.app.root, top);
+        roll(&mut s, 0.25);
+        rest(&mut s);
+        assert_eq!(s.app.root, gross);
+        // über der Liste rollt nur die Liste
+        s.step(vec![Event::PointerMoved(pos2(200.0, 500.0))]);
+        roll(&mut s, -3.0);
+        rest(&mut s);
+        assert_eq!(s.app.root, gross);
     }
 
     /// Auf kleinen Bildschirmen darf beim Start nichts hinter der Taskleiste liegen.
