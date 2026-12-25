@@ -16,6 +16,7 @@ const KEYS: &[(&str, &str)] = &[
     #[cfg(windows)]
     ("Strg+X", "ausschneiden, dann im Explorer einfügen"),
     ("Eingabe", "aufklappen, öffnen oder zeigen"),
+    ("Leertaste", "unter Aufräumen ankreuzen"),
     ("Rücktaste", "Karte eine Ebene höher"),
     ("Alt+Links, Alt+Rechts", "Karte zurück und vor"),
     ("Entf", "in den Papierkorb"),

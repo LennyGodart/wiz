@@ -3012,6 +3012,9 @@ impl App {
         // hinauf und hinunter in der Liste, die gerade zu sehen ist
         let sel = self.sel.filter(|&s| t.exists(s));
         let step = [(K::ArrowDown, 1), (K::ArrowUp, -1), (K::PageDown, 15), (K::PageUp, -15), (K::End, isize::MAX), (K::Home, isize::MIN)].into_iter().find(|x| hit(x.0));
+        if self.tab == Tab::Tidy {
+            self.tidy_keys(ctx, t, step.map(|s| s.1), acts);
+        }
         if let Some((key, by)) = step {
             let list: Vec<u32> = match (&self.rows, &self.hits, self.tab) {
                 (Some(rows), _, Tab::Folders) => rows.iter().map(|r| r.0).collect(),
@@ -3032,7 +3035,7 @@ impl App {
                 self.span(last);
             }
         }
-        let Some(s) = sel else { return };
+        let Some(s) = self.sel.filter(|&s| t.exists(s)) else { return };
         // Umschalt+Entf kommt unter Windows als „Ausschneiden“ an, Strg+X aber auch. Ist Umschalt im selben Bild
         // schon wieder los, verrät es das losgelassene Entf
         let del = struck(ctx, K::Delete);
@@ -3399,8 +3402,8 @@ mod tests {
             x ^= x << 17;
             (x >> 11) as usize % n
         };
-        const KEYS: [K; 22] = [
-            K::F5, K::Delete, K::Enter, K::Enter, K::Escape, K::Backspace, K::ArrowUp, K::ArrowDown, K::ArrowLeft, K::ArrowRight, K::Home, K::End, K::PageDown, K::PageUp, K::Tab, K::F1,
+        const KEYS: [K; 23] = [
+            K::F5, K::Delete, K::Enter, K::Enter, K::Escape, K::Backspace, K::ArrowUp, K::ArrowDown, K::ArrowLeft, K::ArrowRight, K::Home, K::End, K::PageDown, K::PageUp, K::Tab, K::F1, K::Space,
             K::A, K::F, K::Num1, K::Num2, K::Num3, K::Num4,
         ];
         const WORDS: [&str; 14] = ["*.mp4", ">1 MB", "a", "!", "\"", "<", ">", "|", " ", "ß", "*", "7 Tage", "!gross", "\\"];

@@ -47,6 +47,8 @@ enum Do {
     Mark(Line, bool),
     Find,
     Stop,
+    /// diese Zeile hat jetzt die Tasten; `true`: ausgewählt wird sie schon anderswo
+    Here(Line, bool),
     Windows(usize),
     Pack(u32),
     Leave(usize),
@@ -80,6 +82,8 @@ pub struct Tidy {
     tasted: HashMap<String, (u64, u64)>,
     open: HashSet<Fold>,
     marks: HashSet<u32>,
+    /// Kennung der Zeile, von der aus die Pfeiltasten weitergehen
+    at: Option<egui::Id>,
     /// was auf der Karte hell bleibt: die Zeile unter der Maus, sonst alles Angekreuzte
     pub shine: Vec<u32>,
 }
@@ -121,6 +125,13 @@ impl Tidy {
         }
         if go || close {
             self.leave = None;
+        }
+    }
+
+    /// Auf- oder zuklappen.
+    fn turn(&mut self, f: Fold) {
+        if !self.open.remove(&f) {
+            self.open.insert(f);
         }
     }
 
@@ -353,6 +364,31 @@ impl Tidy {
         out
     }
 
+    /// Kennung einer Zeile. Bleibt, wenn sich die Liste ringsum ändert.
+    fn key(&self, l: Line) -> egui::Id {
+        let key = egui::Id::unique("zeile");
+        match l {
+            Line::Group(i) => key.with(self.groups.as_ref().unwrap()[i].name),
+            Line::Item(_, id) => key.with(id),
+            Line::Twins => key.with(TWINS),
+            Line::Folders(i) => key.with(self.fold(i)),
+            Line::Side(i, k) => key.with((self.fold(i), k)),
+            Line::Set(i, _) => key.with(("satz", self.sets()[i].files[0].id)),
+            Line::Copy(id, _) => key.with(("kopie", id)),
+            Line::Games => key.with(GAMES),
+            Line::Game(i) => key.with(("spiel", self.games.as_ref().unwrap()[i].id)),
+        }
+    }
+
+    /// Der eine Eintrag, für den die Zeile steht.
+    fn own(&self, l: Line) -> Option<u32> {
+        match l {
+            Line::Item(_, id) | Line::Copy(id, _) => Some(id),
+            Line::Game(i) => self.games.as_ref().map(|all| all[i].id),
+            _ => None,
+        }
+    }
+
     /// Ankreuzen, was zu dieser Zeile gehört. Von gleichen Dateien bleibt immer eine frei.
     fn mark(&mut self, l: Line, on: bool) {
         let ids: Vec<u32> = match l {
@@ -472,7 +508,6 @@ impl Tidy {
 
 /// Eine Zeile, fertig zum Zeichnen.
 struct View {
-    key: egui::Id,
     level: f32,
     name: String,
     below: String,
@@ -495,14 +530,13 @@ impl App {
 
     fn view(&self, t: &Tree, l: Line) -> View {
         let y = &self.tidy;
-        let key = egui::Id::unique("zeile");
         let entries = |n: usize| if n == 1 { "1 Eintrag".to_owned() } else { format!("{} Einträge", num(n as u64)) };
         let date = |id: u32| sys::fmt_time(t.mtime(id)).get(..10).unwrap_or("").to_owned();
         match l {
             Line::Group(i) => {
                 let g = &y.groups.as_ref().unwrap()[i];
                 let tick = (!matches!(g.how, How::Windows | How::Pick)).then(|| y.state(g.ids.iter().copied(), 0));
-                View { key: key.with(g.name), level: 0.0, name: g.name.into(), below: g.hint.into(), size: Some(g.sum), side: entries(g.ids.len()), tick, fold: Some(Fold::Group(g.name)), id: None }
+                View { level: 0.0, name: g.name.into(), below: g.hint.into(), size: Some(g.sum), side: entries(g.ids.len()), tick, fold: Some(Fold::Group(g.name)), id: None }
             }
             Line::Item(g, id) => {
                 let g = &y.groups.as_ref().unwrap()[g];
@@ -516,7 +550,7 @@ impl App {
                     let (folder, file) = path.rsplit_once('\\').unwrap_or(("", &path));
                     (name, below, side) = (file.into(), folder.into(), sys::fmt_time(when).get(..10).unwrap_or("").into());
                 }
-                View { key: key.with(id), level: 1.0, name, below, size: Some(t.alloc(id)), side, tick, fold: None, id: Some(id) }
+                View { level: 1.0, name, below, size: Some(t.alloc(id)), side, tick, fold: None, id: Some(id) }
             }
             Line::Twins => {
                 let sets = y.sets();
@@ -532,7 +566,7 @@ impl App {
                     }
                     _ => "Ab 1 MB, dazu schon ausgepackte Archive. Ohne Programme und Spiele".into(),
                 };
-                View { key: key.with(TWINS), level: 0.0, name: TWINS.into(), below, size, side, tick: None, fold: (!sets.is_empty()).then_some(Fold::Group(TWINS)), id: None }
+                View { level: 0.0, name: TWINS.into(), below, size, side, tick: None, fold: (!sets.is_empty()).then_some(Fold::Group(TWINS)), id: None }
             }
             Line::Folders(i) => {
                 let f = &y.folders[i];
@@ -545,13 +579,12 @@ impl App {
                 };
                 let place = if f.tops.iter().all(|&i| up(i) == up(f.tops[0])) { format!(" in {}", t.label(up(f.tops[0]))) } else { String::new() };
                 let below = format!("{} gleiche Dateien{place}", num(f.sets.len() as u64));
-                View { key: key.with(y.fold(i)), level: 1.0, name, below, size: Some(f.spare), side: "zu viel".into(), tick: None, fold: Some(y.fold(i)), id: None }
+                View { level: 1.0, name, below, size: Some(f.spare), side: "zu viel".into(), tick: None, fold: Some(y.fold(i)), id: None }
             }
             Line::Side(i, k) => {
                 let f = &y.folders[i];
                 let (top, list) = (f.tops[k], &f.files[k]);
                 View {
-                    key: key.with((y.fold(i), k)),
                     level: 2.0,
                     name: format!("Die Kopien in {}", t.name(top)),
                     below: t.label(top),
@@ -566,7 +599,6 @@ impl App {
                 let s = &y.sets()[i];
                 let (first, n) = (s.files[0].id, s.files.len());
                 View {
-                    key: key.with(("satz", first)),
                     level: 1.0 + deep as u8 as f32,
                     name: t.name(first).into(),
                     below: format!("{n} mal vorhanden, je {}", bytes(s.size)),
@@ -583,16 +615,16 @@ impl App {
                 let gain: u64 = all.iter().map(|g| g.gain).sum();
                 let pack = if gain > 0 { format!(". Packen spart etwa {} und löscht nichts", bytes(gain)) } else { String::new() };
                 let below = format!("{}{pack}", games::HINT);
-                View { key: key.with(GAMES), level: 0.0, name: GAMES.into(), below, size: Some(all.iter().map(|g| t.alloc(g.id)).sum()), side, tick: None, fold: Some(Fold::Group(GAMES)), id: None }
+                View { level: 0.0, name: GAMES.into(), below, size: Some(all.iter().map(|g| t.alloc(g.id)).sum()), side, tick: None, fold: Some(Fold::Group(GAMES)), id: None }
             }
             Line::Game(i) => {
                 let g = &y.games.as_ref().unwrap()[i];
                 let below = g.steam.as_ref().map(Steam::last).filter(|l| !l.is_empty()).unwrap_or_else(|| t.label(t.nodes[g.id as usize].parent));
                 let name = g.steam.as_ref().map(|s| s.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| t.name(g.id).into());
                 let side = if g.gain > 0 { format!("Packen spart {}", bytes(g.gain)) } else { String::new() };
-                View { key: key.with(("spiel", g.id)), level: 1.0, name, below, size: Some(t.alloc(g.id)), side, tick: None, fold: None, id: Some(g.id) }
+                View { level: 1.0, name, below, size: Some(t.alloc(g.id)), side, tick: None, fold: None, id: Some(g.id) }
             }
-            Line::Copy(id, deep) => View { key: key.with(("kopie", id)), level: 2.0 + deep as u8 as f32, name: t.name(id).into(), below: t.label(t.nodes[id as usize].parent), size: None, side: date(id), tick: Some(y.state([id].into_iter(), 0)), fold: None, id: Some(id) },
+            Line::Copy(id, deep) => View { level: 2.0 + deep as u8 as f32, name: t.name(id).into(), below: t.label(t.nodes[id as usize].parent), size: None, side: date(id), tick: Some(y.state([id].into_iter(), 0)), fold: None, id: Some(id) },
         }
     }
 
@@ -622,7 +654,8 @@ impl App {
         list.spacing_mut().item_spacing.y = 0.0;
         let lines = self.tidy.lines();
         let (mut todo, mut over) = (Vec::new(), None);
-        scroller("aufraeumen").show_rows(&mut list, TALL, lines.len(), |ui, range| {
+        let at = if std::mem::take(&mut self.scroll) { lines.iter().position(|&l| Some(self.tidy.key(l)) == self.tidy.at) } else { None };
+        scrolled(&list, "aufraeumen", TALL, at).show_rows(&mut list, TALL, lines.len(), |ui, range| {
             for &l in &lines[range] {
                 if self.line(ui, d, l, acts, &mut todo) {
                     over = Some(l);
@@ -644,10 +677,11 @@ impl App {
 
         for x in todo {
             match x {
-                Do::Fold(f) => {
-                    if !self.tidy.open.remove(&f) {
-                        self.tidy.open.insert(f);
-                    }
+                Do::Fold(f) => self.tidy.turn(f),
+                Do::Here(l, true) => self.tidy.at = Some(self.tidy.key(l)),
+                Do::Here(l, false) => {
+                    self.stand(t, l);
+                    self.scroll = false;
                 }
                 Do::Mark(l, on) => self.tidy.mark(l, on),
                 Do::Find => self.tidy.find(t, ui.ctx()),
@@ -676,14 +710,59 @@ impl App {
         }
     }
 
+    /// Die Tasten für diese Liste. `by` Zeilen weiter, falls es eine Taste dafür war.
+    pub fn tidy_keys(&mut self, ctx: &egui::Context, t: &Tree, by: Option<isize>, acts: &mut Vec<Act>) {
+        if t.is_remote() {
+            return;
+        }
+        self.tidy.ready(t);
+        let lines = self.tidy.lines();
+        let at = || lines.iter().position(|&l| self.tidy.at == Some(self.tidy.key(l)));
+        let here = match self.sel {
+            Some(s) => lines.iter().position(|&l| self.tidy.own(l) == Some(s)),
+            None => at(),
+        };
+        if let Some(by) = by {
+            // noch nirgends: oben anfangen
+            let to = here.or_else(at).map_or(0, |i| i.saturating_add_signed(by).min(lines.len() - 1));
+            return self.stand(t, lines[to]);
+        }
+        let Some(i) = here else { return };
+        let (l, v) = (lines[i], self.view(t, lines[i]));
+        let open = v.fold.is_some_and(|f| self.tidy.open.contains(&f));
+        let hit = |k| ctx.input(|i| i.key_pressed(k));
+        if hit(egui::Key::Space) {
+            if let Some(s) = v.tick {
+                self.tidy.mark(l, s != Tick::On);
+            }
+        } else if hit(egui::Key::Enter) || hit(if open { egui::Key::ArrowLeft } else { egui::Key::ArrowRight }) {
+            match (v.fold, v.id) {
+                (Some(f), _) => self.tidy.turn(f),
+                (_, Some(id)) if hit(egui::Key::Enter) => acts.push(Act::Explorer(id)),
+                _ => {}
+            }
+        } else if hit(egui::Key::ArrowLeft) {
+            if let Some(&up) = lines[..i].iter().rev().find(|&&x| self.view(t, x).level < v.level) {
+                self.stand(t, up);
+            }
+        }
+    }
+
+    /// Auf diese Zeile gehen. Ausgewählt ist dann nur, was dort steht, sonst träfe Entf etwas anderes.
+    fn stand(&mut self, t: &Tree, l: Line) {
+        self.pick(self.tidy.own(l).filter(|&i| t.exists(i)));
+        self.tidy.at = Some(self.tidy.key(l));
+        self.scroll = true;
+    }
+
     /// Zeichnet eine Zeile und sagt, ob die Maus darauf steht.
     fn line(&self, ui: &mut Ui, d: &Data, l: Line, acts: &mut Vec<Act>, todo: &mut Vec<Do>) -> bool {
         let (th, t) = (self.th, &d.tree);
-        let v = self.view(t, l);
+        let (v, key) = (self.view(t, l), self.tidy.key(l));
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), TALL), Sense::hover());
-        let resp = ui.interact(r, v.key, Sense::click());
+        let resp = ui.interact(r, key, Sense::click());
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, matches!(v.tick, Some(Tick::On)), &v.name));
-        let on = v.id.is_some_and(|i| self.is_on(i));
+        let on = self.sel.is_none() && self.tidy.at == Some(key) || v.id.is_some_and(|i| self.is_on(i));
         let [text, _, mute] = self.row_back(ui, r, &resp, on);
         let (y1, y2) = (r.min.y + 12.0, r.min.y + 27.0);
         let mut x = r.min.x + 14.0 + v.level * 20.0;
@@ -730,7 +809,7 @@ impl App {
         let mut wide = 72.0;
         for (n, (b, a)) in [one, two].into_iter().enumerate().filter_map(|(n, b)| Some((n, b?))) {
             let place = Rect::from_min_max(pos2(r.max.x - 190.0, r.min.y), pos2(end, r.max.y));
-            let mut c = ui.new_child(egui::UiBuilder::new().id_salt(v.key.with(("knopf", n))).max_rect(place).layout(Layout::right_to_left(Align::Center)));
+            let mut c = ui.new_child(egui::UiBuilder::new().id_salt(key.with(("knopf", n))).max_rect(place).layout(Layout::right_to_left(Align::Center)));
             let b = b.show(&mut c, &th);
             end = b.rect.min.x - 8.0;
             wide = if v.size.is_some() { 72.0 } else { 0.0 };
@@ -760,14 +839,20 @@ impl App {
 
         let over = resp.contains_pointer();
         if resp.clicked() {
-            let near = resp.interact_pointer_pos().is_some_and(|q| (q.x - box_at.x).abs() < 11.0);
+            // mit Tab hierher und Leertaste ist wie ein Klick ins Kästchen
+            let near = resp.interact_pointer_pos().map_or_else(|| ui.input(|i| i.key_pressed(egui::Key::Space)), |q| (q.x - box_at.x).abs() < 11.0);
+            let mut picks = false;
             match (v.tick, v.fold, v.id) {
                 // die ganze Zeile: Wäre hier der Ordner ausgewählt, nähme Entf auch alles andere darin mit
                 (Some(s), ..) if near || matches!(l, Line::Side(..)) => todo.push(Do::Mark(l, s != Tick::On)),
                 (_, Some(f), _) => todo.push(Do::Fold(f)),
-                (.., Some(id)) => acts.push(Act::Pick(id)),
+                (.., Some(id)) => {
+                    acts.push(Act::Pick(id));
+                    picks = true;
+                }
                 _ => {}
             }
+            todo.push(Do::Here(l, picks));
         }
         if let Some(id) = v.id {
             if resp.double_clicked() {
@@ -849,6 +934,42 @@ mod tests {
         click(&mut s, ("satz", first), 80.0);
         click(&mut s, ("kopie", first), 74.0);
         assert_eq!(s.app.tidy.marks.len(), 1);
+
+        // dasselbe nur mit Tasten
+        s.app.tidy.marks.clear();
+        s.app.tidy.open.clear();
+        let on = |s: &Stage, k: egui::Id| s.app.tidy.at == Some(k);
+        let row = egui::Id::unique("zeile");
+        s.key(K::Home);
+        assert!(on(&s, row.with(LIBS)) && s.app.sel.is_none());
+        s.key(K::ArrowDown);
+        assert!(!on(&s, row.with(libs)), "noch zugeklappt");
+        s.key(K::ArrowUp);
+        s.key(K::ArrowRight);
+        s.key(K::ArrowRight); // schon offen, bleibt offen
+        s.key(K::ArrowDown);
+        assert!(on(&s, row.with(libs)) && s.app.sel == Some(libs));
+        s.key(K::Space);
+        assert!(s.app.tidy.marks.contains(&libs));
+        s.key(K::ArrowLeft);
+        assert!(on(&s, row.with(LIBS)) && s.app.sel.is_none() && s.app.tidy.open.contains(&Fold::Group(LIBS)));
+        s.key(K::Space);
+        assert!(s.app.tidy.marks.is_empty());
+        s.key(K::ArrowLeft);
+        assert!(s.app.tidy.open.is_empty());
+        // Entf auf einer Überschrift trifft nichts, auch nicht das zuvor Ausgewählte
+        s.key(K::Delete);
+        assert!(s.app.ask.is_none());
+        s.key(K::End);
+        s.key(K::Enter);
+        assert!(!s.app.tidy.open.is_empty());
+        click(&mut s, LIBS, 80.0);
+        click(&mut s, libs, 54.0);
+        assert!(s.app.sel == Some(libs), "das Kästchen wählt die Zeile auch aus");
+        s.app.tidy.marks.clear();
+        s.app.tidy.open = [Fold::Group(LIBS), Fold::Group(TWINS)].into();
+        s.step(vec![]);
+        click(&mut s, ("satz", first), 54.0);
 
         // löschen: erst die Rückfrage, dann Ordner und doppelte Datei zusammen
         click(&mut s, LIBS, 34.0);
