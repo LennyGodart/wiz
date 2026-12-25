@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use theme::{bytes, font, kind_of, num, percent, secs, strong, Theme, FINAL, KINDS, OTHER};
 use wiz::remove::{self, Job, Trouble};
 use wiz::clean;
@@ -105,11 +105,12 @@ fn start(path: &str, metric: Metric, old: Option<Arc<Data>>, ctx: Arc<OnceLock<e
     let (p, pr) = (path.to_owned(), prog.clone());
     std::thread::spawn(move || {
         let image = wiz::is_image(&p);
-        let r = match &old {
-            Some(d) if !image => wiz::news(&d.tree, &pr),
-            _ => wiz::scan(&p, &pr).map(News::All),
+        // Eintragen und Löschen gehen nur, wenn den alten Stand sonst niemand hält: gleich wieder loslassen
+        let (from, r) = match old.filter(|_| !image) {
+            Some(d) => (d.tree.root_path.to_string_lossy().into_owned(), wiz::changes(&d.tree, &pr)),
+            None => (p.clone(), Ok(None)),
         };
-        drop(old); // eintragen geht nur, wenn ihn sonst niemand mehr hält
+        let r = r.and_then(|news| news.map_or_else(|| wiz::scan(&from, &pr).map(News::All), Ok));
         let r = r.map(|news| {
             let mut tree = match news {
                 News::All(tree) => tree,
@@ -130,6 +131,16 @@ fn start(path: &str, metric: Metric, old: Option<Arc<Data>>, ctx: Arc<OnceLock<e
         }
     });
     Running { path: path.to_owned(), prog, rx, since }
+}
+
+/// Der Stand zum Ändern. Ein gestoppter Scan hält ihn manchmal noch einen Augenblick fest.
+fn own(data: &mut Option<Arc<Data>>) -> Option<&mut Data> {
+    let d = data.as_mut()?;
+    let t0 = Instant::now();
+    while Arc::strong_count(d) > 1 && t0.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Arc::get_mut(d)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -597,7 +608,10 @@ impl App {
                 std::thread::spawn(move || drop(old));
             }
             Arrival::News(news, drive) => {
-                let Some(d) = self.data.as_mut().and_then(Arc::get_mut) else { return self.scan(self.input.clone(), true) };
+                let Some(d) = own(&mut self.data) else {
+                    let path = self.data.as_ref().map(|d| d.path.clone());
+                    return self.scan(path.unwrap_or_default(), true);
+                };
                 d.tree.update(news);
                 (d.kinds, d.drive) = (kinds(&d.tree), drive);
             }
@@ -650,7 +664,7 @@ impl App {
 
     /// Gelöschtes aus dem Baum nehmen, ohne neu zu scannen.
     fn forget(&mut self, id: u32) {
-        let Some(d) = self.data.as_mut().and_then(Arc::get_mut) else { return };
+        let Some(d) = own(&mut self.data) else { return };
         if !d.tree.exists(id) {
             return;
         }
@@ -955,7 +969,7 @@ impl App {
             }
             Act::Metric(m) => {
                 self.metric = m;
-                if let Some(d) = self.data.as_mut().and_then(Arc::get_mut) {
+                if let Some(d) = own(&mut self.data) {
                     d.tree.metric = m;
                     d.tree.finish();
                     self.changed();
@@ -1820,7 +1834,7 @@ impl App {
             }
             let (x, y, w) = cell(ui, r.min.x, end);
             left(ui, x, y, &s, font(13.0), th.text, w);
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
             return;
         }
         let t = d.map(|d| &d.tree);
@@ -1837,7 +1851,7 @@ impl App {
         if let Some((text, bad, _)) = &self.note {
             let (x, y, w) = cell(ui, r.min.x, end);
             left(ui, x, y, text, font(13.0), if *bad { th.danger } else { th.text }, w);
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
             return;
         }
         let ids = t.filter(|_| self.hover.is_none() && !self.more.is_empty()).map_or(vec![], |t| self.picked(t));
@@ -2308,7 +2322,7 @@ impl App {
             ctx.request_repaint();
         }
         if self.run.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
 }
@@ -2516,6 +2530,31 @@ mod tests {
         s.settle();
         press(&mut s, PointerButton::Extra1);
         assert_eq!(s.app.root, s.id("gross"));
+    }
+
+    /// Direkt nach „Stoppen“ hält der alte Scan den Baum noch kurz fest.
+    #[test]
+    fn gestoppter_scan_stoert_nicht() {
+        let mut s = Stage::new("gestoppt");
+        let hold = |s: &Stage| {
+            let d = s.app.data.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(d);
+            })
+        };
+        let held = hold(&s);
+        std::fs::write(s.dir.join("dazu.txt"), "neu").unwrap();
+        s.key(K::F5);
+        s.settle();
+        s.id("dazu.txt");
+        let how = &s.app.data.as_ref().unwrap().tree.method;
+        assert!(cfg!(not(windows)) || how.starts_with("Änderungen"), "{how}");
+        held.join().unwrap();
+        let (held, gone) = (hold(&s), s.id("dazu.txt"));
+        s.app.forget(gone);
+        assert!(!s.app.data.as_ref().unwrap().tree.exists(gone));
+        held.join().unwrap();
     }
 
     #[test]

@@ -165,6 +165,8 @@ pub struct News {
     names: Arena,
     /// (Kennung, Platz in `items`) der neuen Ordner
     fresh: Vec<(u64, u32)>,
+    /// Knoten in `Trail::dirs`, die in wiz selbst gelöscht wurden
+    holes: Vec<u32>,
     errors: u64,
     /// gilt für ein Ergebnis mit diesem Stand
     from: u64,
@@ -201,14 +203,16 @@ pub fn look(old: &Tree, prog: &Progress, t0: Instant) -> Result<News, String> {
     prog.go_on()?;
     prof("  Ordner gelesen", t0.elapsed());
 
+    // Zurückgeholt bekommt so ein Ordner eine neue Nummer, zu seiner Kennung darf es dann nur die geben
+    let holes = trail.dirs.par_iter().map(|d| d.1).filter(|&d| old.nodes[d as usize].name == 0).collect();
     let Shared { store, dirs, errors, .. } = all;
     let (fresh, errors) = (dirs.unwrap().into_inner().unwrap(), errors.into_inner());
-    Ok(News { read, items: store.done(), names, fresh, errors, from: trail.next, next, open, t0 })
+    Ok(News { read, items: store.done(), names, fresh, holes, errors, from: trail.next, next, open, t0 })
 }
 
 /// Eintragen und Summen neu rechnen. Der Baum wird dabei selbst geändert: Eine Kopie bräuchte bei
 /// Millionen Dateien kurz das Doppelte an Speicher.
-pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, errors, from, next, open, t0 }: News) {
+pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, errors, from, next, open, t0 }: News) {
     let mut trail = t.trail.take().filter(|t| t.next == from).expect("Änderungen zu einem anderen Stand");
     let mut known = std::mem::take(&mut t.known);
     let had = known.len();
@@ -217,6 +221,7 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, errors, from
     let mut free: Vec<u32> = Vec::new();
     // ein Bit je Knoten: Ordner, die es nicht mehr gibt
     let mut lost = vec![0u64; nodes.len() / 64 + 1];
+    holes.iter().for_each(|&i| lost[i as usize / 64] |= 1 << (i % 64));
     let new: HashSet<u32> = fresh.iter().map(|f| f.1).collect();
     // Wohin jeder gelesene Eintrag kommt: noch offen, nirgendwohin, sonst sein Knoten
     const OFF: u32 = NONE - 1;
@@ -406,6 +411,38 @@ mod tests {
                 let _ = fs::rename(top.join(format!("c/{}", i % 7)), top.join(format!("c/d/{i}")));
             }
             check(&mut t, "durcheinander");
+        }
+        fs::remove_dir_all(&top).unwrap();
+    }
+
+    /// In wiz gelöscht, dann aus dem Papierkorb zurückgeholt: Es sind wieder dieselben Ordner.
+    #[test]
+    fn geloescht_und_zurueckgeholt() {
+        let top = std::env::temp_dir().join(format!("wiz-spur-zurueck-{}", std::process::id()));
+        let (here, aside) = (top.join("hier"), top.join("woanders"));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(here.join("voll")).unwrap();
+        for i in 0..200 {
+            fs::write(here.join(format!("voll/{i}")), "1").unwrap();
+        }
+        let prog = Progress::default();
+        let mut t = crate::scan(here.to_str().unwrap(), &prog).unwrap();
+        for i in 0..40 {
+            fs::create_dir_all(here.join(format!("x/{i}"))).unwrap();
+        }
+        rescan(&mut t, &prog);
+        let x = (0..t.nodes.len() as u32).find(|&i| t.exists(i) && t.name(i) == "x").unwrap();
+        fs::rename(here.join("x"), &aside).unwrap();
+        t.remove(x);
+        // was wegfällt, macht niedrigere Nummern frei, als die Ordner vorher hatten
+        fs::remove_dir_all(here.join("voll")).unwrap();
+        fs::rename(&aside, here.join("x")).unwrap();
+        for round in 0..3 {
+            rescan(&mut t, &prog);
+            assert_eq!(all(&t), all(&crate::scan(here.to_str().unwrap(), &prog).unwrap()), "Runde {round}");
+            for i in 0..40 {
+                fs::write(here.join(format!("x/{i}/{round}.txt")), "neu").unwrap();
+            }
         }
         fs::remove_dir_all(&top).unwrap();
     }

@@ -132,13 +132,21 @@ impl Tree {
 /// Das Neue seit `old` holen. NTFS: nur die Änderungen, Bruchteil einer Sekunde, auch ohne
 /// Adminrechte. Geht das nicht, wird alles neu gelesen.
 pub fn news(old: &Tree, prog: &Progress) -> Result<News, String> {
-    let root = old.root_path.to_string_lossy();
+    match changes(old, prog)? {
+        Some(news) => Ok(news),
+        None => scan(&old.root_path.to_string_lossy(), prog).map(News::All),
+    }
+}
+
+/// Nur die Änderungen. None = da hilft nur alles neu lesen.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn changes(old: &Tree, prog: &Progress) -> Result<Option<News>, String> {
     #[cfg(windows)]
     if let (Some(_), Some(letter)) = (&old.mark, drive_letter(&old.root_path)) {
         let start = Instant::now();
         match mft::look(letter, old, start) {
             Err(why) => prof(&format!("Vollscan nötig: {why}"), start.elapsed()),
-            Ok(n) => return Ok(News::Records(n)),
+            Ok(n) => return Ok(Some(News::Records(n))),
         }
     }
     #[cfg(windows)]
@@ -147,10 +155,10 @@ pub fn news(old: &Tree, prog: &Progress) -> Result<News, String> {
         match trail::look(old, prog, start) {
             Err(why) if prog.stop.load(Ordering::Relaxed) => return Err(why),
             Err(why) => prof(&format!("Vollscan nötig: {why}"), start.elapsed()),
-            Ok(n) => return Ok(News::Folders(n)),
+            Ok(n) => return Ok(Some(News::Folders(n))),
         }
     }
-    scan(&root, prog).map(News::All)
+    Ok(None)
 }
 
 /// Buchstabe, wenn der Pfad ein ganzes Laufwerk meint (`C:\\`).
