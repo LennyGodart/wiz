@@ -577,6 +577,27 @@ fn menu_all(ui: &mut Ui, th: &Theme, t: &Tree, ids: &[u32], acts: &mut Vec<Act>)
     }
 }
 
+/// Wurde die Taste gerade gedrückt, und was dazu? Im selben Bild kann Strg schon wieder losgelassen sein.
+fn struck(ctx: &egui::Context, key: K) -> Option<egui::Modifiers> {
+    ctx.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key => Some(*modifiers),
+            _ => None,
+        })
+    })
+}
+
+/// Was wurde beim Klick gehalten?
+fn click(ctx: &egui::Context) -> egui::Modifiers {
+    ctx.input(|i| {
+        let at = i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { modifiers, .. } => Some(*modifiers),
+            _ => None,
+        });
+        at.unwrap_or(i.modifiers)
+    })
+}
+
 /// Wurzel und Verwaltungsdateien von NTFS ($MFT, $LogFile …) lassen sich nicht löschen, auf Servern nichts.
 fn removable(t: &Tree, id: u32) -> bool {
     if t.is_remote() || id == t.root || t.nodes[id as usize].parent == t.root && cfg!(windows) && t.name(id).starts_with('$') {
@@ -1153,7 +1174,7 @@ impl App {
             Act::Full(p) => self.scan(p, true),
             Act::Pick(id) => {
                 // in einer Liste gehören Strg und Umschalt zum Klick
-                let m = ctx.input(|i| i.modifiers);
+                let m = click(ctx);
                 match (m.shift, m.command) {
                     (true, _) => self.span(id),
                     (_, true) => self.add(id),
@@ -1164,7 +1185,7 @@ impl App {
                 if self.tab != Tab::Files {
                     self.turn(Tab::Folders);
                 }
-                if ctx.input(|i| i.modifiers.command) { self.add(id) } else { self.pick(Some(id)) }
+                if click(ctx).command { self.add(id) } else { self.pick(Some(id)) }
                 self.reveal(id);
             }
             Act::Toggle(id) => {
@@ -1466,7 +1487,7 @@ impl App {
                 acts.push(Act::Stop);
             } else if clicked {
                 let target = d.map_or_else(|| self.input.clone(), |d| d.path.clone());
-                acts.push(if ui.input(|i| i.modifiers.shift) { Act::Full(target) } else { Act::Scan(target) });
+                acts.push(if click(ui.ctx()).shift { Act::Full(target) } else { Act::Scan(target) });
             }
             // Stoppuhr: läuft beim Scannen mit und bleibt danach stehen
             let (r, resp) = ui.allocate_exact_size(vec2(82.0, BUTTON), Sense::hover());
@@ -2092,8 +2113,10 @@ impl App {
 
         let pane = Rect::from_min_max(pos2(all.min.x, all.min.y + STRIP), all.max);
         sunk(ui, &th, pane, th.back);
-        let scale = ui.ctx().pixels_per_point();
         let avail = pane.shrink(1.0);
+        // eine alte Grafikkarte kann nur kleinere Bilder, dann eben etwas gröber
+        let most = ui.input(|i| i.max_texture_side) as f32;
+        let scale = ui.ctx().pixels_per_point().min(most / avail.size().max_elem());
         // genau auf Bildschirmpixel legen, sonst verschwimmt alles
         let px = [(avail.width() * scale).floor().max(1.0) as usize, (avail.height() * scale).floor().max(1.0) as usize];
         let min = pos2((avail.min.x * scale).round() / scale, (avail.min.y * scale).round() / scale);
@@ -2635,11 +2658,11 @@ impl App {
             return;
         }
         let find = egui::Id::unique("suche");
-        if ctx.input(|i| i.key_pressed(K::F5)) {
+        if let Some(m) = struck(ctx, K::F5) {
             let p = d.map_or_else(|| self.input.clone(), |d| d.path.clone());
-            acts.push(if ctx.input(|i| i.modifiers.shift) { Act::Full(p) } else { Act::Scan(p) });
+            acts.push(if m.shift { Act::Full(p) } else { Act::Scan(p) });
         }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(K::F)) {
+        if struck(ctx, K::F).is_some_and(|m| m.command) {
             ctx.memory_mut(|m| m.request_focus(find));
         }
         let esc = ctx.input(|i| i.key_pressed(K::Escape));
@@ -2658,12 +2681,12 @@ impl App {
             }
         }
         for (way, button, key) in [(0, egui::PointerButton::Extra1, K::ArrowLeft), (1, egui::PointerButton::Extra2, K::ArrowRight)] {
-            if ctx.input(|i| i.pointer.button_pressed(button) || i.modifiers.alt && i.key_pressed(key)) {
+            if ctx.input(|i| i.pointer.button_pressed(button)) || struck(ctx, key).is_some_and(|m| m.alt) {
                 return acts.push(Act::Turn(way));
             }
         }
         for (key, tab) in [(K::Num1, Tab::Folders), (K::Num2, Tab::Files), (K::Num3, Tab::Types), (K::Num4, Tab::Tidy)] {
-            if ctx.input(|i| i.modifiers.command && !i.modifiers.alt && i.key_pressed(key)) {
+            if struck(ctx, key).is_some_and(|m| m.command && !m.alt) {
                 self.turn(tab);
             }
         }
@@ -2675,7 +2698,7 @@ impl App {
             return ctx.memory_mut(|m| m.request_focus(find));
         }
         let hit = |k| ctx.input(|i| i.key_pressed(k));
-        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(K::Z)) {
+        if struck(ctx, K::Z).is_some_and(|m| m.command && !m.shift && !m.alt) {
             return acts.push(Act::Undo);
         }
         if hit(K::Backspace) && self.root != t.root {
@@ -2684,7 +2707,7 @@ impl App {
         // hinauf und hinunter in der Liste, die gerade zu sehen ist
         let sel = self.sel.filter(|&s| t.exists(s));
         let step = [(K::ArrowDown, 1), (K::ArrowUp, -1), (K::PageDown, 15), (K::PageUp, -15), (K::End, isize::MAX), (K::Home, isize::MIN)].into_iter().find(|x| hit(x.0));
-        if let Some((_, by)) = step {
+        if let Some((key, by)) = step {
             let list: Vec<u32> = match (&self.rows, &self.hits, self.tab) {
                 (Some(rows), _, Tab::Folders) => rows.iter().map(|r| r.0).collect(),
                 (_, Some(h), Tab::Files) => h.ids.clone(),
@@ -2693,21 +2716,24 @@ impl App {
             // noch nichts ausgewählt: oben anfangen
             let to = sel.and_then(|s| list.iter().position(|&i| i == s)).map_or(0, |i| i.saturating_add_signed(by).min(list.len() - 1));
             if let Some(&to) = list.get(to) {
-                if ctx.input(|i| i.modifiers.shift) { self.span(to) } else { self.pick(Some(to)) }
+                if struck(ctx, key).is_some_and(|m| m.shift) { self.span(to) } else { self.pick(Some(to)) }
                 self.scroll = true;
             }
             return;
         }
-        if self.tab == Tab::Files && ctx.input(|i| i.modifiers.command && i.key_pressed(K::A)) {
+        if self.tab == Tab::Files && struck(ctx, K::A).is_some_and(|m| m.command) {
             if let Some((first, last)) = self.hits.as_ref().and_then(|h| h.ids.first().copied().zip(h.ids.last().copied())) {
                 self.pick(Some(first));
                 self.span(last);
             }
         }
         let Some(s) = sel else { return };
-        // Umschalt+Entf kommt unter Windows als „Ausschneiden“ an, Strg+X aber auch
-        let (cut, shift) = ctx.input(|i| (i.events.contains(&egui::Event::Cut), i.modifiers.shift && !i.modifiers.command));
-        if (hit(K::Delete) || cut && shift) && !self.moving() {
+        // Umschalt+Entf kommt unter Windows als „Ausschneiden“ an, Strg+X aber auch. Ist Umschalt im selben Bild
+        // schon wieder los, verrät es das losgelassene Entf
+        let del = struck(ctx, K::Delete);
+        let (cut, up) = ctx.input(|i| (i.events.contains(&egui::Event::Cut), i.key_released(K::Delete) || i.modifiers.shift && !i.modifiers.command));
+        let shift = del.map_or(cut && up, |m| m.shift);
+        if (del.is_some() || shift) && !self.moving() {
             let ids = self.picked(t);
             if ids.iter().any(|&i| removable(t, i)) {
                 acts.push(Act::Ask(Ask { ids, forever: shift, tidy: false }));
@@ -2939,6 +2965,7 @@ mod tests {
             more(&dir);
             let ctx = egui::Context::default();
             theme::fonts(&ctx);
+            theme::DARK.apply(&ctx);
             let p = dir.display().to_string();
             let run = start(&p, Metric::Alloc, None, Arc::new(OnceLock::new()));
             let app = App::blank(Arc::new(OnceLock::new()), theme::DARK, true, p, run, channel().1);
@@ -2969,13 +2996,15 @@ mod tests {
             self.step(vec![Event::PointerMoved(pos)]);
             for _ in 0..times {
                 for pressed in [true, false] {
-                    self.step(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+                    let modifiers = self.ctx.input(|i| i.modifiers);
+                    self.step(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }]);
                 }
             }
         }
         pub fn key(&mut self, key: K) {
+            let modifiers = self.ctx.input(|i| i.modifiers); // was gerade gehalten wird
             for pressed in [true, false] {
-                self.step(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+                self.step(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
             }
         }
         pub fn id(&self, name: &str) -> u32 {
@@ -3002,7 +3031,7 @@ mod tests {
     #[test]
     fn affe() {
         let read = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-        let (steps, seed) = (read("WIZ_AFFE").unwrap_or(1500), read("WIZ_ZUFALL").unwrap_or(1));
+        let (steps, seed) = (read("WIZ_AFFE").unwrap_or(if cfg!(debug_assertions) { 300 } else { 1500 }), read("WIZ_ZUFALL").unwrap_or(1));
         let mut s = Stage::set(&format!("affe{seed}"), |_| ());
         s.app.cage = Some(s.dir.clone());
         let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -3319,7 +3348,7 @@ mod tests {
     fn taskleiste() {
         let mut s = Stage::new("leiste");
         let look = |s: &mut Stage, focused: bool| {
-            let mut raw = egui::RawInput::default();
+            let mut raw = egui::RawInput { time: Some(s.time), ..Default::default() };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
             let out = s.ctx.run_ui(raw, |ui| s.app.announce(ui.ctx()));
             let all: Vec<_> = out.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
@@ -3350,7 +3379,7 @@ mod tests {
     fn von_selbst_aktuell() {
         let mut s = Stage::set("zurueck", |d| std::fs::write(d.join("gross/weg.zip"), vec![1u8; 3 << 20]).unwrap());
         let look = |s: &mut Stage, focused: bool| {
-            let mut raw = egui::RawInput::default();
+            let mut raw = egui::RawInput { time: Some(s.time), ..Default::default() };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
             s.ctx.run_ui(raw, |ui| s.app.returned(ui.ctx())).textures_delta.clear();
         };
@@ -3490,7 +3519,7 @@ mod tests {
     fn ausschneiden() {
         let mut s = Stage::new("schere");
         let front = |s: &mut Stage, focused: bool| {
-            let mut raw = egui::RawInput::default();
+            let mut raw = egui::RawInput { time: Some(s.time), ..Default::default() };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
             s.ctx.run_ui(raw, |ui| s.app.returned(ui.ctx())).textures_delta.clear();
         };
@@ -3562,6 +3591,13 @@ mod tests {
             s.step(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
             assert_eq!(s.app.tab, tab);
         }
+        // so schnell, dass Strg im selben Bild schon wieder losgelassen ist
+        let fast = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }, Event::ModifiersChanged(Modifiers::NONE)];
+        s.step(fast(K::Num1));
+        assert_eq!(s.app.tab, Tab::Folders);
+        s.step(fast(K::Num2));
+        assert_eq!(s.app.tab, Tab::Files);
+        s.step(vec![Event::ModifiersChanged(Modifiers::CTRL | Modifiers::COMMAND)]);
         // Strg+A geht auch, bevor etwas ausgewählt ist
         s.settle();
         s.app.pick(None);
