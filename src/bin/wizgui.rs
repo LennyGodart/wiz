@@ -502,7 +502,7 @@ const EXAMPLES: [(Sign, &str, &str); 8] = [
     (Sign::Search, "Nur eine Endung", "*.iso"),
     (Sign::Search, "Eine von mehreren", "*.zip | *.7z | *.rar"),
     (Sign::Search, "Name und Größe", "backup >10 MB"),
-    (Sign::Search, "Einen Ordner auslassen", ">1 GB !steamapps"),
+    (Sign::Search, "Ordner auslassen", ">1 GB !steamapps"),
 ];
 
 /// Dasselbe für mehrere ausgewählte Einträge.

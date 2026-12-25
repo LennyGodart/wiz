@@ -178,8 +178,8 @@ pub fn entry(ui: &mut Ui, th: &Theme, icon: (Sign, Color32), label: &str, key: &
     }
     let c = if hot { th.on_select } else if on { th.text } else { mix(th.panel, th.mute, 0.6) };
     icon.0.paint(ui.painter(), pos2(r.min.x + 15.0, r.center().y), 14.0, if hot || !on { c } else { icon.1 });
-    left(ui, r.min.x + 32.0, r.center().y, label, font(13.0), c, 170.0);
-    right(ui, r.max.x - 10.0, r.center().y, key, font(12.0), if hot || !on { c } else { th.mute });
+    let used = right(ui, r.max.x - 10.0, r.center().y, key, font(12.0), if hot || !on { c } else { th.mute });
+    left(ui, r.min.x + 32.0, r.center().y, label, font(13.0), c, r.width() - 52.0 - used);
     if resp.clicked() {
         ui.close();
         return true;
