@@ -2768,7 +2768,8 @@ impl App {
             if ids.len() > LINES {
                 ui.label(egui::RichText::new(format!("und {} weitere", num((ids.len() - LINES + 1) as u64))).color(th.soft));
             }
-            let mut s = format!("Zusammen {}. Endgültig Gelöschtes lässt sich nicht zurückholen.", bytes(ids.iter().map(|&i| t.alloc(i)).sum()));
+            let mut s = if ids.len() > 1 { format!("Zusammen {}. ", bytes(ids.iter().map(|&i| t.alloc(i)).sum())) } else { String::new() };
+            s += "Endgültig Gelöschtes lässt sich nicht zurückholen.";
             if twins {
                 s += " Von jeder doppelten Datei bleibt eine.";
             }
