@@ -1572,9 +1572,9 @@ impl App {
             let fresh = !busy && !self.input.trim().is_empty() && self.input != now;
             // bei vielen Laufwerken im kleinen Fenster nur die Buchstaben
             let names: Vec<f32> = self.drives.iter().map(|x| fit(ui, &x.name, strong(13.0), th.text, 90.0).size().x.ceil().max(16.0)).collect();
-            let slim = names.iter().map(|w| w + 48.0).sum::<f32>() + 674.0 > ui.available_width();
+            let slim = names.iter().map(|w| w + 48.0).sum::<f32>() + 764.0 > ui.available_width();
             // reicht auch das nicht, gibt der Knopf zum Scannen seine Beschriftung her
-            let tight = names.iter().map(|w| w + 18.0).sum::<f32>() + 674.0 > ui.available_width();
+            let tight = names.iter().map(|w| w + 18.0).sum::<f32>() + 764.0 > ui.available_width();
             // und bliebe vom Pfadfeld kaum etwas, stehen die Laufwerke in einer Liste
             let listed = tight && ui.available_width() - names.iter().map(|w| w + 18.0).sum::<f32>() - 496.0 < 160.0;
             let (label, wide, rest) = if tight && !listed { ("", 0.0, 490.0) } else { (if busy { "Stoppen" } else if fresh { "Scannen" } else { "Neu scannen" }, 122.0, 584.0) };

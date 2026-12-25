@@ -508,7 +508,7 @@ impl App {
                         let skipped = if f.skipped > 0 { format!(". {} nicht lesbar", num(f.skipped)) } else { String::new() };
                         if sets.is_empty() { format!("Keine gefunden{skipped}") } else { format!("Genau gleicher Inhalt. In Projekten sind Kopien oft Absicht{skipped}") }
                     }
-                    _ => "Alles ab 1 MB, ohne Programme und Spiele, und schon ausgepackte Archive".into(),
+                    _ => "Ab 1 MB, dazu schon ausgepackte Archive. Ohne Programme und Spiele".into(),
                 };
                 View { key: key.with(TWINS), level: 0.0, name: TWINS.into(), below, size, side, tick: None, fold: (!sets.is_empty()).then_some(Fold::Group(TWINS)), id: None }
             }
