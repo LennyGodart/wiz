@@ -108,6 +108,26 @@ impl Tidy {
         }
     }
 
+    fn ready(&mut self, t: &Tree) -> &[Group] {
+        if self.groups.is_none() {
+            self.groups = Some(clean::find(t, now()));
+            self.prune();
+        }
+        self.groups.as_deref().unwrap()
+    }
+
+    /// Die Gruppe, in der dieser Eintrag oder ein Ordner darüber steht.
+    pub fn group(&mut self, t: &Tree, mut i: u32) -> Option<&'static str> {
+        let groups = self.ready(t);
+        while i != t.root {
+            if let Some(g) = groups.iter().find(|g| g.ids.contains(&i)) {
+                return Some(g.name);
+            }
+            i = t.nodes[i as usize].parent;
+        }
+        None
+    }
+
     pub fn clear_marks(&mut self) {
         self.marks.clear();
     }
@@ -336,10 +356,7 @@ impl App {
             left(ui, all.min.x + 8.0, all.min.y + 18.0, "Auf Servern zeigt wiz nur an, aufräumen lässt sich dort nichts", font(13.0), th.soft, all.width() - 16.0);
             return;
         }
-        if self.tidy.groups.is_none() {
-            self.tidy.groups = Some(clean::find(t, now()));
-            self.tidy.prune();
-        }
+        self.tidy.ready(t);
         let sum: u64 = self.tidy.groups.iter().flatten().filter(|g| g.how != How::Windows).map(|g| g.sum).sum();
         let head = Rect::from_min_size(all.min, vec2(all.width(), 22.0));
         ui.painter().rect_filled(head, 0, th.raised);

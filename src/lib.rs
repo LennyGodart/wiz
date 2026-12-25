@@ -4,6 +4,7 @@ pub mod clean;
 pub mod disk;
 #[cfg(windows)]
 pub mod install;
+pub mod known;
 #[cfg(windows)]
 pub mod live;
 #[cfg(windows)]

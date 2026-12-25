@@ -2131,9 +2131,23 @@ impl App {
             ui.painter().galley(at, g, th.soft);
             end = x0.round() - 2.0;
         }
+        let bin = self.origin(t, id).map(|o| format!("Im Papierkorb: {}", o.0));
+        // was es ist, wenn es nach nichts aussieht; ein langer Pfad behält die Hälfte
+        let mut about = || self.tidy.group(t, id).map(|g| format!("Aufräumen: {g}")).or_else(|| wiz::known::about(t, id));
+        let about = if bin.is_none() { about() } else { None };
+        let label = bin.unwrap_or_else(|| t.label(id));
+        if let Some(s) = about {
+            let all = end - r.min.x;
+            let need = ui.painter().layout_no_wrap(label.clone(), font(13.0), th.text).size().x + 18.0;
+            let g = fit(ui, &s, font(13.0), th.text, (all - need).max(all / 2.0) - 14.0);
+            let x0 = end - g.size().x - 14.0;
+            let (x, y, _) = cell(ui, x0, end);
+            let at = pos2(x, y - g.size().y / 2.0).round();
+            ui.painter().galley(at, g, th.text);
+            end = x0.round() - 2.0;
+        }
         let (x, y, w) = cell(ui, r.min.x, end);
-        let label = self.origin(t, id).map_or_else(|| shorten(ui, &t.label(id), font(13.0), w), |o| format!("Im Papierkorb: {}", o.0));
-        left(ui, x, y, &label, font(13.0), th.text, w);
+        left(ui, x, y, &shorten(ui, &label, font(13.0), w), font(13.0), th.text, w);
     }
 
     /// Solange es noch nichts zu sehen gibt: die Uhr läuft.
@@ -3070,6 +3084,26 @@ mod tests {
         assert!(s.app.quiet.is_none() && s.app.run.is_some());
         s.settle();
         assert!(s.app.version == version + 1 && s.app.data.as_ref().unwrap().tree.name(stay) == "ton.mp3");
+    }
+
+    /// Unten steht, was ein Fund ist, auch für alles, was darin liegt.
+    #[test]
+    fn was_ist_das() {
+        let mut s = Stage::set("was", |d| {
+            std::fs::create_dir_all(d.join("rust/target/tief")).unwrap();
+            std::fs::create_dir_all(d.join("docker/overlay2/a1")).unwrap();
+            for (f, n) in [("rust/Cargo.toml", 1), ("rust/target/CACHEDIR.TAG", 1), ("rust/target/tief/x.rlib", 2 << 20), ("docker/overlay2/a1/schicht", 9000)] {
+                std::fs::write(d.join(f), vec![1u8; n]).unwrap();
+            }
+        });
+        let d = s.app.data.clone().unwrap();
+        for (name, group) in [("target", true), ("x.rlib", true), ("rust", false), ("film.mp4", false)] {
+            assert_eq!(s.app.tidy.group(&d.tree, s.id(name)), group.then_some("Bauergebnisse in Projekten"), "{name}");
+        }
+        let about = |name: &str| wiz::known::about(&d.tree, s.id(name));
+        assert!(about("overlay2").unwrap().starts_with("Images und Container"));
+        assert!(about("schicht").unwrap().starts_with("overlay2: Images"));
+        assert_eq!((about("docker"), about("film.mp4")), (None, None));
     }
 
     /// Stürzt der Scan ab, bleibt der alte Stand stehen, und es geht weiter.

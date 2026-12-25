@@ -1,0 +1,69 @@
+//! Was ist das? Kurze Erklärungen zu Dateien und Ordnern, die groß sind und nach nichts aussehen.
+use crate::Tree;
+use std::path::Component;
+
+/// Mit `/` vorn ab der Wurzel des Laufwerks, sonst überall. `*` steht für jeden Namen, `|` trennt
+/// mehrere. `true` = gilt auch für alles, was darin liegt.
+const KNOWN: &[(&str, bool, &str)] = &[
+    ("/pagefile.sys", false, "Auslagerungsdatei von Windows. Einstellbar unter „Virtueller Arbeitsspeicher“"),
+    ("/swapfile.sys", false, "Auslagerungsdatei für Apps aus dem Store"),
+    ("/hiberfil.sys", false, "Für Ruhezustand und Schnellstart. Weg geht sie nur mit „powercfg /h off“ als Admin"),
+    ("/$MFT|$MFTMirr|$LogFile|$Bitmap|$Boot|$Secure|$UpCase|$AttrDef|$Volume|$BadClus|$Extend", true, "Gehört zum Dateisystem selbst"),
+    ("/System Volume Information", true, "Wiederherstellungspunkte von Windows. Einstellbar unter „Computerschutz“"),
+    ("/Windows/WinSxS", true, "Vorrat für Updates und Reparaturen. Nie von Hand löschen"),
+    ("/Windows/Installer", true, "Gebraucht, um Programme zu reparieren und zu entfernen. Nie von Hand löschen"),
+    ("/Windows/System32/DriverStore", true, "Vorrat an Treibern. Nie von Hand löschen"),
+    ("/Windows/servicing", true, "Gebraucht für Updates von Windows. Nie von Hand löschen"),
+    ("/ProgramData/Package Cache", true, "Gebraucht, um Programme zu reparieren und zu entfernen. Nie von Hand löschen"),
+    ("/ProgramData", false, "Gemeinsame Daten von Programmen"),
+    ("/Recovery", false, "Gebraucht, um Windows wiederherzustellen"),
+    ("/Users/*/AppData", false, "Daten und Einstellungen von Programmen"),
+    ("/Users/*/AppData/Local/Packages", false, "Daten von Apps aus dem Store"),
+    ("/Users/*/AppData/Local/Temp", false, "Temporäre Dateien von Programmen. Was alt ist, zeigt „Aufräumen“"),
+    ("MobileSync/Backup", true, "Sicherungen von iPhone und iPad"),
+    ("ext4.vhdx", false, "Festplatte eines Linux in Windows (WSL). Sie wächst mit, wird aber nicht von selbst kleiner"),
+    ("docker_data.vhdx", false, "Festplatte von Docker. Sie wächst mit, wird aber nicht von selbst kleiner"),
+    ("/swapfile|swap.img", false, "Auslagerungsdatei von Linux"),
+    ("/var/log/journal", true, "Protokolle des Systems. Kleiner mit „journalctl --vacuum-size=200M“"),
+    ("docker|@docker/overlay2", true, "Images und Container von Docker. Nie von Hand löschen, das macht „docker system prune“"),
+    ("docker|@docker/volumes", true, "Daten der Container von Docker. Nicht löschen"),
+];
+
+/// Ein Satz dazu, was dieser Eintrag ist, oder der bekannte Ordner, in dem er liegt.
+pub fn about(t: &Tree, mut i: u32) -> Option<String> {
+    let mut way: Vec<&str> = Vec::new();
+    while i != t.root && way.len() < 4096 {
+        way.push(t.name(i));
+        i = t.nodes[i as usize].parent;
+    }
+    // auf Servern steht vorn der Name des Servers, danach kommt der Pfad
+    let top = t.root_path.to_str()?;
+    let top = if t.is_remote() { top.split_once(':')?.1 } else { top };
+    way.extend(std::path::Path::new(top).components().rev().filter_map(|c| if let Component::Normal(n) = c { n.to_str() } else { None }));
+    way.reverse();
+    (1..=way.len()).rev().find_map(|end| {
+        let itself = end == way.len();
+        let (_, _, text) = KNOWN.iter().find(|(place, deep, _)| (*deep || itself) && at(place, &way[..end]))?;
+        Some(if itself { text.to_string() } else { format!("{}: {text}", way[end - 1]) })
+    })
+}
+
+fn at(place: &str, way: &[&str]) -> bool {
+    let (place, whole) = place.strip_prefix('/').map_or((place, false), |p| (p, true));
+    let steps = place.split('/').count();
+    let fits = |want: &str, name: &str| want == "*" || want.split('|').any(|w| w.eq_ignore_ascii_case(name));
+    way.len() >= steps && (!whole || way.len() == steps) && place.split('/').zip(&way[way.len() - steps..]).all(|(want, name)| fits(want, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::at;
+
+    #[test]
+    fn orte() {
+        assert!(at("/pagefile.sys", &["PageFile.sys"]) && !at("/pagefile.sys", &["alt", "pagefile.sys"]) && !at("/pagefile.sys", &[]));
+        assert!(at("ext4.vhdx", &["a", "b", "ext4.vhdx"]) && at("ext4.vhdx", &["ext4.vhdx"]));
+        assert!(at("docker|@docker/overlay2", &["volume1", "@docker", "overlay2"]) && !at("docker|@docker/overlay2", &["overlay2"]));
+        assert!(at("/Users/*/AppData", &["Users", "ich", "AppData"]) && !at("/Users/*/AppData", &["Users", "AppData"]));
+    }
+}
