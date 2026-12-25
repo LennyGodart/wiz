@@ -526,6 +526,8 @@ struct App {
     data: Option<Arc<Data>>,
     /// belegter Platz beim vorigen Scan desselben Ziels
     before: Option<u64>,
+    /// je Laufwerk: so viel war frei, als dieses Fenster es zum ersten Mal gelesen hat
+    first: HashMap<String, u64>,
     /// der letzte Scan wurde von Hand gestoppt
     halted: bool,
     /// Fenster ist minimiert, der Arbeitsspeicher ist abgegeben
@@ -814,6 +816,7 @@ impl App {
             run: Some(run),
             data: None,
             before: None,
+            first: HashMap::new(),
             halted: false,
             #[cfg(windows)]
             resting: false,
@@ -1047,6 +1050,9 @@ impl App {
         // Kleinkram soll nicht verdrängen, was sich vorher getan hat
         if !quiet || before.is_some_and(|b| b.abs_diff(t.alloc(t.root)) >= 1 << 20) {
             self.before = before.filter(|_| t.missing == 0);
+        }
+        if let Some(x) = &d.drive {
+            self.first.entry(x.root.clone()).or_insert(x.free);
         }
         let same = |i: u32| places.get(&i).is_some_and(|(dir, path)| t.exists(i) && t.is_dir(i) == *dir && t.label(i) == *path);
         // Nach dem Pfad suchen dauert. Tausende Einträge auf einmal hat nur „alles auswählen“
@@ -1765,7 +1771,14 @@ impl App {
             Some(x) => format!("Laufwerk {}", x.root.trim_end_matches('\\')),
             None => d.path.clone(),
         };
-        let free = drive.map_or(0.0, |dr| right(ui, head.max.x, y, &format!("{} frei von {}", bytes(dr.free), bytes(dr.total)), font(13.0), th.soft));
+        let free = drive.map_or(0.0, |dr| {
+            let mut s = format!("{} frei von {}", bytes(dr.free), bytes(dr.total));
+            let first = self.first.get(&dr.root).copied().unwrap_or(dr.free);
+            if dr.free.abs_diff(first) >= 100 << 20 && w > 700.0 {
+                s += &format!(", {} {} als beim Start", bytes(dr.free.abs_diff(first)), if dr.free > first { "mehr" } else { "weniger" });
+            }
+            right(ui, head.max.x, y, &s, font(13.0), th.soft)
+        });
         let what = if t.metric == Metric::Alloc { "belegt" } else { "Dateigröße" };
         let x = head.min.x + left(ui, head.min.x, y, &name, strong(13.0), th.text, w - free - 190.0) + 16.0;
         left(ui, x, y, &format!("{} {what}", bytes(used)), font(13.0), th.text, 180.0);
@@ -4929,6 +4942,26 @@ mod tests {
         assert!(there("a") != there("b") && !there("c") && !there("d") && there("e"));
         let gone: Vec<String> = ["a", "b", "c", "d"].into_iter().filter(|n| !there(n)).map(path).collect();
         assert_eq!(remove::undo(&gone, since, SystemTime::now()), (3, None));
+    }
+
+    /// Was das Aufräumen insgesamt gebracht hat, steht beim freien Platz.
+    #[test]
+    fn mehr_frei_als_beim_start() {
+        let mut s = Stage::new("frei");
+        let drive = |free: u64| DriveInfo { root: "W:\\".into(), name: "W:".into(), label: String::new(), fs: "NTFS".into(), total: 100 << 30, free: free << 20 };
+        let mut said = |free| {
+            let d = own(&mut s.app.data).unwrap();
+            (d.path, d.drive) = ("W:\\".into(), Some(drive(free)));
+            let news = Arc::try_unwrap(s.app.data.take().unwrap()).ok().unwrap();
+            s.app.arrive(Arrival::Whole(news), false);
+            s.step(vec![]);
+            texts(&s.step(vec![]))
+        };
+        let first = said(40_000);
+        assert!(first.contains(" frei von ") && !first.contains("als beim Start"));
+        assert!(!said(40_050).contains("als beim Start"), "Kleinkram");
+        assert!(said(45_120).contains("5,00 GB mehr als beim Start"));
+        assert!(said(38_976).contains("1,00 GB weniger als beim Start"));
     }
 
     /// Stick abgezogen oder NAS aus: Nichts ist gelöscht, auch wenn es niemand mehr findet.
