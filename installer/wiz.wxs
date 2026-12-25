@@ -6,7 +6,7 @@
     <!-- eine neuere oder gleiche Version ersetzt die alte ohne Nachfrage -->
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="Es ist schon eine neuere Version von wiz installiert." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
-    <!-- Kein Wiederherstellungspunkt für zwei Dateien: Bei vielen Ordnern bremst er den ganzen PC fast eine Minute -->
+    <!-- Kein Wiederherstellungspunkt für zwei Dateien: Er kann den ganzen PC eine halbe Minute lang ausbremsen -->
     <Property Id="MSIFASTINSTALL" Value="1" />
 
     <Icon Id="wiz.ico" SourceFile="assets\wiz.ico" />
