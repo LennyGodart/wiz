@@ -57,8 +57,9 @@ impl Packer {
         let (path, prog) = (d.tree.label(id), Arc::new(Progress::default()));
         let ((tx, rx), p, c) = (channel(), prog.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let stock = Stock::new(&d.tree, id);
+            let mut stock = Stock::new(&d.tree, id);
             drop(d);
+            stock.check(&p);
             let gain = guess(&stock.plain, &p).unwrap_or(0);
             let _ = tx.send((stock, gain));
             c.request_repaint();
@@ -122,7 +123,7 @@ impl Packer {
         let soft = |ui: &mut Ui, s: String| ui.label(egui::RichText::new(s).color(th.soft));
         let body = |ui: &mut Ui| {
             ui.add(egui::Label::new(egui::RichText::new(&q.path).font(strong(13.0))).wrap_mode(egui::TextWrapMode::Wrap));
-            soft(ui, "Windows legt die Dateien kleiner ab und packt sie beim Öffnen von selbst wieder aus. Alles bleibt, wo es ist, und läuft weiter wie vorher.".into());
+            soft(ui, "Windows legt die Dateien kleiner ab und packt sie beim Öffnen von selbst wieder aus. Alles bleibt, wo es ist, und lässt sich jederzeit wieder auspacken.".into());
             let Some((stock, gain)) = &q.found else {
                 ui.label("Wird geschätzt …");
                 return;
@@ -130,7 +131,7 @@ impl Packer {
             let all: u64 = stock.plain.iter().map(|i| i.size).sum();
             if worth(stock, *gain) {
                 ui.label(egui::RichText::new(format!("Spart etwa {} von {}", bytes(*gain), bytes(all))).font(strong(13.0)));
-                soft(ui, "Gut für Spiele und Programme. Was ein Update ändert, ist danach wieder so groß wie vorher.".into());
+                soft(ui, "Gut für Spiele und Programme, auch wenn große Dateien etwas langsamer laden. Was ein Update ändert, ist danach wieder so groß wie vorher.".into());
             } else if !stock.plain.is_empty() || stock.packed.is_empty() {
                 ui.label("Hier bringt es fast nichts. Filme, Bilder und Archive sind schon so klein, wie es geht.");
             }

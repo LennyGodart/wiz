@@ -499,6 +499,15 @@ pub enum Packed {
     Full,
 }
 
+/// Liegt die Datei so da, wie `pack` sie ablegt? Kleiner als ihre Größe sind auch Dateien mit Lücken und solche
+/// mit der alten NTFS-Komprimierung.
+pub fn is_packed(path: &str) -> bool {
+    let Some(h) = open_shared(path, 0, 7, 0) else { return false };
+    // FSCTL_GET_EXTERNAL_BACKING, Anbieter 2 = einzelne Dateien
+    let mut out = [0u64; 4];
+    ioctl(h.0, 0x0009_0310, &[], &mut out).is_ok_and(|n| n >= 8) && out[0] >> 32 == 2
+}
+
 /// Eine Datei gepackt ablegen lassen (FSCTL_SET_EXTERNAL_BACKING), mit `back` wieder normal. Kehrt erst
 /// zurück, wenn sie fertig ist, anhalten lässt sich Windows dabei nicht.
 pub fn pack(path: &str, back: bool) -> Packed {

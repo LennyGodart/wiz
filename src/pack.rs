@@ -5,10 +5,12 @@
 use crate::tree::{CLOUD, LINK};
 use crate::{sys, Progress, Tree};
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
 
 /// In Stücken dieser Größe packt Windows, jedes für sich.
 const CHUNK: usize = 16 << 10;
@@ -79,6 +81,12 @@ impl Stock {
         s
     }
 
+    /// Bei allem, was kleiner ist als seine Größe, Windows fragen, ob es wirklich gepackt ist.
+    pub fn check(&mut self, prog: &Progress) {
+        let maybe = std::mem::take(&mut self.packed);
+        self.packed = maybe.into_par_iter().filter(|i| prog.go_on().is_ok() && sys::is_packed(&i.path)).collect();
+    }
+
     /// So viel sparen die gepackten Dateien schon.
     pub fn saved(&self) -> u64 {
         self.packed.iter().map(|i| i.size - i.alloc).sum()
@@ -135,12 +143,15 @@ fn worth(i: &Item) -> bool {
 pub fn run(items: &[Item], back: bool, prog: &Progress) -> Result<Report, String> {
     prog.total.store(items.iter().map(|i| i.size).sum::<u64>().max(1), Relaxed);
     let (room, files, busy, full) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    // dieselbe Datei unter einem zweiten Namen nicht noch einmal
+    let seen = Mutex::new(HashSet::new());
+    let again = |path: &str| sys::file_id(path).is_some_and(|id| !seen.lock().unwrap().insert(id));
     pool(items)?.install(|| {
         items.par_iter().with_max_len(1).for_each(|i| {
             if prog.go_on().is_err() || full.load(Relaxed) > 0 {
                 return;
             }
-            if back || worth(i) {
+            if (back || worth(i)) && !again(&i.path) {
                 match sys::pack(&i.path, back) {
                     sys::Packed::Done(now) => {
                         room.fetch_add(now.abs_diff(i.alloc), Relaxed);
@@ -197,7 +208,8 @@ mod tests {
         assert_eq!(before - t.alloc(t.root), r.room);
         let size = text.len() as u64;
         assert!(r.room > size && r.room < 2 * size && guess > r.room && guess < 3 * size, "{guess} {r:?}");
-        let s = Stock::new(&t, t.root);
+        let mut s = Stock::new(&t, t.root);
+        s.check(&prog);
         assert_eq!((s.packed.len(), s.plain.len()), (2, 2));
         assert!(std::fs::read(d.join("a.txt")).unwrap() == text && std::fs::read(d.join("film.mp4")).unwrap() == noise);
         // schon gepackt: noch einmal ändert nichts, zurück geht es auch
@@ -211,6 +223,51 @@ mod tests {
         prog.stop.store(true, Relaxed);
         assert_eq!(run(&s.plain, false, &prog).unwrap(), Report::default());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Zwei Namen für dieselbe Datei, und eine, die Windows schon auf die alte Art komprimiert.
+    #[test]
+    fn sonderfaelle() {
+        let d = std::env::temp_dir().join(format!("wiz-sonder-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let text = "immer dasselbe ".repeat(100_000);
+        for n in ["eins.txt", "alt.txt"] {
+            std::fs::write(d.join(n), &text).unwrap();
+        }
+        std::fs::hard_link(d.join("eins.txt"), d.join("zwei.txt")).unwrap();
+        assert!(std::process::Command::new("compact").args(["/c", "/q"]).arg(d.join("alt.txt")).output().unwrap().status.success());
+        let look = || {
+            let t = crate::scan(&d.to_string_lossy(), &Progress::default()).unwrap();
+            let mut s = Stock::new(&t, t.root);
+            s.check(&Progress::default());
+            s
+        };
+        let s = look();
+        assert!(s.packed.is_empty() && s.plain.iter().all(|i| !i.path.ends_with("alt.txt")), "{:?}", s.packed);
+        let r = run(&s.plain, false, &Progress::default()).unwrap();
+        assert_eq!((r.files, r.busy), (1, 0));
+        assert!(r.room < text.len() as u64 + 4096, "zählt nur einmal: {r:?}");
+        let r = run(&look().packed, true, &Progress::default()).unwrap();
+        assert_eq!((r.files, r.busy), (1, 0));
+        assert_eq!(std::fs::read(d.join("zwei.txt")).unwrap(), text.as_bytes());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Schätzung gegen Wirklichkeit: `WIZ_PACK=<Kopie eines Ordners> cargo test --release -- --ignored schaetzung --nocapture`
+    #[test]
+    #[ignore]
+    fn schaetzung() {
+        let dir = std::env::var("WIZ_PACK").unwrap();
+        let t = crate::scan(&dir, &Progress::default()).unwrap();
+        let (s, at) = (Stock::new(&t, t.root), std::time::Instant::now());
+        let g = guess(&s.plain, &Progress::default()).unwrap();
+        println!("geschätzt {:.2} GB in {:?}", g as f64 / 1e9, at.elapsed());
+        let at = std::time::Instant::now();
+        let r = run(&s.plain, false, &Progress::default()).unwrap();
+        println!("wirklich  {:.2} GB von {:.2} GB in {:?}, {r:?}", r.room as f64 / 1e9, t.alloc(t.root) as f64 / 1e9, at.elapsed());
+        let at = std::time::Instant::now();
+        let s = Stock::new(&crate::scan(&dir, &Progress::default()).unwrap(), 0);
+        println!("zurück {:?} in {:?}", run(&s.packed, true, &Progress::default()).unwrap(), at.elapsed());
     }
 
     #[test]
