@@ -338,6 +338,7 @@ impl Ask {
 struct Target {
     path: String,
     files: u64,
+    /// der größere Wert von Belegt und Dateigröße: So rechnet der Papierkorb
     size: u64,
     /// nur den Inhalt, der Ordner bleibt
     inside: bool,
@@ -1293,7 +1294,7 @@ impl App {
                     list.push(Target {
                         path: t.label(i),
                         files: t.dir(i).map_or(1, |x| x.files as u64),
-                        size: t.alloc(i),
+                        size: t.alloc(i).max(t.size(i)),
                         inside: tidy && self.tidy.inside(i),
                         twin: twin.map(|(size, me, keep)| (size, me.mtime, t.label(keep.id), keep.mtime)),
                         note: clean::note(t, i),
@@ -2562,7 +2563,7 @@ impl App {
             }
             ui.label(egui::RichText::new(text).color(th.soft));
         };
-        let close = dialog(ctx, &th, if names.is_empty() { "Nicht alles ließ sich löschen" } else { "Datei ist noch geöffnet" }, body, |ui, _| {
+        let close = dialog(ctx, &th, if s.trouble.no_bin() { "Nichts gelöscht" } else if names.is_empty() { "Nicht alles ließ sich löschen" } else { "Datei ist noch geöffnet" }, body, |ui, _| {
             if let Some(id) = only {
                 if (Button { text: "Endgültig löschen …", ..Default::default() }).show(ui, &th).clicked() {
                     acts.push(Ask::one(id, true));
