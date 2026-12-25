@@ -1,5 +1,6 @@
 //! wiz: zeigt, was auf der Platte Platz braucht. Schnell.
 pub mod clean;
+pub mod games;
 #[cfg(windows)]
 pub mod disk;
 #[cfg(windows)]
@@ -19,7 +20,6 @@ pub mod relocate;
 pub mod remote;
 pub mod remove;
 pub mod search;
-pub mod steam;
 #[cfg_attr(windows, path = "windows/sys.rs")]
 #[cfg_attr(not(windows), path = "linux/sys.rs")]
 pub mod sys;

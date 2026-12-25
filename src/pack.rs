@@ -14,13 +14,6 @@ use std::sync::Mutex;
 
 /// In Stücken dieser Größe packt Windows, jedes für sich.
 const CHUNK: usize = 16 << 10;
-/// Ordner, in denen jedes Spiel seinen eigenen Ordner hat. Sagt der Name allein zu wenig, dahinter der Ordner darüber.
-const SHELVES: [(&str, &str); 9] = [
-    ("common", "steamapps"), ("Epic Games", ""), ("XboxGames", ""), ("Riot Games", ""), ("EA Games", ""), ("GOG Games", ""), ("Games", "GOG Galaxy"),
-    ("games", "Ubisoft Game Launcher"), ("Roberts Space Industries", ""),
-];
-/// Liegt neben den Spielen, ist aber keins.
-const TOOLS: [&str; 4] = ["Launcher", "DirectXRedist", "Riot Client", "Steamworks Shared"];
 /// Kleinere Dateien packt Windows nicht.
 const LEAST: u64 = 4096;
 /// Die werden ständig beschrieben, gepackt blieben sie nicht lange.
@@ -66,18 +59,6 @@ pub fn able(t: &Tree, id: u32) -> bool {
 /// Lohnt es sich, hier überhaupt zu schätzen? Nur, wenn noch kaum etwas gepackt ist.
 pub fn loose(t: &Tree, id: u32) -> bool {
     t.alloc(id) >= t.size(id) / 20 * 19 && able(t, id)
-}
-
-/// Spiele ab dieser Größe, größte zuerst.
-pub fn games(t: &Tree, least: u64) -> Vec<u32> {
-    let end = |p: Option<&Path>| p.and_then(|p| p.file_name()?.to_str().map(str::to_owned)).unwrap_or_default();
-    let name = |i: u32| if i == t.root { end(Some(&t.root_path)) } else { t.name(i).to_owned() };
-    let above = |i: u32| if i == t.root { end(t.root_path.parent()) } else { name(t.nodes[i as usize].parent) };
-    let shelf = |i: u32| SHELVES.iter().any(|s| s.0.eq_ignore_ascii_case(&name(i)) && (s.1.is_empty() || s.1.eq_ignore_ascii_case(&above(i))));
-    let shelves: Vec<u32> = t.known.par_iter().with_min_len(4096).copied().filter(|&i| t.dir(i).is_some() && shelf(i)).collect();
-    let mut v: Vec<u32> = shelves.iter().flat_map(|&i| t.kids(i)).copied().filter(|&i| t.is_dir(i) && !TOOLS.iter().any(|n| n.eq_ignore_ascii_case(t.name(i))) && t.nodes[i as usize].tag & (LINK | CLOUD) == 0 && t.alloc(i) >= least).collect();
-    v.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
-    v
 }
 
 impl Stock {

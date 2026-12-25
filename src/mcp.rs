@@ -22,7 +22,7 @@ const SCAN: &str = "Scan a folder, a whole drive or a server and report what tak
 const SERVERS: &str = " Servers are measured through the wiz plugin in Shellport, with sudo, so it sees everything; unless the person allowed it for good, Shellport asks them first, which can take a while. Other drives mounted below the path are listed but not counted; scan them on their own. File types are not listed for servers.";
 const LOCAL: &str = " Stays on the file system of the given folder; folders the current user may not read are counted as unreadable.";
 const FIND: &str = "Find files or folders below a path by name, size and age, biggest first, with the number and total size of all matches. Read-only. Good for questions like 'which videos over 1 GB', 'what has not been touched for a year' or 'how much do all node_modules folders take' (kind 'folder'; a match inside another match is not counted twice). Uses the kept scan if the path lies in it, otherwise scans first. On servers only the biggest files are known by name, small ones are missing here.";
-const TIDY: &str = "List what usually can go on this computer, grouped and biggest first: recycle bin, old temporary files, caches of browsers, programs and package managers, build output and node_modules of projects, crash dumps, old installers. Says for each group what happens afterwards. Read-only: deletes nothing. Show the person the list and let them decide before you delete anything.";
+const TIDY: &str = "List what usually can go on this computer, grouped and biggest first: recycle bin, old temporary files, caches of browsers, programs and package managers, build output and node_modules of projects, crash dumps, old installers. Says for each group what happens afterwards. Also lists installed games of 1 GB and more, for Steam with the day they were last played; those are uninstalled in their launcher, never by deleting the folder. Read-only: deletes nothing. Show the person the list and let them decide before you delete anything.";
 const TWINS: &str = "Find files of 1 MB and more with exactly the same content, compared byte by byte, sorted by wasted space. Folders of installed programs, games and Windows are left out, files that are only in the cloud are not touched. Read-only. Has to read the candidates from the disk, so a whole drive can take minutes. Copies inside projects or game folders are often there on purpose: ask before you delete one, and always keep one copy.";
 const DRIVES: &str = "List the drives of this computer with file system, free and total space. Reads no files, answers at once. Servers are not included.";
 
@@ -224,6 +224,7 @@ impl Server {
                 let _ = writeln!(out, "              … {} weitere", ids.len() - most);
             }
         }
+        out += &wiz::games::list(t, id, wiz::games::LEAST, most);
         Ok(if out.is_empty() { "Nichts gefunden, was sich üblicherweise löschen lässt\n".into() } else { out } + &seen.age())
     }
 

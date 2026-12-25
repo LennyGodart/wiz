@@ -33,6 +33,10 @@ fn tidy(path: &str, most: usize) -> Result<(), String> {
         }
     }
     println!("{:>10}  zusammen", human(groups.iter().map(|g| g.sum).sum()));
+    let games = wiz::games::list(&t, t.root, wiz::games::LEAST, most);
+    if !games.is_empty() {
+        print!("\n{games}");
+    }
     Ok(())
 }
 

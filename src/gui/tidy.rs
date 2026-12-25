@@ -3,15 +3,15 @@
 use super::*;
 use parts::{tick, Tick};
 use wiz::clean::{Group, How};
-use wiz::pack::{games, guess, loose, Stock};
-use wiz::steam;
+use wiz::games::{self, Libraries, Steam};
+use wiz::pack::{guess, loose, Stock};
 use wiz::twins::{self, Found, Search, Twin};
 
 const TALL: f32 = 38.0;
 const TWINS: &str = "Doppelte Dateien";
 const GAMES: &str = "Spiele";
 /// So groß muss ein Spiel sein. Zum Packen vorgeschlagen wird, was genauso viel spart, dazu mindestens ein Zwanzigstel.
-const GAME: u64 = if cfg!(test) { 1 << 20 } else { 1 << 30 };
+const GAME: u64 = if cfg!(test) { 1 << 20 } else { games::LEAST };
 
 /// Was aufgeklappt ist; Gruppen am Namen, gleiche Dateien an der ersten.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,14 +48,7 @@ enum Do {
 struct Game {
     id: u32,
     gain: u64,
-    steam: Option<steam::Game>,
-}
-
-impl Game {
-    /// Seit wann es niemand gestartet hat, soweit bekannt.
-    fn idle(&self) -> u32 {
-        self.steam.as_ref().map_or(0, |s| if s.played > 0 { s.played } else { s.since })
-    }
+    steam: Option<Steam>,
 }
 
 #[derive(Default)]
@@ -67,7 +60,7 @@ pub struct Tidy {
     games: Option<Vec<Game>>,
     tasting: Option<(Arc<Progress>, Receiver<Vec<(Game, String, u64)>>)>,
     /// Rückfrage: dieses Spiel deinstallieren? Dazu, was es belegt.
-    leave: Option<(steam::Game, u64)>,
+    leave: Option<(Steam, u64)>,
     /// schon geschätzt: Pfad -> (belegt, gespart)
     tasted: HashMap<String, (u64, u64)>,
     open: HashSet<Fold>,
@@ -139,7 +132,7 @@ impl Tidy {
                     all.push(Game { gain, ..g });
                 }
                 // die Reihenfolge nach Größe bleibt, wo nichts bekannt ist
-                all.sort_by_key(|g| if g.idle() > 0 { g.idle() } else { u32::MAX });
+                all.sort_by_key(|g| games::order(g.steam.as_ref()));
                 self.games = Some(all);
             }
             return;
@@ -156,16 +149,9 @@ impl Tidy {
                 let gain = known.get(&path).filter(|k| k.0 == used).map(|k| k.1);
                 (id, path, used, gain.ok_or_else(|| if loose(t, id) { Stock::new(t, id) } else { Stock::default() }))
             };
-            let all: Vec<_> = games(t, GAME).into_iter().map(look).collect();
+            let all: Vec<_> = games::folders(t, GAME).into_iter().map(look).collect();
             drop(d); // solange ihn jemand hält, wartet das Eintragen von Änderungen
-            // je Bibliothek einmal lesen
-            let mut libs: HashMap<std::path::PathBuf, Vec<steam::Game>> = HashMap::new();
-            let mut known = |path: &str| {
-                let p = std::path::Path::new(path);
-                let lib = p.parent().filter(|c| c.file_name().is_some_and(|n| n.eq_ignore_ascii_case("common")))?.parent()?;
-                let all = libs.entry(lib.into()).or_insert_with(|| steam::games(lib));
-                all.iter().find(|g| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(&g.dir))).cloned()
-            };
+            let mut libs = Libraries::default();
             let taste = |(id, path, used, gain): (u32, String, u64, Result<u64, Stock>)| {
                 let gain = match gain {
                     Ok(g) => g,
@@ -173,7 +159,7 @@ impl Tidy {
                     Err(s) if s.direct => 0,
                     Err(s) => guess(&s.plain, 150, &p).ok()?,
                 };
-                Some((Game { id, gain, steam: known(&path) }, path, used))
+                Some((Game { id, gain, steam: libs.find(&path) }, path, used))
             };
             let _ = tx.send(all.into_iter().map_while(taste).collect());
             ctx.request_repaint();
@@ -475,17 +461,12 @@ impl App {
                 let side = if all.len() == 1 { "1 Spiel".to_owned() } else { format!("{} Spiele", all.len()) };
                 let gain: u64 = all.iter().map(|g| g.gain).sum();
                 let pack = if gain > 0 { format!(". Packen spart etwa {} und löscht nichts", bytes(gain)) } else { String::new() };
-                let below = format!("Am längsten nicht gespielt zuerst{pack}");
+                let below = format!("{}{pack}", games::HINT);
                 View { key: key.with(GAMES), level: 0.0, name: GAMES.into(), below, size: Some(all.iter().map(|g| t.alloc(g.id)).sum()), side, tick: None, fold: Some(Fold::Group(GAMES)), id: None }
             }
             Line::Game(i) => {
                 let g = &y.games.as_ref().unwrap()[i];
-                let day = |t: u32| sys::fmt_time(t).get(..10).unwrap_or("").to_owned();
-                let below = match &g.steam {
-                    Some(s) if s.played > 0 => format!("Zuletzt gespielt {}", day(s.played)),
-                    Some(s) if s.since > 0 => format!("Seit {} nicht gestartet", day(s.since)),
-                    _ => t.label(t.nodes[g.id as usize].parent),
-                };
+                let below = g.steam.as_ref().map(Steam::last).filter(|l| !l.is_empty()).unwrap_or_else(|| t.label(t.nodes[g.id as usize].parent));
                 let name = g.steam.as_ref().map(|s| s.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| t.name(g.id).into());
                 let side = if g.gain > 0 { format!("Packen spart {}", bytes(g.gain)) } else { String::new() };
                 View { key: key.with(("spiel", g.id)), level: 1.0, name, below, size: Some(t.alloc(g.id)), side, tick: None, fold: None, id: Some(g.id) }
@@ -554,7 +535,7 @@ impl App {
                     match g.steam.clone() {
                         Some(s) => {
                             let name = if s.name.is_empty() { t.name(g.id).into() } else { s.name };
-                            self.tidy.leave = Some((steam::Game { name, ..s }, t.alloc(g.id)));
+                            self.tidy.leave = Some((Steam { name, ..s }, t.alloc(g.id)));
                         }
                         None => sys::open("ms-settings:appsfeatures"),
                     }
