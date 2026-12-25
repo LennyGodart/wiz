@@ -2214,6 +2214,16 @@ impl App {
         if let Some(r) = m.area(h).filter(|_| h != self.root) {
             p.rect_stroke(pts(r), 0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
         }
+        // Was keinen Platz für seinen Namen hat, sagt ihn, sobald die Maus stehen bleibt
+        let name = self.title(t, h);
+        let named = |r: Rect| m.labels.iter().any(|l| l.name == name && r.contains_rect(l.area) && !fit(ui, &name, font(12.0), th.text, pts(l.area).width() - 10.0).elided);
+        if h != self.root && !m.area(h).is_some_and(named) {
+            resp.clone().on_hover_ui_at_pointer(|ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                ui.label(egui::RichText::new(shorten(ui, &name, strong(13.0), 480.0)).font(strong(13.0)));
+                ui.label(format!("{}, geändert {}", bytes(t.weight(h)), sys::fmt_time(t.mtime(h)).get(..10).unwrap_or("nie")));
+            });
+        }
         // Mausrad: hinein in den Ordner unter dem Zeiger, hinaus eine Ebene
         let roll = if resp.hovered() { ui.input(|i| i.smooth_scroll_delta().y) } else { 0.0 };
         self.wheel = if roll == 0.0 || roll.signum() != self.wheel.signum() { roll } else { self.wheel + roll };
@@ -3191,6 +3201,28 @@ mod tests {
         let (old, new) = (list(&s.app.data.as_ref().unwrap().tree), list(&wiz::scan(&path, &Progress::default()).unwrap()));
         let wrong: Vec<_> = old.iter().filter(|x| !new.contains(x)).chain(new.iter().filter(|x| !old.contains(x))).collect();
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Bleibt die Maus auf einer Fläche ohne lesbaren Namen stehen, steht er daneben.
+    #[test]
+    fn name_neben_der_maus() {
+        let mut s = Stage::set("hinweis", |d| {
+            std::fs::write(d.join("gross.mp4"), vec![1; 4 << 20]).unwrap();
+            std::fs::write(d.join("winzig.txt"), vec![1; 40_000]).unwrap();
+        });
+        let mut hint = |name: &str| {
+            let r = s.app.map.as_ref().unwrap().area(s.id(name)).unwrap();
+            let at = s.on_map(name) - vec2(0.0, 8.0 - r.height().min(16.0) / 2.0);
+            s.step(vec![Event::PointerMoved(at)]);
+            for _ in 0..4 {
+                s.time += 0.5;
+                s.step(vec![]);
+            }
+            assert_eq!(s.app.hover, Some(s.id(name)));
+            s.ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|l| l.order == egui::Order::Tooltip))
+        };
+        assert!(hint("winzig.txt"));
+        assert!(!hint("gross.mp4"));
     }
 
     #[cfg(windows)]
