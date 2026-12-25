@@ -18,7 +18,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Alle Tests
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
   test-linux:
     name: Tests (Linux)
@@ -28,7 +28,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Alle Tests
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
       - name: Eingehängte Laufwerke und btrfs wie bei Fedora (braucht root)
         run: |
           sudo apt-get update -q && sudo apt-get install -qy btrfs-progs e2fsprogs
