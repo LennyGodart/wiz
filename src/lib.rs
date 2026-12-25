@@ -1,4 +1,5 @@
 //! wiz: zeigt, was auf der Platte Platz braucht. Schnell.
+pub mod clean;
 #[cfg(windows)]
 pub mod disk;
 #[cfg(windows)]

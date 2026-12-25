@@ -13,6 +13,26 @@ fn run(path: &str, depth: usize, k: usize, nfiles: usize, exts: usize) -> Result
     Ok(out)
 }
 
+/// Bekannte Platzfresser, gelöscht wird nichts.
+fn tidy(path: &str, most: usize) -> Result<(), String> {
+    let t = scan(path, &Progress::default())?;
+    let start = std::time::Instant::now();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
+    let groups = wiz::clean::find(&t, now);
+    wiz::prof("Aufräumen gesucht", start.elapsed());
+    for g in &groups {
+        println!("{:>10}  {}\n            {}", human(g.sum), g.name, g.hint);
+        for &i in g.ids.iter().take(most) {
+            println!("{:>22}  {}", human(t.alloc(i)), t.label(i));
+        }
+        if g.ids.len() > most {
+            println!("{:>22}  … {} weitere", "", g.ids.len() - most);
+        }
+    }
+    println!("{:>10}  zusammen", human(groups.iter().map(|g| g.sum).sum()));
+    Ok(())
+}
+
 /// Mehrere Durchgänge messen, jeder liest alles neu.
 fn bench(path: &str, rounds: usize) -> Result<(), String> {
     let mut t = Vec::new();
@@ -180,6 +200,7 @@ fn relocate(path: &str, dry: bool) -> Result<(), String> {
 const HELP: &str = "wiz [PFAD | SERVER:/PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖSSTE_DATEIEN=20]
   --bench N   N Durchgänge messen
   --endungen N Endungen nach Platzbedarf
+  --aufraeumen  zeigen, was sich meistens löschen lässt
   --pruefen N N zufällige Ordner mit Windows vergleichen
   --rescan N  N Rescans messen und mit einem Vollscan vergleichen (legt kurz Testdateien an)
   --mft-probe C:  nachrechnen, ob sich die Dateiliste des Laufwerks frisch ablegen lässt
@@ -190,6 +211,7 @@ const HELP: &str = "wiz [PFAD | SERVER:/PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDN
 const HELP: &str = "wiz [PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖSSTE_DATEIEN=20]
   --bench N   N Durchgänge messen
   --endungen N Endungen nach Platzbedarf
+  --aufraeumen  zeigen, was sich meistens löschen lässt
   --mcp       MCP-Server über stdin/stdout";
 
 // Dateiliste und Änderungsjournal gibt es nur bei NTFS unter Windows
@@ -210,7 +232,7 @@ fn main() {
     init_pool();
     let mut path = String::from(".");
     let (mut depth, mut k, mut nfiles, mut rounds, mut probes, mut exts) = (2usize, 15usize, 20usize, 0usize, 0usize, 0usize);
-    let (mut again, mut moving) = (0usize, None);
+    let (mut again, mut moving, mut tidying) = (0usize, None, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut num = |flag: &str| -> usize {
@@ -229,6 +251,7 @@ fn main() {
             "--rescan" => again = num("--rescan"),
             "--mft-neu" => moving = Some(false),
             "--mft-probe" => moving = Some(true),
+            "--aufraeumen" => tidying = true,
             "--mcp" => return mcp::serve(),
             // nur für das Auto-Update, siehe src/install.rs
             #[cfg(windows)]
@@ -270,7 +293,7 @@ fn main() {
             _ => path = a,
         }
     }
-    let res = if let Some(dry) = moving { relocate(&path, dry) } else if again > 0 { rescans(&path, again) } else if probes > 0 { check(&path, probes) } else if rounds > 0 { bench(&path, rounds) } else { run(&path, depth, k, nfiles, exts).map(|t| print!("{t}")) };
+    let res = if tidying { tidy(&path, k) } else if let Some(dry) = moving { relocate(&path, dry) } else if again > 0 { rescans(&path, again) } else if probes > 0 { check(&path, probes) } else if rounds > 0 { bench(&path, rounds) } else { run(&path, depth, k, nfiles, exts).map(|t| print!("{t}")) };
     if let Err(e) = res {
         eprintln!("{e}");
         std::process::exit(1);

@@ -1,0 +1,337 @@
+//! Bekannte Platzfresser: was sich von selbst wieder anlegt oder niemand mehr braucht. Gelesen wird
+//! nur der fertige Baum, gelöscht wird hier nichts.
+use crate::Tree;
+use rayon::prelude::*;
+use std::collections::HashSet;
+use std::path::Component;
+
+/// Wie sich eine Gruppe entfernen lässt.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum How {
+    /// wie jede andere Datei
+    Delete,
+    /// Papierkorb leeren
+    EmptyBin,
+    /// geschützt, das kann nur die Speicherbereinigung von Windows
+    Windows,
+}
+
+pub struct Group {
+    pub name: &'static str,
+    /// was es ist und was nach dem Löschen passiert
+    pub hint: &'static str,
+    pub how: How,
+    /// größte zuerst
+    pub ids: Vec<u32>,
+    pub sum: u64,
+}
+
+/// Kleineres lohnt keine eigene Zeile.
+const LEAST: u64 = 1 << 20;
+const DAY: u32 = 86_400;
+
+/// Feste Orte ab der Wurzel des Laufwerks. `*` steht für jeden Namen, `|` trennt mehrere.
+struct Places {
+    name: &'static str,
+    hint: &'static str,
+    how: How,
+    /// so viele Tage nicht verändert
+    age: u32,
+    /// nur mit diesen Endungen
+    ext: &'static [&'static str],
+    at: &'static [&'static str],
+}
+
+const CACHE: (&str, &str) = ("Zwischenspeicher von Programmen", "Browser und Programme legen ihn von selbst neu an. Vorher schließen, sonst ist er in Benutzung");
+const PACKAGES: (&str, &str) = ("Paketspeicher für Entwickler", "npm, pip, Cargo und andere laden beim nächsten Bau wieder aus dem Internet");
+const DUMPS: (&str, &str) = ("Absturzberichte", "Hilft nur, solange jemand den Absturz untersucht");
+const BIN: (&str, &str) = ("Papierkorb", "Gelöschtes, das noch Platz belegt. Geleert ist es endgültig weg");
+
+#[cfg(windows)]
+const PLACES: &[Places] = &[
+    Places { name: BIN.0, hint: BIN.1, how: How::EmptyBin, age: 0, ext: &[], at: &["$Recycle.Bin"] },
+    Places {
+        name: "Temporäre Dateien",
+        hint: "Reste von Programmen, seit mindestens einer Woche nicht verändert",
+        how: How::Delete,
+        age: 7,
+        ext: &[],
+        at: &["Users/*/AppData/Local/Temp/*", "Windows/Temp/*"],
+    },
+    Places {
+        name: CACHE.0,
+        hint: CACHE.1,
+        how: How::Delete,
+        age: 0,
+        ext: &[],
+        at: &[
+            "Users/*/AppData/Local/*/*/User Data/*/Cache|Code Cache|GPUCache|DawnGraphiteCache|DawnWebGPUCache",
+            "Users/*/AppData/Local/*/*/User Data/GrShaderCache|GraphiteDawnCache|ShaderCache",
+            "Users/*/AppData/Local/Mozilla/Firefox/Profiles/*/cache2",
+            "Users/*/AppData/Local/Microsoft/Windows/INetCache",
+            "Users/*/AppData/Roaming/*/Code Cache|GPUCache|CachedData|CachedExtensionVSIXs",
+        ],
+    },
+    Places {
+        name: "Zwischenspeicher der Grafikkarte",
+        hint: "Entsteht beim Spielen neu. Der nächste Start eines Spiels dauert einmal länger",
+        how: How::Delete,
+        age: 0,
+        ext: &[],
+        at: &[
+            "Users/*/AppData/Local/D3DSCache",
+            "Users/*/AppData/Local/NVIDIA/DXCache|GLCache",
+            "Users/*/AppData/LocalLow/NVIDIA/PerDriverVersion/DXCache",
+            "Users/*/AppData/Local/AMD/DxCache|DxcCache|Dx9Cache|VkCache|GLCache",
+            "ProgramData/NVIDIA Corporation/NV_Cache",
+        ],
+    },
+    Places {
+        name: PACKAGES.0,
+        hint: PACKAGES.1,
+        how: How::Delete,
+        age: 0,
+        ext: &[],
+        at: &[
+            "Users/*/AppData/Local/npm-cache|pnpm-cache|go-build",
+            "Users/*/AppData/Local/pip|Yarn|uv/Cache",
+            "Users/*/AppData/Local/NuGet/v3-cache|plugins-cache",
+            "Users/*/AppData/Local/Composer",
+            "Users/*/AppData/Local/UnrealEngine/Common/DerivedDataCache",
+            "Users/*/.nuget/packages",
+            "Users/*/.gradle/caches",
+            "Users/*/.cargo/registry/cache|src",
+        ],
+    },
+    Places {
+        name: DUMPS.0,
+        hint: DUMPS.1,
+        how: How::Delete,
+        age: 0,
+        ext: &[],
+        at: &[
+            "Users/*/AppData/Local/CrashDumps",
+            "Users/*/AppData/Local/Microsoft/Windows/WER/*",
+            "ProgramData/Microsoft/Windows/WER/*",
+            "Windows/MEMORY.DMP|Minidump|LiveKernelReports",
+        ],
+    },
+    Places {
+        name: "Alte Installationsdateien",
+        hint: "Programme und Installer im Ordner Downloads, älter als einen Monat. Vorher durchsehen, sie kommen nicht von selbst zurück",
+        how: How::Delete,
+        age: 30,
+        ext: &["exe", "msi", "msix", "msixbundle", "appx"],
+        at: &["Users/*/Downloads/*"],
+    },
+    Places {
+        name: "Reste von Windows-Updates",
+        hint: "Die vorige Windows-Version und alte Updates entfernt nur die Speicherbereinigung von Windows",
+        how: How::Windows,
+        age: 0,
+        ext: &[],
+        at: &["Windows.old|$WINDOWS.~BT|$Windows.~WS", "Windows/SoftwareDistribution/Download"],
+    },
+];
+
+#[cfg(not(windows))]
+const PLACES: &[Places] = &[
+    Places { name: BIN.0, hint: BIN.1, how: How::EmptyBin, age: 0, ext: &[], at: &["home/*/.local/share/Trash", "root/.local/share/Trash"] },
+    Places {
+        name: PACKAGES.0,
+        hint: PACKAGES.1,
+        how: How::Delete,
+        age: 0,
+        ext: &[],
+        at: &["home/*/.cache/pip|go-build|yarn|uv|pnpm", "home/*/.npm/_cacache", "home/*/.nuget/packages", "home/*/.gradle/caches", "home/*/.cargo/registry/cache|src", "var/cache/apt|dnf|libdnf5|pacman|zypp"],
+    },
+    Places { name: CACHE.0, hint: CACHE.1, how: How::Delete, age: 0, ext: &[], at: &["home/*/.cache/*", "root/.cache/*"] },
+    Places { name: DUMPS.0, hint: DUMPS.1, how: How::Delete, age: 0, ext: &[], at: &["var/crash/*", "var/lib/systemd/coredump/*"] },
+];
+
+fn same(a: &str, b: &str) -> bool {
+    if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+/// Knoten an einem festen Ort, auch wenn nur ein Teil des Laufwerks gescannt wurde.
+fn locate(t: &Tree, place: &str) -> Vec<u32> {
+    let above: Vec<_> = t.root_path.components().filter_map(|c| if let Component::Normal(n) = c { n.to_str() } else { None }).collect();
+    let fits = |want: &str, name: &str| want == "*" || want.split('|').any(|w| same(w, name));
+    let mut steps = place.split('/');
+    if !above.iter().all(|name| steps.next().is_some_and(|s| fits(s, name))) {
+        return vec![];
+    }
+    let mut now = vec![t.root];
+    for step in steps {
+        now = now.into_iter().flat_map(|d| t.kids(d)).copied().filter(|&k| fits(step, t.name(k))).collect();
+    }
+    now.retain(|&i| i != t.root);
+    now
+}
+
+/// Gibt es in diesem Ordner etwas, dessen Name passt?
+fn has(t: &Tree, dir: u32, test: impl Fn(&str) -> bool) -> bool {
+    t.kids(dir).iter().any(|&k| test(t.name(k)))
+}
+
+/// Hier liegen Programme, keine eigenen Projekte.
+const FOREIGN: [&str; 7] = ["AppData", "Program Files", "Program Files (x86)", "ProgramData", "Windows", "$Recycle.Bin", "WindowsApps"];
+
+fn foreign(t: &Tree, mut i: u32) -> bool {
+    if t.root_path.components().any(|c| c.as_os_str().to_str().is_some_and(|n| FOREIGN.iter().any(|f| same(f, n)))) {
+        return true;
+    }
+    while i != t.root {
+        let name = t.name(i);
+        // versteckte Ordner wie .vscode enthalten fertige Erweiterungen
+        if FOREIGN.iter().any(|f| same(f, name)) || cfg!(not(windows)) && matches!(name, "usr" | "opt" | "snap") {
+            return true;
+        }
+        i = t.nodes[i as usize].parent;
+        if i != t.root && t.name(i).starts_with('.') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ordner in Programmierprojekten, am Namen und an den Nachbarn erkannt. 0 = Bibliotheken, 1 = Bauergebnis, 2 = Spiele
+fn project(t: &Tree, i: u32) -> Option<usize> {
+    let name = t.name(i);
+    let up = t.nodes[i as usize].parent;
+    let beside = |list: &[&str]| has(t, up, |n| list.contains(&n));
+    let ends = |list: &[&str]| has(t, up, |n| list.iter().any(|e| n.ends_with(e)));
+    let kind = match name {
+        "shadercache" if t.name(up) == "steamapps" => return Some(2),
+        // nur mit Sperrdatei kommt wirklich dasselbe zurück; fertige Programme haben keine
+        "node_modules" if beside(&["package.json"]) && beside(&["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"]) => 0,
+        "target" if beside(&["Cargo.toml"]) && has(t, i, |n| n == "CACHEDIR.TAG") => 1,
+        "obj" if ends(&[".csproj", ".vbproj", ".fsproj"]) => 1,
+        "build" | ".gradle" if beside(&["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]) => 1,
+        ".next" | ".nuxt" | ".svelte-kit" | ".turbo" | ".parcel-cache" | ".angular" if beside(&["package.json"]) => 1,
+        "Library" if beside(&["ProjectSettings"]) && beside(&["Assets"]) => 1,
+        _ => return None,
+    };
+    (!foreign(t, i)).then_some(kind)
+}
+
+const PROJECTS: [(&str, &str); 3] = [
+    ("Bibliotheken in Projekten", "Ordner node_modules. Im Projekt holt npm install sie zurück"),
+    ("Bauergebnisse in Projekten", "Entstehen beim nächsten Bau neu, der dauert dann länger. Fertige Programme daraus vorher sichern"),
+    ("Zwischenspeicher von Steam", "Steam lädt ihn von selbst wieder herunter"),
+];
+
+/// Alles Gefundene, größte Gruppe zuerst. `now` in Unix-Sekunden. Auf Servern immer leer.
+pub fn find(t: &Tree, now: u32) -> Vec<Group> {
+    if t.is_remote() {
+        return vec![];
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut taken: HashSet<u32> = HashSet::new();
+    for p in PLACES {
+        let old = |i: &u32| p.age == 0 || t.mtime(*i) > 0 && t.mtime(*i) < now.saturating_sub(p.age * DAY);
+        let kind = |i: &u32| p.ext.is_empty() || !t.is_dir(*i) && p.ext.iter().any(|e| t.exts.get(t.nodes[*i as usize].ext as usize).is_some_and(|x| x.name == *e));
+        let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(i) && kind(i) && taken.insert(*i)).collect();
+        groups.push(Group { name: p.name, hint: p.hint, how: p.how, ids, sum: 0 });
+    }
+    // Chrome und seine Verwandten nennen ihren Speicher nur „Cache“, das könnte alles Mögliche sein
+    let chromium = locate(t, "Users/*/AppData/Roaming/*/Cache").into_iter().filter(|&i| has(t, i, |n| n == "Cache_Data") && taken.insert(i)).collect::<Vec<_>>();
+    if let Some(g) = groups.iter_mut().find(|g| g.name == CACHE.0) {
+        g.ids.extend(chromium);
+    }
+    let mut found: Vec<(u32, usize)> = t.known.par_iter().with_min_len(4096).filter(|&&i| i != t.root && t.dir(i).is_some()).filter_map(|&i| Some((i, project(t, i)?))).collect();
+    found.retain(|f| taken.insert(f.0));
+    for (k, (name, hint)) in PROJECTS.into_iter().enumerate() {
+        groups.push(Group { name, hint, how: How::Delete, ids: found.iter().filter(|f| f.1 == k).map(|f| f.0).collect(), sum: 0 });
+    }
+    for g in &mut groups {
+        g.ids.retain(|&i| {
+            // steckt schon in einem anderen Fund?
+            let mut up = i;
+            while up != t.root {
+                up = t.nodes[up as usize].parent;
+                if taken.contains(&up) {
+                    return false;
+                }
+            }
+            t.alloc(i) >= LEAST
+        });
+        g.ids.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
+        g.sum = g.ids.iter().map(|&i| t.alloc(i)).sum();
+    }
+    groups.retain(|g| !g.ids.is_empty());
+    groups.sort_by_key(|g| std::cmp::Reverse(g.sum));
+    groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn projekte_ja_programme_nein() {
+        // nicht unter %TEMP%, das liegt in AppData und zählt damit als Programm
+        let top = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/probe-{}", std::process::id()));
+        let put = |p: &str, n: usize| {
+            let p = top.join(p);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, vec![1u8; n]).unwrap();
+        };
+        const MB: usize = 2 << 20;
+        for (p, n) in [
+            ("web/package.json", 1), ("web/package-lock.json", 1), ("web/node_modules/a/node_modules/b.js", MB), ("web/.next/x", MB),
+            // fertiges Programm ohne Sperrdatei, und eine Erweiterung in einem versteckten Ordner
+            ("app/package.json", 1), ("app/node_modules/a.js", MB),
+            (".vscode/x/package.json", 1), (".vscode/x/yarn.lock", 1), (".vscode/x/node_modules/a.js", MB),
+            ("rust/Cargo.toml", 1), ("rust/target/CACHEDIR.TAG", 1), ("rust/target/x.rlib", 3 * MB),
+            // heißt nur so
+            ("ziel/target/x", MB), ("ziel/build/x", MB), ("klein/Cargo.toml", 1), ("klein/target/CACHEDIR.TAG", 1),
+        ] {
+            put(p, n);
+        }
+        let t = crate::scan(top.to_str().unwrap(), &crate::Progress::default()).unwrap();
+        fs::remove_dir_all(&top).unwrap();
+        let got: Vec<(&str, Vec<String>)> = find(&t, u32::MAX).iter().map(|g| (g.name, g.ids.iter().map(|&i| t.label(i)[t.label(t.root).len() + 1..].replace('\\', "/")).collect())).collect();
+        assert_eq!(got, [("Bauergebnisse in Projekten", vec!["rust/target".into(), "web/.next".into()]), ("Bibliotheken in Projekten", vec!["web/node_modules".into()])]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn feste_orte_auch_im_unterordner() {
+        use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
+        use crate::tree::{Node, DIR};
+        let build = |root: &str, list: &[(u32, u32, &str, u64, u32)]| {
+            let (arena, table) = (Arena::new(), ExtTable::default());
+            let mut nodes = vec![Node::default(); 64];
+            {
+                let (mut w, mut c) = (NameWriter::new(&arena), ExtCache::new(&table, &arena));
+                for &(id, parent, name, size, mtime) in list {
+                    let s = w.push_str(name);
+                    nodes[id as usize] = Node { size, alloc: size, parent, name: s.at, mtime, attrs: if size == 0 { DIR } else { 0 }, ext: if size == 0 { 0 } else { c.id(s) }, short: 0 };
+                }
+            }
+            let mut t = Tree::new(nodes, arena, table, 1, root.into());
+            t.finish();
+            t
+        };
+        const NOW: u32 = 2_000_000_000;
+        let (fresh, stale) = (NOW - DAY, NOW - 40 * DAY);
+        let home = [
+            (2, 1, "AppData", 0, 0), (3, 2, "Local", 0, 0), (4, 3, "temp", 0, 0), (5, 4, "alt.tmp", 9 << 20, stale), (6, 4, "neu.tmp", 9 << 20, fresh),
+            // im Ordner hat sich gerade erst etwas getan
+            (7, 4, "lebt", 0, stale), (8, 7, "a", 9 << 20, stale), (9, 7, "b", 1, fresh),
+            (10, 1, "Downloads", 0, 0), (11, 10, "Setup.EXE", 5 << 20, stale), (12, 10, "Foto.jpg", 5 << 20, stale), (13, 10, "neu.msi", 5 << 20, fresh),
+        ];
+        let names = |t: &Tree| find(t, NOW).iter().map(|g| (g.name, g.ids.iter().map(|&i| t.name(i).to_owned()).collect::<Vec<_>>())).collect::<Vec<_>>();
+        let want = [("Temporäre Dateien", vec!["alt.tmp".to_owned()]), ("Alte Installationsdateien", vec!["Setup.EXE".to_owned()])];
+        let mut list = vec![(1, 1, "x", 0, 0)];
+        list.extend(home);
+        assert_eq!(names(&build(r"C:\Users\ich", &list)), want);
+        assert_eq!(names(&build(r"C:\Daten\ich", &list)), []);
+        // ganzes Laufwerk: derselbe Fund, eine Ebene über den Benutzern
+        let mut all = vec![(1, 1, "C:", 0, 0), (40, 1, "Users", 0, 0), (41, 40, "ich", 0, 0)];
+        all.extend(home.map(|(i, p, n, s, m)| (i, if p == 1 { 41 } else { p }, n, s, m)));
+        assert_eq!(names(&build(r"C:\", &all)), want);
+    }
+}
