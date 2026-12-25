@@ -16,7 +16,7 @@ New-Item -ItemType Directory $dir | Out-Null
 
 $commit = git rev-parse --verify --quiet "$tag^{commit}"
 if (-not $commit) { throw "Den Tag $tag gibt es hier nicht" }
-$run = gh run list -R $repo --workflow build.yml --branch $tag --limit 1 --json headSha,conclusion | ConvertFrom-Json
+$run = gh run list -R $repo --workflow build.yml --branch $tag --limit 1 --json databaseId,headSha,conclusion | ConvertFrom-Json
 if ($run.headSha -ne $commit) { throw "GitHub hat $tag aus einem anderen Stand gebaut: $($run.headSha) statt $commit" }
 if ($run.conclusion -ne 'success') { throw "Der Bau von $tag auf GitHub ist nicht fertig oder gescheitert" }
 
@@ -28,10 +28,11 @@ if (-not $asset) { throw "$msi fehlt im Entwurf" }
 if ($asset.uploader.login -ne 'github-actions[bot]') { throw "$msi hat nicht GitHub gebaut, sondern $($asset.uploader.login) hochgeladen" }
 "Installer im Entwurf: $msi, $($asset.size) Byte, hochgeladen $($asset.updated_at), gebaut aus $($commit.Substring(0, 7))"
 
-gh release download $tag -R $repo -p $msi -D $dir
+# Aus dem Bau selbst, nicht aus dem Entwurf: Dort könnte jemand mit dem GitHub-Konto die Datei ausgetauscht haben
+gh run download $run.databaseId -R $repo -n wiz-windows-x86_64 -D $dir
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $sum = 'sha256:' + (Get-FileHash "$dir\$msi" -Algorithm SHA256).Hash.ToLower()
-if ($sum -ne $asset.digest) { throw "Die Prüfsumme passt nicht: $sum statt $($asset.digest)" }
+if ($sum -ne $asset.digest) { throw "Im Entwurf liegt ein anderer Installer als der, den GitHub gebaut hat: $($asset.digest) statt $sum" }
 cargo run --release --quiet --example signieren -- "$dir\$msi" $Version
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 gh release upload $tag "$dir\$msi.sig" -R $repo --clobber

@@ -10,7 +10,7 @@ const RESTORE: (&str, bool, &str) = ("/System Volume Information", true, "Wieder
 const KNOWN: &[(&str, bool, &str)] = &[
     PAGING,
     ("/swapfile.sys", false, "Auslagerungsdatei für Apps aus dem Store"),
-    ("/hiberfil.sys", false, "Für Ruhezustand und Schnellstart. Weg geht sie nur mit „powercfg /h off“ als Admin"),
+    ("/hiberfil.sys", false, "Für Ruhezustand und Schnellstart. Weg geht sie nur im Terminal als Admin, mit „powercfg /h off“"),
     ("/$MFT|$MFTMirr|$LogFile|$Bitmap|$Boot|$Secure|$UpCase|$AttrDef|$Volume|$BadClus|$Extend", true, "Gehört zum Dateisystem selbst"),
     RESTORE,
     ("/Windows/WinSxS", true, "Vorrat für Updates und Reparaturen. Nie von Hand löschen"),
@@ -66,7 +66,8 @@ fn part(way: &[&str], dir: bool) -> Option<String> {
     let last = way.len() - 1;
     // eine einzelne Datei neben den Spielen oder Programmen gehört zu keinem davon
     if let Some(k) = crate::games::on(way).filter(|&k| k < last || dir) {
-        return Some(if k == last { "Ein ganzes Spiel. Sauberer geht es mit Deinstallieren".into() } else { format!("Gehört zum Spiel {}. Danach startet es vielleicht nicht mehr, besser ganz deinstallieren", way[k]) });
+        let by = if way[..k].iter().any(|w| w.eq_ignore_ascii_case("steamapps")) { "in Steam " } else { "" };
+        return Some(if k == last { format!("Ein ganzes Spiel. Besser {by}deinstallieren") } else { format!("Gehört zum Spiel {}. Danach startet es vielleicht nicht mehr. Besser das ganze Spiel {by}deinstallieren", way[k]) });
     }
     if !cfg!(windows) {
         return (is(0, "usr") && !is(1, "local")).then(|| "Gehört zum System oder zu einem Programm. Besser über die Paketverwaltung entfernen".into());

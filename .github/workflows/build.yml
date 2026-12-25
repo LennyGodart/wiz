@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      # ohne Zwischenspeicher: Was herausgegeben wird, entsteht ganz aus dem Quelltext
       - run: cargo build --release --locked
       - name: Installer bauen
         shell: pwsh
@@ -55,7 +55,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
       - run: sudo apt-get update -q && sudo apt-get install -qy rpm
       - run: sh linux/bauen.sh

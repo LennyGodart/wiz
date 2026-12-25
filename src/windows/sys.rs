@@ -28,6 +28,7 @@ extern "system" {
     fn CloseHandle(h: isize) -> i32;
     fn GetFileInformationByHandleEx(h: isize, class: u32, out: *mut c_void, len: u32) -> i32;
     fn GetLastError() -> u32;
+    fn GetSystemDirectoryW(out: *mut u16, len: u32) -> u32;
     fn SetLastError(code: u32);
     fn GetCompressedFileSizeW(path: *const u16, high: *mut u32) -> u32;
     fn GetDriveTypeW(root: *const u16) -> u32;
@@ -292,6 +293,14 @@ pub fn quiet(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut c = std::process::Command::new(exe);
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
     c
+}
+
+/// Meist `C:\Windows\System32`. Windows selbst gefragt: `SystemRoot` könnte jedes Programm umbiegen, und was wir
+/// von dort starten, läuft mit unseren Adminrechten.
+pub fn system_dir() -> std::path::PathBuf {
+    let mut path = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), 260) } as usize;
+    String::from_utf16_lossy(&path[..n.min(260)]).into()
 }
 
 /// Läuft über den Explorer, damit nichts unsere Adminrechte erbt.

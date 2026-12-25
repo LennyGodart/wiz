@@ -818,7 +818,7 @@ impl App {
                 let hint = if self.tidy.games.as_ref().unwrap()[i].steam.is_some() { "Mit Steam deinstallieren …" } else { "Installierte Apps in Windows öffnen, dort lässt es sich deinstallieren" };
                 Some((Button { icon: Sign::Trash, hint, ..Default::default() }, Do::Leave(i))).filter(|_| cfg!(windows) || hint.starts_with("Mit"))
             }
-            Line::Group(g) if cfg!(windows) && self.tidy.groups.as_ref().unwrap()[g].how == How::Windows => Some((Button { icon: Sign::Open, hint: "Passende Einstellung in Windows öffnen", ..Default::default() }, Do::Windows(g))),
+            Line::Group(g) if cfg!(windows) && self.tidy.groups.as_ref().unwrap()[g].how == How::Windows => Some((Button { text: "Öffnen …", hint: "Passende Einstellung in Windows öffnen", ..Default::default() }, Do::Windows(g))),
             _ => None,
         };
         let two = match l {

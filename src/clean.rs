@@ -338,7 +338,7 @@ const PROJECTS: [(&str, &str); 3] = [
 /// Kommt zuletzt: Was schon in einer anderen Gruppe steht, fehlt hier.
 const OLD: Places = Places {
     name: "Alte Downloads",
-    hint: "Seit einem Monat nicht verändert. Einzeln durchsehen, hier liegt auch Eigenes",
+    hint: "Seit einem Monat unberührt. Aufklappen und einzeln ankreuzen, was weg kann",
     how: How::Pick,
     age: 30,
     ext: &[],

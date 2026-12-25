@@ -4,13 +4,13 @@ use crate::theme::{font, strong, Theme};
 use eframe::egui::{self, vec2, Align, Layout, Sense, Stroke, Ui};
 
 const KEYS: &[(&str, &str)] = &[
-    ("F5", "Änderungen holen"),
-    ("Umschalt+F5", "alles neu lesen"),
-    ("Strg+F oder lostippen", "suchen"),
+    ("F5", "neu scannen, holt nur die Änderungen"),
+    ("Umschalt+F5", "neu scannen, liest alles von vorn"),
+    ("Strg+F oder einfach tippen", "suchen"),
     ("Strg+L", "Pfad oder Server eintippen"),
     ("Strg+1 bis Strg+4", "Reiter wechseln"),
     ("Pfeile, Bild auf/ab, Pos1, Ende", "durch die Liste"),
-    ("dazu Umschalt", "mehrere auswählen"),
+    ("Umschalt und Pfeile", "mehrere auswählen"),
     ("Strg+A", "alles in der Dateiliste auswählen"),
     ("Strg+C", "Pfade kopieren"),
     #[cfg(windows)]
@@ -29,10 +29,10 @@ const KEYS: &[(&str, &str)] = &[
 const MOUSE: &[(&str, &str)] = &[
     ("Rechte Taste", "Menü mit allem, was geht"),
     ("Strg oder Umschalt", "mehrere auswählen"),
-    ("Doppelklick", "Karte: in den Ordner hinein"),
+    ("Doppelklick", "Karte rechts: in den Ordner hinein"),
     ("Mausrad", "Karte: hinein und wieder hinaus"),
     ("Daumentasten", "Karte zurück und vor"),
-    ("Spaltenkopf", "sortieren, noch einmal dreht um"),
+    ("Spaltenkopf", "sortieren, zweiter Klick dreht um"),
     ("Ordner hereinziehen", "diesen Ordner scannen"),
 ];
 

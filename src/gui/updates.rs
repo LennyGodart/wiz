@@ -4,14 +4,16 @@ use crate::signs::Sign;
 use crate::theme::{bytes, font, strong, Theme};
 use eframe::egui::{self, vec2, Align, Layout, Rect, Sense, Stroke, Ui};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use wiz::update::{self, Release, Settings};
 
 enum State {
     /// GitHub wird im Hintergrund gefragt
     Asking(Receiver<Option<Release>>),
     Offer(Release),
-    Loading { rel: Release, file: PathBuf, rx: Receiver<Result<(), String>> },
+    Loading { rel: Release, file: PathBuf, rx: Receiver<Result<(), String>>, stop: Arc<AtomicBool> },
     Failed(Release, String),
     /// wie das letzte Update ausgegangen ist; `true` = schiefgegangen. Unter Linux installiert wiz nicht selbst.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -113,8 +115,9 @@ impl Updater {
             },
             Some(State::Loading { rx, .. }) => {
                 if let Ok(res) = rx.try_recv() {
-                    let Some(State::Loading { rel, file, .. }) = self.state.take() else { return };
+                    let Some(State::Loading { rel, file, stop, .. }) = self.state.take() else { return };
                     self.state = Some(match res {
+                        _ if stop.load(Relaxed) => State::Offer(rel),
                         Ok(()) => return self.launch(ctx, rel, file),
                         Err(why) => State::Failed(rel, why),
                     });
@@ -130,7 +133,7 @@ impl Updater {
             // wizgui geht zu, der Helfer installiert und startet die neue Version
             Ok(()) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                State::Loading { rel, file, rx: channel().1 }
+                State::Loading { rel, file, rx: channel().1, stop: Arc::default() }
             }
             Err(why) => {
                 let _ = std::fs::remove_dir_all(folder());
@@ -148,27 +151,28 @@ impl Updater {
         let dir = folder();
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join(format!("wiz-{}.msi", rel.version));
-        let ((tx, rx), c, r, f) = (channel(), ctx.clone(), rel.clone(), file.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let ((tx, rx), c, r, f, halt) = (channel(), ctx.clone(), rel.clone(), file.clone(), stop.clone());
         std::thread::spawn(move || {
             let res = (|| {
                 let (Some((msi, _)), Some(sig)) = (&r.msi, &r.sig) else { return Err("Zu dieser Version fehlt der Installer".to_string()) };
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let sig_file = PathBuf::from(format!("{}.sig", f.display()));
-                update::download(sig, &sig_file)?;
-                update::download(msi, &f)?;
+                update::download(sig, &sig_file, &halt)?;
+                update::download(msi, &f, &halt)?;
                 let data = std::fs::read(&f).map_err(|e| e.to_string())?;
                 if !update::verify(&r.version, &data, &std::fs::read_to_string(&sig_file).unwrap_or_default()) {
                     return Err("Die Unterschrift des Updates stimmt nicht. Es wurde nichts installiert".into());
                 }
                 Ok(())
             })();
-            if res.is_err() {
+            if res.is_err() || halt.load(Relaxed) {
                 let _ = std::fs::remove_dir_all(&dir);
             }
             let _ = tx.send(res);
             c.request_repaint();
         });
-        self.state = Some(State::Loading { rel, file, rx });
+        self.state = Some(State::Loading { rel, file, rx, stop });
     }
 
     /// Zeichnet das Fenster, wenn eins dran ist. `free`: sonst ist gerade nichts los.
@@ -281,6 +285,11 @@ impl Updater {
                             next = Some(None);
                         }
                     }
+                    Some(State::Loading { stop, .. }) => {
+                        if (Button { text: "Abbrechen", min: 96.0, ..Default::default() }).show(ui, &th).clicked() {
+                            stop.store(true, Relaxed);
+                        }
+                    }
                     Some(State::Done(..)) => {
                         if (Button { text: "OK", min: 96.0, ..Default::default() }).show(ui, &th).clicked() {
                             next = Some(None);
@@ -301,8 +310,11 @@ impl Updater {
             }
             next = Some(None);
         }
-        if m.should_close() && !loading {
-            next = Some(None);
+        if m.should_close() {
+            match &self.state {
+                Some(State::Loading { stop, .. }) => stop.store(true, Relaxed),
+                _ => next = Some(None),
+            }
         }
         if let Some(r) = start {
             return self.load(ctx, r);

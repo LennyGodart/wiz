@@ -6,8 +6,8 @@ $dateien = @(
     "$ziel\wizgui.exe", "$ziel\wiz.exe",
     "$([Environment]::GetFolderPath('CommonDesktopDirectory'))\wiz.lnk",
     "$([Environment]::GetFolderPath('CommonPrograms'))\wiz.lnk")
-function Msi($art, $log) {
-    $p = Start-Process msiexec -ArgumentList $art, "`"$msi`"", '/qn', '/norestart', '/l*v', "$env:TEMP\$log.txt" -Wait -PassThru
+function Msi($art, $log, $mehr) {
+    $p = Start-Process msiexec -ArgumentList (@($art, "`"$msi`"", '/qn', '/norestart', '/l*v', "$env:TEMP\$log.txt") + $mehr) -Wait -PassThru
     if ($p.ExitCode) { Get-Content "$env:TEMP\$log.txt" -Tail 60; throw "msiexec $art meldet $($p.ExitCode)" }
 }
 function Eintraege { @(Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -eq 'wiz' }).Count }
@@ -27,4 +27,12 @@ if ($LASTEXITCODE) { throw 'wiz.exe läuft nicht' }
 Msi '/x' 'weg'
 foreach ($d in $dateien + $ziel) { if (Test-Path $d) { throw "Bleibt nach dem Entfernen liegen: $d" } }
 if (Eintraege) { throw 'Eintrag unter Apps bleibt stehen' }
-'Installieren, darüber installieren und entfernen: alles in Ordnung'
+
+# Wer einen eigenen Ordner gewählt hat, behält ihn beim nächsten Update
+$eigen = "$env:SystemDrive\wiz-eigener-ordner"
+Msi '/i' 'eigen' "INSTALLFOLDER=$eigen"
+Msi '/i' 'eigen-darueber'
+if (-not (Test-Path "$eigen\wizgui.exe") -or (Test-Path $ziel)) { throw 'Das Update ist in einen anderen Ordner umgezogen' }
+Msi '/x' 'eigen-weg'
+if (Test-Path $eigen) { throw "Bleibt nach dem Entfernen liegen: $eigen" }
+'Installieren, darüber installieren, eigener Ordner und entfernen: alles in Ordnung'

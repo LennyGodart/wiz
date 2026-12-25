@@ -92,9 +92,9 @@ wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt 
 
 | Taste | |
 |---|---|
-| F5 | Änderungen seit dem letzten Scan holen |
+| F5 | neu scannen, holt nur die Änderungen |
 | Umschalt+F5 | ganze Platte neu lesen (Linux: macht F5 immer) |
-| Strg+F oder lostippen | suchen |
+| Strg+F oder einfach tippen | suchen |
 | Strg+L | Pfad oder Server eintippen |
 | Strg+1 bis Strg+4 | Ordner, Dateien, Endungen, Aufräumen |
 | Pfeile, Bild auf/ab, Pos1, Ende | durch die Listen, mit Umschalt mehrere auswählen |

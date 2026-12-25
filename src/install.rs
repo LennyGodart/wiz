@@ -3,7 +3,7 @@
 //! 1. wizgui lädt Installer und Unterschrift, prüft sie und startet
 //!    `wiz.exe --update-install` mit Adminrechten. Danach geht wizgui zu.
 //! 2. wiz.exe legt beides mit einer Kopie von sich selbst in `<Programmordner>\.update`
-//!    ab, wo nur Admins schreiben dürfen, startet die Kopie und ist fertig.
+//!    ab, startet die Kopie und ist fertig. Unter `Programme` dürfen dort nur Admins schreiben.
 //! 3. Die Kopie wartet, bis wizgui zu ist, öffnet den Installer so, dass niemand ihn
 //!    mehr ändern kann, prüft die Unterschrift noch einmal und lässt Windows installieren.
 //!    Dann erneuert sie die Kopie für KI-Agenten und startet wiz neu.
@@ -25,6 +25,9 @@ extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
     fn WaitForSingleObject(h: isize, ms: u32) -> u32;
     fn CloseHandle(h: isize) -> i32;
+    fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> isize;
+    fn GetProcAddress(lib: isize, name: *const std::ffi::c_char) -> Option<unsafe extern "system" fn()>;
+    fn FreeLibrary(lib: isize) -> i32;
 }
 #[link(name = "shell32")]
 extern "system" {
@@ -40,9 +43,34 @@ fn home() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
 }
 
-/// Lässt sich hier aktualisieren? Nur bei einem installierten wiz, das portable wizgui.exe bleibt außen vor.
+/// Der Ordner, in den Windows wiz installiert hat, wo immer das war. `msi.dll` wird nur dafür geladen.
+fn located() -> Option<PathBuf> {
+    // steht so auch in installer/wiz.wxs
+    const PART: &str = "{CA2A7F9D-D863-5141-B0A2-61C73919146C}";
+    type Locate = unsafe extern "system" fn(*const u16, *mut u16, *mut u32) -> i32;
+    let (dll, part) = (wide("msi.dll".as_ref()), wide(PART.as_ref()));
+    let (mut path, mut n) = ([0u16; 1024], 1024);
+    let found = unsafe {
+        // nur aus dem Systemordner
+        let lib = LoadLibraryExW(dll.as_ptr(), 0, 0x800);
+        if lib == 0 {
+            return None;
+        }
+        let ask = GetProcAddress(lib, c"MsiLocateComponentW".as_ptr()).map(|f| std::mem::transmute::<unsafe extern "system" fn(), Locate>(f));
+        let state = ask.map(|f| f(part.as_ptr(), path.as_mut_ptr(), &mut n));
+        FreeLibrary(lib);
+        // 3: liegt auf diesem Rechner
+        state == Some(3)
+    };
+    let exe = PathBuf::from(String::from_utf16_lossy(path.get(..n as usize).filter(|_| found)?));
+    exe.parent().filter(|_| exe.is_file()).map(Path::to_path_buf)
+}
+
+/// Lässt sich hier aktualisieren? Nur bei einem installierten wiz. Wer die beiden Programme nur irgendwohin kopiert
+/// hat, bekäme sonst eine zweite, neue Fassung daneben, und die alte böte das Update immer wieder an.
 pub fn installed() -> bool {
-    home().is_some_and(|h| h.join("wiz.exe").is_file() && h.join("wizgui.exe").is_file())
+    static HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HERE.get_or_init(|| home().zip(located()).is_some_and(|(a, b)| a.join("wiz.exe").is_file() && a.as_os_str().eq_ignore_ascii_case(&b)))
 }
 
 /// Schritt 1, aus wizgui: das Einspielen anstoßen. Ok heißt, wizgui soll jetzt zugehen.
@@ -116,6 +144,7 @@ pub fn run_helper(version: &str, pid: u32) {
         Err(why) => (false, why),
     };
     status(&dir, ok, &text);
+    let base = located().unwrap_or(base);
     let _ = Command::new(base.join("wizgui.exe")).current_dir(&base).spawn();
 }
 
@@ -130,8 +159,7 @@ fn apply(dir: &Path, base: &Path, version: &str) -> Result<String, String> {
     if !crate::update::verify(version, &data, &sig) {
         return Err("Die Unterschrift des Updates stimmt nicht. Es wurde nichts installiert".into());
     }
-    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let code = Command::new(format!(r"{sys}\System32\msiexec.exe"))
+    let code = Command::new(crate::sys::system_dir().join("msiexec.exe"))
         .arg("/i")
         .arg(&msi)
         .args(["/qn", "/norestart", "/l*v"])
@@ -144,11 +172,12 @@ fn apply(dir: &Path, base: &Path, version: &str) -> Result<String, String> {
     let mut text = format!("wiz ist jetzt auf Version {version}.");
     match code {
         0 => {}
-        3010 => text += " Ganz fertig ist es nach dem nächsten Neustart von Windows.",
+        // das alte Programm lief noch irgendwo
+        3010 => text = format!("Version {version} ist installiert. Ganz fertig ist es erst nach dem nächsten Neustart von Windows."),
         1618 => return Err("Windows installiert gerade etwas anderes. Später noch einmal versuchen".into()),
         c => return Err(format!("Windows Installer meldet Fehler {c}. Die alte Version ist geblieben")),
     }
-    if let Err(why) = refresh_agent_copy(&base.join("wiz.exe")) {
+    if let Err(why) = refresh_agent_copy(&located().unwrap_or(base.into()).join("wiz.exe")) {
         text += &format!(" Die Kopie für KI-Agenten ließ sich nicht erneuern: {why}");
     }
     Ok(text)
@@ -176,11 +205,22 @@ fn refresh_agent_copy(new: &Path) -> Result<(), String> {
     })
 }
 
+#[cfg(test)]
+#[test]
+fn installiert_ist_nur_wer_dort_liegt() {
+    // Das Testprogramm liegt nie dort, wo der Installer wiz hingelegt hat
+    let place = located();
+    println!("wiz ist installiert in {place:?}");
+    assert!(!installed() && place.is_none_or(|p| p.join("wizgui.exe").is_file()));
+}
+
 /// Beim Start von wizgui: wie ist das letzte Update ausgegangen? Räumt danach auf.
 pub fn finish_note() -> Option<(String, bool)> {
     let dir = home()?.join(DIR);
     let text = std::fs::read_to_string(dir.join("status.txt")).ok();
-    if dir.exists() {
+    // Ohne Ergebnis arbeitet der Helfer vielleicht noch, dann bliebe ihm nichts zum Installieren
+    let over = || dir.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t.as_secs() > 3600));
+    if text.is_some() || over() {
         // der Helfer ist vielleicht noch nicht ganz beendet
         std::thread::spawn(move || {
             for _ in 0..10 {

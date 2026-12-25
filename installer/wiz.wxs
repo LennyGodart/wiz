@@ -12,6 +12,10 @@
     <Icon Id="wiz.ico" SourceFile="assets\wiz.ico" />
     <Property Id="ARPPRODUCTICON" Value="wiz.ico" />
 
+    <!-- Ist wiz schon woanders installiert, bleibt es dort. Sonst zöge jedes Update nach Programme um -->
+    <Property Id="INSTALLFOLDER">
+      <ComponentSearch Id="Bisher" Guid="CA2A7F9D-D863-5141-B0A2-61C73919146C" Type="file" />
+    </Property>
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="wiz" />
     </StandardDirectory>
@@ -22,10 +26,11 @@
     </Feature>
 
     <ComponentGroup Id="Programme" Directory="INSTALLFOLDER">
-      <Component>
+      <!-- Die Kennungen dürfen sich nie ändern: Daran findet ein Update die alte Version, siehe src/install.rs -->
+      <Component Guid="CA2A7F9D-D863-5141-B0A2-61C73919146C">
         <File Id="wizgui.exe" Source="target\release\wizgui.exe" KeyPath="yes" />
       </Component>
-      <Component>
+      <Component Guid="C4EEABA2-552E-5610-BC5A-B51EB7DFCA33">
         <File Id="wiz.exe" Source="target\release\wiz.exe" KeyPath="yes" />
       </Component>
     </ComponentGroup>

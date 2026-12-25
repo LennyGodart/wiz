@@ -8,6 +8,8 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Öffentlicher Teil des Schlüssels, mit dem jeder Installer unterschrieben wird.
 pub const KEY: &str = "b571bc4704ce71684b3ff4316dc37c5e52281325f0814e836b9c2d4ed50c8c4b";
@@ -59,6 +61,10 @@ pub fn parse(json: &str) -> Option<Release> {
         return None;
     }
     let version = v["tag_name"].as_str()?.trim_start_matches('v').to_owned();
+    // daraus wird ein Dateiname
+    if version.len() > 32 || !version.starts_with(|c: char| c.is_ascii_digit()) || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)) {
+        return None;
+    }
     let asset = |name: &str| {
         v["assets"].as_array()?.iter().find(|a| a["name"].as_str() == Some(name)).map(|a| (a["browser_download_url"].as_str().unwrap_or_default().to_owned(), a["size"].as_u64().unwrap_or(0)))
     };
@@ -178,31 +184,48 @@ impl Settings {
 // ---------- Netz ----------
 
 /// curl gibt es in Windows 10 und 11 und praktisch jedem Linux. So braucht wiz keine eigene Verschlüsselung fürs Netz.
-fn curl() -> std::process::Command {
+/// `-q`: Eine `.curlrc` im Benutzerordner gilt hier nicht. Sie kann jedes Programm anlegen, und curl läuft mit unseren Rechten.
+fn curl(url: &str) -> std::process::Command {
     #[cfg(windows)]
-    {
-        let dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        crate::sys::quiet(format!(r"{dir}\System32\curl.exe"))
-    }
+    let mut c = crate::sys::quiet(crate::sys::system_dir().join("curl.exe"));
     #[cfg(not(windows))]
-    std::process::Command::new("curl")
+    let mut c = std::process::Command::new("curl");
+    c.args(["-q", "-g", "-sSfL", "--proto-redir", "=https", "--connect-timeout", "15", "-A", "wiz-update", "--url", url]).stdin(Stdio::null());
+    c
+}
+
+/// Eine andere Quelle zum Ausprobieren. Mit Adminrechten nie: Die Variable kann jedes Programm setzen.
+fn trial() -> Option<String> {
+    std::env::var("WIZ_UPDATE_FEED").ok().filter(|_| !crate::sys::is_admin())
 }
 
 /// Gibt es eine neuere Version? Ohne Netz oder bei Fehlern still `None`.
 /// Unter Windows nur, wenn Installer und Unterschrift dabei sind.
 pub fn check() -> Option<Release> {
-    let feed = std::env::var("WIZ_UPDATE_FEED").unwrap_or_else(|_| FEED.into());
-    let out = curl().args(["-sSfL", "--max-time", "15", "-H", "Accept: application/vnd.github+json", "-A", "wiz-update", &feed]).stdin(std::process::Stdio::null()).output().ok()?;
+    let trial = trial();
+    let out = curl(trial.as_deref().unwrap_or(FEED)).args(["--max-time", "15", "-H", "Accept: application/vnd.github+json"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
     let r = parse(&String::from_utf8_lossy(&out.stdout))?;
-    (newer(&r.version, current()) && (cfg!(not(windows)) || r.msi.is_some() && r.sig.is_some())).then_some(r)
+    let sure = |url: &str| trial.is_some() || url.starts_with("https://");
+    let whole = r.msi.as_ref().is_some_and(|m| sure(&m.0)) && r.sig.as_ref().is_some_and(|s| sure(s));
+    (newer(&r.version, current()) && (cfg!(not(windows)) || whole)).then_some(r)
 }
 
-/// Datei laden nach `to`. Den Fortschritt zeigt die Größe von `to`.
-pub fn download(url: &str, to: &std::path::Path) -> Result<(), String> {
-    let out = curl().args(["-sSfL", "--max-time", "600", "-A", "wiz-update", "-o"]).arg(to).arg(url).stdin(std::process::Stdio::null()).output().map_err(|e| format!("curl ließ sich nicht starten: {e}"))?;
+/// Datei laden nach `to`, bis fertig ist oder `stop` gilt. Den Fortschritt zeigt die Größe von `to`.
+/// Kommt eine halbe Minute lang fast nichts mehr, gibt curl auf.
+pub fn download(url: &str, to: &std::path::Path, stop: &AtomicBool) -> Result<(), String> {
+    let mut c = curl(url).args(["--max-time", "600", "--speed-limit", "1000", "--speed-time", "30", "-o"]).arg(to).stderr(Stdio::piped()).spawn().map_err(|e| format!("curl ließ sich nicht starten: {e}"))?;
+    while c.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if stop.load(Relaxed) {
+            let _ = c.kill();
+            let _ = c.wait();
+            return Err("Abgebrochen".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let out = c.wait_with_output().map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {
@@ -245,6 +268,11 @@ mod tests {
         assert_eq!(r.sig.as_deref(), Some("https://x/wiz-0.2.5.msi.sig"));
         assert!(parse(&json.replace(r#""draft":false"#, r#""draft":true"#)).is_none());
         assert!(parse("kein json").is_none());
+        // aus der Version wird ein Dateiname
+        for bad in ["v../x", "v1/2", "v", "vneu", "v1 2", "v1:x"] {
+            assert!(parse(&json.replace("v0.2.5", bad)).is_none(), "{bad}");
+        }
+        assert!(parse(&json.replace("v0.2.5", "v0.3.0-test.1")).is_some());
         let ohne = parse(&json.replace("wiz-0.2.5.msi.sig", "anders")).unwrap();
         assert!(ohne.sig.is_none());
     }
@@ -263,6 +291,23 @@ mod tests {
         assert!(!verify_with(&to_hex(fremd.verifying_key().as_bytes()), "0.2.5", &msi, &sig), "fremder Schlüssel");
         // der eingebaute Schlüssel ist gültig
         assert!(from_hex(KEY).is_some_and(|k| k.len() == 32 && VerifyingKey::from_bytes(&k.try_into().unwrap()).is_ok()));
+    }
+
+    /// Hängt das Netz, muss „Abbrechen“ sofort helfen.
+    #[test]
+    fn laden_abbrechen() {
+        let quiet = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (url, to) = (format!("http://{}/wiz.msi", quiet.local_addr().unwrap()), std::env::temp_dir().join(format!("wiz-upd-halt-{}", std::process::id())));
+        let (stop, start) = (AtomicBool::new(false), std::time::Instant::now());
+        std::thread::scope(|s| {
+            let job = s.spawn(|| download(&url, &to, &stop));
+            // erst wenn curl wirklich auf die Antwort wartet
+            let _held = quiet.accept().unwrap();
+            stop.store(true, Relaxed);
+            assert_eq!(job.join().unwrap(), Err("Abgebrochen".into()));
+        });
+        assert!(start.elapsed().as_secs() < 10);
+        let _ = std::fs::remove_file(to);
     }
 
     #[test]

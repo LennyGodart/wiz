@@ -535,6 +535,8 @@ struct App {
     first: HashMap<String, u64>,
     /// der letzte Scan wurde von Hand gestoppt
     halted: bool,
+    /// warum der letzte Scan nichts wurde
+    failed: String,
     /// Fenster ist minimiert, der Arbeitsspeicher ist abgegeben
     #[cfg(windows)]
     resting: bool,
@@ -639,7 +641,7 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
     if cfg!(windows) {
         item(ui, (Sign::Cut, th.soft), "Ausschneiden", "Strg+X", movable(t, id), Act::Cut(vec![id]));
         if clean::note(t, id).is_none() {
-            item(ui, (Sign::Pack, th.soft), "Gepackt speichern …", "", wiz::pack::able(t, id), Act::Pack(id));
+            item(ui, (Sign::Pack, th.soft), "Gepackt speichern (spart Platz) …", "", wiz::pack::able(t, id), Act::Pack(id));
         }
     }
     if clean::note(t, id).is_some() {
@@ -829,6 +831,7 @@ impl App {
             before: None,
             first: HashMap::new(),
             halted: false,
+            failed: String::new(),
             #[cfg(windows)]
             resting: false,
             version: 0,
@@ -965,6 +968,8 @@ impl App {
                 Ok(d) => self.arrive(d, false),
                 Err(e) => match e.strip_prefix(wiz::remote::SETUP) {
                     Some(dir) => self.plugin = Some(dir.into()),
+                    // ohne alten Stand steht es groß in der Mitte
+                    None if self.data.is_none() => self.failed = e,
                     None => self.say(e, true),
                 },
             }
@@ -1161,6 +1166,7 @@ impl App {
         self.note = None;
         self.seek = None;
         self.halted = false;
+        self.failed.clear();
         self.input = path.clone();
         let other = self.data.as_ref().is_some_and(|d| d.path != path);
         let old = self.data.clone().filter(|_| !full && !other);
@@ -1277,6 +1283,16 @@ impl App {
             Tab::Folders => Some(Act::Open(id)),
             Tab::Files => Some(Act::Explorer(id)),
             _ => None,
+        }
+    }
+
+    /// Was in diesem Reiter mit der Maus geht, solange nichts ausgewählt ist.
+    fn tip(&self) -> &'static str {
+        match self.tab {
+            Tab::Folders => "Rechtsklick: öffnen oder löschen. Doppelklick oder Mausrad: auf der Karte in einen Ordner hinein",
+            Tab::Files => "Rechtsklick: öffnen oder löschen. Doppelklick: im Ordner zeigen",
+            Tab::Types => "Klick: auf der Karte hervorheben. Doppelklick: alle Dateien damit auflisten",
+            Tab::Tidy => "Ankreuzen, dann unten auf „Löschen“. Klick auf eine Zeile: aufklappen",
         }
     }
 
@@ -2601,7 +2617,7 @@ impl App {
         }
         let Some((t, id)) = t.and_then(|t| Some((t, self.hover.or(self.sel).filter(|&i| t.exists(i))?))) else {
             let (x, y, w) = cell(ui, r.min.x, end);
-            left(ui, x, y, if d.is_some() { "Rechtsklick: öffnen oder löschen. Doppelklick oder Mausrad: auf der Karte in einen Ordner hinein" } else if self.run.is_some() { "Scan läuft" } else { "Bereit" }, font(13.0), th.soft, w);
+            left(ui, x, y, if d.is_some() { self.tip() } else if self.run.is_some() { "Scan läuft" } else { "Bereit" }, font(13.0), th.soft, w);
             return;
         };
         let (a, b) = (t.alloc(id), t.size(id));
@@ -2648,7 +2664,14 @@ impl App {
         const LINE: f32 = 22.0;
         let rows = tops.map_or(0, |t| t.len().min(8).min(((all.height() - 240.0) / LINE).max(0.0) as usize));
         let list = if rows > 0 { rows as f32 * LINE + 44.0 } else { 0.0 };
-        let r = whole(Rect::from_center_size(all.center() - vec2(0.0, if rows > 0 { 0.0 } else { 40.0 }), vec2(520.0, 160.0 + list)));
+        let (says, ink) = match (self.halted, self.failed.is_empty()) {
+            (true, _) => ("Es wurde nichts verändert.", th.text),
+            (_, true) => ("Das Ziel ließ sich nicht lesen.", th.text),
+            _ => (self.failed.as_str(), th.danger),
+        };
+        let says = ui.painter().layout(says.into(), font(13.0), ink, 488.0);
+        let more = if self.run.is_some() { list } else { says.size().y - 16.0 };
+        let r = whole(Rect::from_center_size(all.center() - vec2(0.0, if rows > 0 { 0.0 } else { 40.0 }), vec2(520.0, 160.0 + more)));
         bevel(ui, &th, r, th.panel, false);
         let bar = Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2(r.width() - 2.0, 26.0));
         let (x, w) = (r.min.x + 16.0, r.width() - 32.0);
@@ -2687,9 +2710,10 @@ impl App {
                 right(ui, x + w, y, &bytes(size), font(13.0), th.text);
             }
         } else {
-            title_bar(ui, &th, bar, if self.halted { "Scan gestoppt" } else { "Kein Scan geladen" });
-            left(ui, x, r.min.y + 56.0, if self.halted { "Es wurde nichts verändert." } else { "Das Ziel ließ sich nicht lesen." }, font(13.0), th.text, w);
-            left(ui, x, r.min.y + 76.0, if cfg!(windows) { "Oben ein Laufwerk wählen oder einen Ordner oder Server eingeben." } else { "Oben ein Laufwerk wählen oder einen Ordner eingeben." }, font(13.0), th.soft, w);
+            title_bar(ui, &th, bar, if self.halted { "Scan gestoppt" } else { "Nichts gescannt" });
+            let y = r.min.y + 48.0 + says.size().y;
+            ui.painter().galley(pos2(x, r.min.y + 48.0), says, ink);
+            left(ui, x, y + 14.0, if cfg!(windows) { "Oben ein Laufwerk wählen oder einen Ordner oder Server eingeben." } else { "Oben ein Laufwerk wählen oder einen Ordner eingeben." }, font(13.0), th.soft, w);
             let mut c = ui.new_child(egui::UiBuilder::new().id_salt("nochmal").max_rect(Rect::from_min_size(pos2(x, r.max.y - 42.0), vec2(w, BUTTON))));
             if (Button { icon: Sign::Rescan, ink: Some(th.accent), text: if self.halted { "Von vorn scannen" } else { "Erneut versuchen" }, ..Default::default() }).show(&mut c, &th).clicked() {
                 acts.push(Act::Scan(self.input.clone()));
@@ -2734,7 +2758,18 @@ impl App {
             _ => format!("{what} löschen"),
         };
         let body = |ui: &mut Ui| {
-            ui.add(egui::Label::new(egui::RichText::new(t.label(id)).font(strong(13.0))).wrap_mode(egui::TextWrapMode::Wrap));
+            // erst der Name, dann der Ordner: In einem langen Pfad ginge er unter
+            let path = self.origin(t, id).map_or_else(|| t.label(id), |o| o.0);
+            let (dir, name) = path.rfind(['/', '\\']).filter(|&at| at + 1 < path.len()).map_or(("", path.as_str()), |at| path.split_at(at + 1));
+            ui.add(egui::Label::new(egui::RichText::new(name).font(strong(13.0))).wrap_mode(egui::TextWrapMode::Wrap));
+            if !dir.is_empty() {
+                ui.add(egui::Label::new(egui::RichText::new(dir).color(th.text)).wrap_mode(egui::TextWrapMode::Wrap));
+            }
+            let owner = || wiz::known::owner(t, id).filter(|_| !ask.tidy).map(|s| (s, th.danger));
+            let known = || wiz::known::about(t, id).map(|s| if s.contains("löschen") { (s, th.danger) } else { (s, th.text) });
+            if let Some((what, c)) = known().or_else(owner) {
+                ui.label(egui::RichText::new(what + ".").color(c));
+            }
             let mut s = bytes(t.alloc(id));
             if let Some(x) = t.dir(id) {
                 s += &format!(" in {}", files(x.files as u64));
@@ -2750,11 +2785,6 @@ impl App {
             }
             if t.partly(id) || t.locked(id) {
                 ui.label(egui::RichText::new(if t.locked(id) { SHUT } else { MORE }).color(th.danger));
-            }
-            let owner = || wiz::known::owner(t, id).filter(|_| !ask.tidy);
-            if let Some(what) = wiz::known::about(t, id).or_else(owner) {
-                let c = if what.contains("löschen") { th.danger } else { th.text };
-                ui.label(egui::RichText::new(what).color(c));
             }
         };
         let close = dialog(ctx, &th, &title, body, |ui, _| {
@@ -2810,7 +2840,7 @@ impl App {
             }
             ui.label(egui::RichText::new(s + &self.spared).color(th.soft));
             if !self.wary.is_empty() {
-                ui.label(egui::RichText::new(&self.wary).color(th.danger));
+                ui.label(egui::RichText::new(format!("{}.", self.wary)).color(th.danger));
             }
             if let Some(warn) = &warn {
                 ui.label(egui::RichText::new(warn).color(th.danger));
@@ -3321,12 +3351,21 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::FAILURE
 }
 
+/// `wizgui C:\Program Files`: Wer die Anführungszeichen vergisst, meint trotzdem einen Ordner.
+fn joined(mut parts: Vec<String>) -> Option<String> {
+    let whole = parts.join(" ");
+    if parts.len() > 1 && std::path::Path::new(&whole).exists() {
+        return Some(whole);
+    }
+    (!parts.is_empty()).then(|| parts.swap_remove(0))
+}
+
 fn no_window(why: &str) -> String {
     format!("wiz bekommt hier kein Fenster auf. Meist fehlt ein aktueller Grafiktreiber.\n\nIm Terminal geht es auch ohne: wiz {}\n\nMeldung: {why}", if cfg!(windows) { "C:" } else { "/" })
 }
 
 fn launch() -> eframe::Result {
-    let path = std::env::args().skip(1).find(|a| !a.starts_with("--ohne-"));
+    let path = joined(std::env::args().skip(1).filter(|a| !a.starts_with("--ohne-")).collect());
     #[cfg(windows)]
     let ask = !std::env::args().any(|a| a == "--ohne-admin");
     let path = path.unwrap_or_else(|| if cfg!(windows) { std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()) } else { "/".into() });
