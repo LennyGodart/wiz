@@ -99,7 +99,13 @@ impl Packer {
         let res = sent(&self.work.as_ref()?.rx)?;
         let w = self.work.take()?;
         let Some(Ok(r)) = res else { return Some((format!("{}: Beim Packen ist etwas schiefgegangen", w.name), true)) };
+        // im letzten Augenblick angehalten, und es war doch alles fertig?
+        let halted = w.prog.stop.load(Relaxed) && w.prog.done.load(Relaxed) < w.prog.total.load(Relaxed);
         let mut s = match (r.files, w.back) {
+            (0, false) if halted => format!("{}: Packen abgebrochen", w.name),
+            (0, true) if halted => format!("{}: Auspacken abgebrochen", w.name),
+            (_, false) if halted => format!("{}: Packen abgebrochen, das spart bisher {}", w.name, bytes(r.room)),
+            (_, true) if halted => format!("{}: Auspacken abgebrochen, belegt bisher {} mehr", w.name, bytes(r.room)),
             (0, false) => format!("{}: nichts gepackt", w.name),
             (0, true) => format!("{}: nichts ausgepackt", w.name),
             (_, false) => format!("{} gepackt, das spart {}", w.name, bytes(r.room)),
@@ -162,4 +168,26 @@ impl Packer {
 /// Unter zwei Prozent ist die Mühe nicht wert.
 fn worth(s: &Stock, gain: u64) -> bool {
     gain * 50 > s.plain.iter().map(|i| i.size).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn angehalten_ist_nicht_fertig() {
+        let told = |stop: bool, done: u64, back: bool, files: u64| {
+            let ((tx, rx), prog) = (channel(), Arc::new(Progress::default()));
+            prog.stop.store(stop, Relaxed);
+            prog.done.store(done, Relaxed);
+            prog.total.store(10, Relaxed);
+            tx.send(Ok(Report { room: 1 << 30, files, busy: 0, full: false })).unwrap();
+            Packer { ask: None, work: Some(Work { name: "Spiel".into(), back, prog, rx }) }.poll().unwrap().0
+        };
+        assert_eq!(told(false, 10, false, 5), "Spiel gepackt, das spart 1,00 GB");
+        assert_eq!(told(true, 10, false, 5), "Spiel gepackt, das spart 1,00 GB", "war doch schon fertig");
+        assert_eq!(told(true, 4, false, 5), "Spiel: Packen abgebrochen, das spart bisher 1,00 GB");
+        assert_eq!(told(true, 4, true, 5), "Spiel: Auspacken abgebrochen, belegt bisher 1,00 GB mehr");
+        assert_eq!(told(true, 4, false, 0), "Spiel: Packen abgebrochen");
+    }
 }

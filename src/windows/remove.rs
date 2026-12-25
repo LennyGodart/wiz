@@ -83,7 +83,7 @@ impl Run<'_> {
             Ok(m) if m.file_type().is_symlink() && keep => return self.check(p, Err(io::Error::other(LINK))),
             Ok(m) if m.file_type().is_symlink() => {
                 drop(held);
-                return self.check(p, fs::remove_dir(p));
+                return self.check(p, folder(p));
             }
             Ok(_) => {}
             Err(e) => return self.check(p, Err(e)),
@@ -106,11 +106,11 @@ impl Run<'_> {
         all &= files.par_iter().with_min_len(16).map(|f| !self.job.stop.load(Relaxed) && self.file(f)).reduce(|| true, |a, b| a & b);
         all &= dirs.par_iter().map(|d| self.dir(d, false)).reduce(|| true, |a, b| a & b);
         for l in &links {
-            all &= self.check(l, fs::remove_dir(l));
+            all &= self.check(l, folder(l));
         }
         drop(held);
         // Blieb darin etwas übrig, ist der Grund schon gemeldet
-        all && (keep || self.check(p, fs::remove_dir(p)))
+        all && (keep || self.check(p, folder(p)))
     }
 
     /// Wahr, wenn nichts übrig ist.
@@ -119,13 +119,28 @@ impl Run<'_> {
         if t.is_symlink() && keep {
             self.check(p, Err(io::Error::other(LINK)))
         } else if t.is_symlink_dir() {
-            self.check(p, fs::remove_dir(p))
+            self.check(p, folder(p))
         } else if t.is_dir() {
             self.dir(p, keep)
         } else {
             self.file(p)
         }
     }
+}
+
+/// Einen leeren Ordner oder eine Verknüpfung entfernen. Schreibgeschützt sind viele Ordner, etwa alle mit eigenem
+/// Symbol, und dann weigert sich Windows. Bei Dateien erledigt das schon `remove_file`.
+fn folder(p: &Path) -> io::Result<()> {
+    let res = fs::remove_dir(p);
+    if res.as_ref().is_err_and(|e| e.raw_os_error() == Some(5)) {
+        let mut perm = fs::symlink_metadata(p)?.permissions();
+        if perm.readonly() {
+            perm.set_readonly(false);
+            fs::set_permissions(p, perm)?;
+            return fs::remove_dir(p);
+        }
+    }
+    res
 }
 
 fn garbled(path: &str) -> Trouble {
@@ -205,6 +220,9 @@ pub fn to_bin(path: &str, size: u64) -> Result<(), Trouble> {
     }
     if path.contains('\u{FFFD}') && (fs::symlink_metadata(&p).is_err() || crate::twofold(path)) {
         return Err(garbled(path));
+    }
+    if fs::symlink_metadata(&p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return Err(trouble(super::MISSING));
     }
     if sys::vital(path) {
         return Err(vital(path));
@@ -481,11 +499,8 @@ mod tests {
         let deep = raw(&gone.join("x".repeat(120)).join("y".repeat(120)).join("z".repeat(60)).display().to_string());
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("nul"), "1").unwrap();
-        let locked = gone.join("schutz.txt");
-        fs::write(&locked, "1").unwrap();
-        let mut perm = fs::metadata(&locked).unwrap().permissions();
-        perm.set_readonly(true);
-        fs::set_permissions(&locked, perm).unwrap();
+        fs::write(gone.join("schutz.txt"), "1").unwrap();
+        fs::create_dir_all(gone.join("symbol/leer")).unwrap();
         for i in 0..500 {
             fs::write(gone.join(format!("{i}.dat")), "1").unwrap();
         }
@@ -494,10 +509,18 @@ mod tests {
             assert!(o.status.success());
         };
         link(&gone.join("verweis"));
+        // schreibgeschützt sind auch Ordner, der oberste und die Verknüpfung (deren Ziel bleibt, wie es ist)
+        for p in ["schutz.txt", "symbol/leer", "symbol", "verweis", ""].map(|p| gone.join(p)) {
+            let mut perm = fs::symlink_metadata(&p).unwrap().permissions();
+            perm.set_readonly(true);
+            fs::set_permissions(&p, perm).unwrap();
+        }
         let job = Job::default();
         assert_eq!(forever(&gone.display().to_string(), &job), Ok(()));
         assert!(!gone.exists());
         assert_eq!(job.done.load(Relaxed), 502);
+        // was schon weg ist, hat niemand gesperrt
+        assert_eq!(to_bin(&gone.display().to_string(), 1).unwrap_err().why, super::super::MISSING);
         // die Verknüpfung selbst löschen
         link(&d.join("verweis"));
         assert_eq!(forever(&d.join("verweis").display().to_string(), &job), Ok(()));

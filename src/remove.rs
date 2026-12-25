@@ -71,6 +71,8 @@ pub const REROUTED: &str = "der Weg dorthin führt jetzt durch eine Verknüpfung
 
 /// So fängt `Trouble::why` an, wenn es an diesem Ort nur endgültig geht.
 pub const NO_BIN: &str = "geht nicht in den Papierkorb";
+/// Seit dem Scan verschwunden, ohne wiz.
+pub const MISSING: &str = "war schon weg";
 /// Sollte nie vorkommen, wiz hält Windows vorher auf.
 pub const LOST: &str = "Windows hat es endgültig gelöscht statt in den Papierkorb gelegt";
 

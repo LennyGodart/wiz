@@ -284,7 +284,7 @@ pub fn all_to_bin(list: &[(&str, u64)]) -> Batch {
 
 pub fn to_bin(path: &str, _size: u64) -> Result<(), Trouble> {
     if !ready(path)? {
-        return Ok(());
+        return Err(trouble(path, super::MISSING));
     }
     bin(path).map_err(|why| trouble(path, why))
 }

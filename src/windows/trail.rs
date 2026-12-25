@@ -134,6 +134,8 @@ impl Trail {
 
     /// Die übrigen gelesenen Ordner: (Kennung, Knoten), und welche davon sich nicht lesen ließen
     pub fn add(&mut self, mut dirs: Vec<(u64, u32)>, shut: Vec<u64>) {
+        // vielleicht nur kurz gesperrt, davon stünde nichts im Journal
+        self.again = shut.clone();
         self.shut = shut.into_iter().collect();
         dirs.append(&mut self.dirs);
         dirs.par_sort_unstable();
@@ -673,6 +675,15 @@ mod tests {
         drop(lock);
         rescan(&mut t, &prog);
         assert_eq!((t.errors, files(&t)), (0, 3));
+        // nur beim ersten Scan kurz gesperrt: Das Journal meldet davon nichts
+        let lock = shut("b");
+        let mut t = crate::scan(top.to_str().unwrap(), &prog).unwrap();
+        assert_eq!((t.errors, files(&t), locked(&t)), (1, 1, vec!["b".to_owned()]));
+        rescan(&mut t, &prog);
+        assert_eq!((t.errors, files(&t), locked(&t)), (1, 1, vec!["b".to_owned()]));
+        drop(lock);
+        rescan(&mut t, &prog);
+        assert_eq!((t.errors, files(&t), locked(&t)), (0, 3, vec![]));
         fs::remove_dir_all(&top).unwrap();
     }
 

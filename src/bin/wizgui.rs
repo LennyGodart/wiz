@@ -451,6 +451,7 @@ fn clear(list: &[Target], root: &std::path::Path, forever: bool, job: &Job) -> R
             Ok(()) => gone += 1,
             Err(t) if t.no_bin() => unfit.push(t.why),
             Err(t) if t.why == remove::LOST => lost += 1,
+            Err(t) if t.why == remove::MISSING => gone += 1,
             Err(t) => {
                 let halt = t.stopped;
                 bad = Some(t.after(bad.take()));
@@ -999,8 +1000,8 @@ impl App {
         }
         if let Some(res) = self.back.as_ref().and_then(|b| sent(&b.rx)) {
             let Returning { name, first, undo, .. } = self.back.take().unwrap();
-            if res.as_ref().is_some_and(|r| r.0 == 0 && r.1.is_some()) {
-                // ganz nach hinten, damit es die anderen nicht aufhält
+            if res.as_ref().is_some_and(|r| r.1.is_some()) {
+                // Für den Rest später noch einmal, aber ganz nach hinten, damit es die anderen nicht aufhält
                 undo.into_iter().for_each(|g| self.gone.insert(0, g));
             }
             self.reload();
@@ -3020,15 +3021,18 @@ impl App {
             if self.sel.iter().chain(&self.more).any(|i| w.ids.contains(i)) {
                 self.pick(None);
             }
+            let what = if w.forever { "gelöscht" } else { "im Papierkorb" };
             let left = match res {
                 Ok(()) => 0,
-                Err(t) if t.stopped => return self.say(format!("Löschen abgebrochen{alarm}"), false),
+                Err(t) if t.stopped => {
+                    let part = if gone > 0 { format!(", {} von {} Einträgen {what}", num(gone as u64), num(w.ids.len() as u64)) } else { String::new() };
+                    return self.say(format!("Löschen abgebrochen{part}{alarm}"), false);
+                }
                 Err(t) => t.left,
             };
-            let what = if w.forever { "gelöscht" } else { "im Papierkorb" };
             let mut s = match (kept, left + unfit.len() as u64) {
                 (0, 0) => format!("{} {what}, {}", w.name, bytes(w.size)),
-                _ if done == 0 => "Nichts gelöscht".into(),
+                _ if done == 0 && gone == 0 => "Nichts gelöscht".into(),
                 // von einem Ordner können Dateien weg sein, auch wenn er selbst noch dasteht
                 _ if gone == 0 => format!("{} teilweise {what}", w.name),
                 _ => format!("{} von {} Einträgen {what}", num(gone as u64), num(w.ids.len() as u64)),
@@ -3051,6 +3055,10 @@ impl App {
                 // Wurde zwischendurch neu gelesen, gilt die alte Nummer nicht mehr
                 if fresh { self.forget(w.ids[0]) } else { self.reload() }
                 self.say(if w.forever { format!("{} gelöscht, {}", w.name, bytes(w.size)) } else { format!("{} liegt im Papierkorb", w.name) }, false);
+            }
+            Err(t) if t.why == remove::MISSING => {
+                if fresh { self.forget(w.ids[0]) } else { self.reload() }
+                self.say(format!("{} {}", w.name, t.why), false);
             }
             Err(t) => {
                 // ein Teil des Ordners kann schon weg sein
@@ -3123,8 +3131,8 @@ impl App {
         if ctx.egui_wants_keyboard_input() {
             return; // gerade wird getippt
         }
-        // Einfach lostippen: Das Suchfeld wird erst nach uns gezeichnet und nimmt den Buchstaben gleich mit
-        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(s) if !s.trim().is_empty()))) && !egui::Popup::is_any_open(ctx) {
+        // Einfach lostippen oder einfügen: Das Suchfeld wird erst nach uns gezeichnet und nimmt es gleich mit
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(s) | egui::Event::Paste(s) if !s.trim().is_empty()))) && !egui::Popup::is_any_open(ctx) {
             return ctx.memory_mut(|m| m.request_focus(find));
         }
         let hit = |k| ctx.input(|i| i.key_pressed(k));
@@ -5191,6 +5199,45 @@ mod tests {
         let r = clear(&list, &std::path::absolute(&s.dir).unwrap(), true, &Job::default());
         assert!(r.res.is_ok() && (r.gone, r.kept, r.unfit.len()) == (2, 0, 1), "{:?}", r.unfit);
         assert!(!s.dir.join("ruht").exists() && !s.dir.join("datei").exists() && s.dir.join("neu/tief/a").exists());
+    }
+
+    /// Was nach dem Löschen und Zurücklegen da steht, muss stimmen.
+    #[test]
+    fn meldungen_danach() {
+        let mut s = Stage::set("meldung", |d| ["a", "b"].iter().for_each(|n| std::fs::write(d.join(n), "1").unwrap()));
+        let told = |s: &mut Stage, several: bool, res: Result<(), Trouble>, gone: usize| {
+            let ids = if several { vec![s.id("a"), s.id("b")] } else { vec![s.id("a")] };
+            let target = |n: &str| Target { path: s.dir.join(n).display().to_string(), files: 1, size: 1, inside: false, proof: None, note: None };
+            let list = if several { vec![target("a"), target("b")] } else { vec![target("a")] };
+            let w = Wish { ids, version: s.app.version, list, name: if several { "2 Dateien" } else { "a" }.into(), dir: false, files: 2, size: 2, forever: false, tidy: false };
+            s.app.removed(w, Report { res, kept: 0, gone, unfit: vec![], lost: 0, away: false }, 0);
+            let note = s.app.note.take().map(|n| n.0).unwrap_or_default();
+            s.settle();
+            note
+        };
+        let (stop, held) = (|| Trouble { stopped: true, ..Default::default() }, || Trouble { left: 1, ..Default::default() });
+        assert_eq!(told(&mut s, true, Err(stop()), 0), "Löschen abgebrochen");
+        assert_eq!(told(&mut s, true, Err(stop()), 1), "Löschen abgebrochen, 1 von 2 Einträgen im Papierkorb");
+        // ein leerer Ordner zählt auch
+        assert_eq!(told(&mut s, true, Err(held()), 1), "1 von 2 Einträgen im Papierkorb. 1 Datei ist in Benutzung oder gesperrt und bleibt");
+        assert!(told(&mut s, true, Err(held()), 0).starts_with("Nichts gelöscht. 1 Datei"));
+        // Ein anderes Programm war schneller. Der echte Papierkorb bleibt davon unberührt
+        let missing = Target { path: s.dir.join("fehlt").display().to_string(), files: 1, size: 1, inside: false, proof: None, note: None };
+        let (job, root) = (Job::default(), std::path::absolute(&s.dir).unwrap());
+        let r = clear(&[missing], &root, false, &job);
+        assert!(r.res.is_ok() && (r.gone, job.done.load(Relaxed)) == (1, 0));
+        assert_eq!(told(&mut s, false, Err(Trouble { why: remove::MISSING.into(), left: 1, ..Default::default() }), 0), "a war schon weg");
+        assert!(s.app.stuck.is_none());
+        // nur halb zurückgelegt: Der Rest kommt noch einmal dran, nach allem anderen
+        let gone = |name: &str| Gone { paths: vec![], since: SystemTime::now(), until: SystemTime::now(), name: name.into() };
+        s.app.gone = vec![gone("älter")];
+        let ctx = s.ctx.clone();
+        s.app.put_back(&ctx, "2 Dateien".into(), String::new(), Some(gone("halb")), || (1, Some("belegt".into())));
+        s.settle();
+        while s.app.back.is_some() {
+            s.step(vec![]);
+        }
+        assert_eq!(s.app.gone.iter().map(|g| &g.name[..]).collect::<Vec<_>>(), ["halb", "älter"]);
     }
 
     /// Vor dem Löschen einer großen doppelten Datei wird auf manchen Laufwerken noch einmal verglichen. Das dauert,
