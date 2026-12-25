@@ -76,7 +76,7 @@ Gemessen auf demselben Laufwerk, mit Adminrechten:
 | Fenster minimiert | 3 MB |
 | wiz geschlossen | 0 |
 
-wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt sie auch dort nicht liegen. Beim Minimieren gibt es seinen Speicher an Windows ab und holt ihn beim Öffnen zurück. Ohne Adminrechte geht wiz Ordner für Ordner durch und braucht selbst weniger, rund 350 MB bei 2,5 Mio. Dateien. Dabei merkt sich Windows selbst viel davon (hier rund 2,6 GB) und gibt es wieder her, sobald ein Programm den Platz braucht.
+wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt sie auch dort nicht liegen. Beim Minimieren gibt es seinen Speicher an Windows ab und holt ihn beim Öffnen zurück. Ohne Adminrechte geht wiz Ordner für Ordner durch und braucht selbst weniger, rund 300 MB bei 2,5 Mio. Dateien. Dabei merkt sich Windows selbst viel davon (hier rund 2,6 GB) und gibt es wieder her, sobald ein Programm den Platz braucht.
 
 ## Bedienung
 
@@ -85,6 +85,7 @@ wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt 
 - **Listen:** Ordnerbaum, alle Dateien, Endungen. Zeigt die Karte einen Ordner, lassen sich Dateien und Endungen mit einem Haken auf ihn begrenzen. „Größte Dateien darin“ im Menü der rechten Maustaste macht beides auf einmal. Ein Klick auf einen Spaltenkopf sortiert, ein zweiter dreht um. Strg und Umschalt wählen mehrere Einträge aus, auch auf der Karte, zum Löschen oder Kopieren der Pfade auf einmal.
 - **Suche:** Teile des Namens oder `*.mp4`, Groß und Klein ist egal. Dazu Größe und Alter: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (seitdem nicht geändert), `<7 Tage` (in dieser Zeit geändert). Der Pfeil im Suchfeld zeigt Beispiele zum Anklicken.
 - **Aufräumen:** was meistens weg kann, nach Gruppen: Papierkorb mit altem Namen und Ort, temporäre Dateien, Zwischenspeicher von Browsern und Programmen, Bauergebnisse von Projekten, alte Installationsdateien. Ankreuzen, einmal bestätigen, weg. Auf Wunsch sucht wiz auch doppelte Dateien ab 1 MB und vergleicht sie Byte für Byte. Von jeder bleibt immer eine übrig.
+- **Lange Scans:** Liest wiz Ordner für Ordner, zeigt es schon dabei, welche Ordner am größten sind. „Bisheriges zeigen“ hört vorzeitig auf und zeigt, was schon gelesen ist. Was fehlt, ist gekennzeichnet, und F5 liest danach alles.
 - **Belegt oder Dateigröße:** Komprimierte Dateien und solche, die nur in der Cloud liegen, belegen weniger, als sie groß sind.
 
 | Taste | |

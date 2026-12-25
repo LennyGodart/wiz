@@ -100,6 +100,19 @@ struct Running {
     prog: Arc<Progress>,
     rx: Receiver<Result<Arrival, String>>,
     since: Instant,
+    /// Der Stand, der gerade zu sehen ist, gehört zu einem anderen Ordner.
+    other: bool,
+}
+
+const MORE: &str = "Der Scan wurde vorzeitig beendet: Hier liegt vielleicht mehr, als wiz anzeigt.";
+
+/// Größe für die Listen. Hat ein vorzeitig beendeter Scan hier nicht alles gelesen, steht es dabei.
+fn weighed(t: &Tree, id: u32) -> String {
+    match bytes(t.weight(id)) {
+        _ if t.unread(id) => "?".into(),
+        s if t.partly(id) => format!("> {s}"),
+        s => s,
+    }
 }
 
 enum Arrival {
@@ -146,7 +159,7 @@ fn start(path: &str, metric: Metric, old: Option<Arc<Data>>, ctx: Arc<OnceLock<e
             c.request_repaint();
         }
     });
-    Running { path: path.to_owned(), prog, rx, since }
+    Running { path: path.to_owned(), prog, rx, since, other: false }
 }
 
 /// Der Stand zum Ändern. Ein gestoppter Scan hält ihn manchmal noch einen Augenblick fest.
@@ -235,6 +248,8 @@ enum Act {
     Halt,
     /// laufenden Scan abbrechen
     Stop,
+    /// laufenden Scan beenden und zeigen, was schon da ist
+    Enough,
     Focus(Focus),
     /// Farben nach Alter statt nach Art
     Aged(bool),
@@ -615,7 +630,7 @@ impl App {
         let (mut before, mut ext, mut places) = (None, None, HashMap::new());
         if let Some(o) = self.data.as_ref().filter(|o| if let Arrival::Whole(d) = &a { d.path == o.path } else { true }) {
             let t = &o.tree;
-            before = Some(t.alloc(t.root));
+            before = Some(t.alloc(t.root)).filter(|_| t.missing == 0);
             if !matches!(&a, Arrival::Whole(d) if d.tree.mark.is_none() || t.mark.is_none()) {
                 let all = self.open.iter().chain(&self.more).chain(self.tidy.marks()).chain(&self.sel).chain(&self.anchor).chain([&self.root]).chain(self.trip.iter().flatten());
                 places = all.filter(|&&i| t.exists(i)).map(|&i| (i, (t.is_dir(i), t.label(i)))).collect();
@@ -641,7 +656,7 @@ impl App {
         }
         let Some(d) = self.data.clone() else { return };
         let t = &d.tree;
-        self.before = before;
+        self.before = before.filter(|_| t.missing == 0);
         let same = |i: u32| places.get(&i).is_some_and(|(dir, path)| t.exists(i) && t.is_dir(i) == *dir && t.label(i) == *path);
         self.open.retain(|&i| same(i) && t.dir(i).is_some());
         self.sel = self.sel.filter(|&i| same(i));
@@ -712,8 +727,9 @@ impl App {
         self.note = None;
         self.halted = false;
         self.input = path.clone();
-        let old = self.data.clone().filter(|d| !full && d.path == path);
-        self.run = Some(start(&path, self.metric, old, self.ctx.clone()));
+        let other = self.data.as_ref().is_some_and(|d| d.path != path);
+        let old = self.data.clone().filter(|_| !full && !other);
+        self.run = Some(Running { other, ..start(&path, self.metric, old, self.ctx.clone()) });
     }
 
     fn go(&mut self, to: u32) {
@@ -984,6 +1000,11 @@ impl App {
                         self.input = d.path.clone();
                         self.say("Scan gestoppt, zu sehen ist weiter der vorige Stand", false);
                     }
+                }
+            }
+            Act::Enough => {
+                if let Some(run) = &self.run {
+                    run.prog.enough.store(true, Relaxed);
                 }
             }
             Act::Focus(f) => {
@@ -1270,7 +1291,11 @@ impl App {
         if used > mine {
             let r = whole(Rect::from_min_max(pos2(bar.min.x + px(mine) as f32, bar.min.y), pos2(bar.min.x + px(used) as f32, bar.max.y)));
             bevel(ui, &th, r, th.line, false);
-            ui.interact(r, ui.scope_id().with("rest"), Sense::hover()).on_hover_text(format!("{}\n{}", if t.errors > 0 { "Dateisystem, Reserviertes und was sich nicht lesen ließ" } else { "Dateisystem und Reserviertes" }, bytes(used - mine)));
+            ui.interact(r, ui.scope_id().with("rest"), Sense::hover()).on_hover_text(format!("{}\n{}", match (t.missing, t.errors) {
+                (0, 0) => "Dateisystem und Reserviertes",
+                (0, _) => "Dateisystem, Reserviertes und was sich nicht lesen ließ",
+                _ => "Noch nicht gelesen, dazu Dateisystem und Reserviertes",
+            }, bytes(used - mine)));
         }
 
         // Skala
@@ -1536,9 +1561,11 @@ impl App {
                 let w0 = left(ui, x + 36.0, y, &name, font(13.0), text, room);
                 if t.elsewhere(id) {
                     left(ui, x + 46.0 + w0, y, "eigenes Laufwerk, Doppelklick misst es", font(12.0), mute, room - w0 - 10.0);
+                } else if t.unread(id) {
+                    left(ui, x + 46.0 + w0, y, "noch nicht gelesen", font(12.0), mute, room - w0 - 10.0);
                 }
                 let mut cx = r.max.x - 8.0;
-                right(ui, cx, y, &bytes(t.weight(id)), font(13.0), text);
+                right(ui, cx, y, &weighed(t, id), font(13.0), text);
                 cx -= cols[0].1;
                 // Anteil am Ordner darüber
                 let all = if id == t.root { t.weight(id) } else { t.weight(t.nodes[id as usize].parent) };
@@ -1916,7 +1943,7 @@ impl App {
             return;
         };
         let (a, b) = (t.alloc(id), t.size(id));
-        let mut size = bytes(t.weight(id));
+        let mut size = weighed(t, id);
         // nur erwähnen, wenn es sich wirklich unterscheidet (komprimiert, nur in der Cloud, …)
         if a.abs_diff(b) > b / 20 + (1 << 20) {
             size = format!("{} belegt, {} groß", bytes(a), bytes(b));
@@ -1940,7 +1967,12 @@ impl App {
     fn waiting(&self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let th = self.th;
         let all = ui.available_rect_before_wrap();
-        let r = whole(Rect::from_center_size(all.center() - vec2(0.0, 40.0), vec2(520.0, 160.0)));
+        // Ordner für Ordner dauert es: schon zeigen, wo der Platz steckt
+        let tops = self.run.as_ref().and_then(|r| r.prog.tops.get());
+        const LINE: f32 = 22.0;
+        let rows = tops.map_or(0, |t| t.len().min(8).min(((all.height() - 240.0) / LINE).max(0.0) as usize));
+        let list = if rows > 0 { rows as f32 * LINE + 44.0 } else { 0.0 };
+        let r = whole(Rect::from_center_size(all.center() - vec2(0.0, if rows > 0 { 0.0 } else { 40.0 }), vec2(520.0, 160.0 + list)));
         bevel(ui, &th, r, th.panel, false);
         let bar = Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2(r.width() - 2.0, 26.0));
         let (x, w) = (r.min.x + 16.0, r.width() - 32.0);
@@ -1951,10 +1983,32 @@ impl App {
             progress(ui, &th, Rect::from_min_size(pos2(x, r.min.y + 88.0), vec2(w, 22.0)), run.prog.share());
             // ein Server meldet sich erst, wenn er fertig ist
             let what = if cfg!(windows) && done == 0 && !run.path.contains('\\') { "Wenn Shellport nachfragt, bitte dort freigeben".into() } else { format!("{} Einträge gelesen", num(done)) };
-            left(ui, x, r.min.y + 132.0, &what, font(13.0), th.soft, w - 110.0);
-            let mut c = ui.new_child(egui::UiBuilder::new().id_salt("stoppen").max_rect(Rect::from_min_max(pos2(r.max.x - 116.0, r.min.y + 119.0), r.max)));
+            left(ui, x, r.min.y + 132.0, &what, font(13.0), th.soft, w - if tops.is_some() { 276.0 } else { 110.0 });
+            let foot = Rect::from_min_size(pos2(x, r.min.y + 119.0), vec2(w, BUTTON));
+            let mut c = ui.new_child(egui::UiBuilder::new().id_salt("stoppen").max_rect(foot).layout(Layout::right_to_left(Align::Center)));
             if (Button { icon: Sign::Stop, ink: Some(th.danger), text: "Stoppen", min: 100.0, ..Default::default() }).show(&mut c, &th).clicked() {
                 acts.push(Act::Stop);
+            }
+            let Some(tops) = tops else { return };
+            let off = done == 0 || run.prog.enough.load(Relaxed);
+            if (Button { text: "Bisheriges zeigen", hint: "Nicht weiterlesen und zeigen, was schon da ist", off, ..Default::default() }).show(&mut c, &th).clicked() {
+                acts.push(Act::Enough);
+            }
+            if rows == 0 {
+                return;
+            }
+            let y = r.min.y + 160.0;
+            ui.painter().rect_filled(Rect::from_min_size(pos2(x, y), vec2(w, 1.0)), 0, th.line);
+            left(ui, x, y + 16.0, "Bisher am größten", font(12.0), th.soft, w);
+            let mut now: Vec<(u64, &str)> = tops.iter().map(|t| (t.1.load(Relaxed), t.0.as_str())).filter(|t| t.0 > 0).collect();
+            now.sort_by(|a, b| b.cmp(a));
+            let room = run.prog.room.load(Relaxed).max(1);
+            for (i, (size, name)) in now.into_iter().take(rows).enumerate() {
+                let y = y + 38.0 + i as f32 * LINE;
+                Sign::Folder.paint(ui.painter(), pos2(x + 8.0, y), 15.0, th.folder);
+                left(ui, x + 22.0, y, name, font(13.0), th.text, w - 250.0);
+                meter(ui, Rect::from_min_size(pos2(x + w - 212.0, y - 6.0), vec2(120.0, 12.0)), size as f32 / room as f32, th.accent, th.mute, th.well);
+                right(ui, x + w, y, &bytes(size), font(13.0), th.text);
             }
         } else {
             title_bar(ui, &th, bar, if self.halted { "Scan gestoppt" } else { "Kein Scan geladen" });
@@ -1986,6 +2040,9 @@ impl App {
             }
             s += if forever { ". Das lässt sich nicht rückgängig machen." } else { ". Platz wird erst frei, wenn der Papierkorb geleert ist." };
             ui.label(egui::RichText::new(s).color(th.soft));
+            if t.partly(id) {
+                ui.label(egui::RichText::new(MORE).color(th.danger));
+            }
         };
         let close = dialog(ctx, &th, &title, body, |ui, _| {
             if forever {
@@ -2033,6 +2090,9 @@ impl App {
             }
             s += " Was gerade benutzt wird, bleibt liegen.";
             ui.label(egui::RichText::new(s).color(th.soft));
+            if ids.iter().any(|&i| t.partly(i)) {
+                ui.label(egui::RichText::new(MORE).color(th.danger));
+            }
         };
         let close = dialog(ctx, &th, &title, body, |ui, _| {
             if (Button { text: "Endgültig löschen", fill: Some(FINAL), ..Default::default() }).show(ui, &th).clicked() {
@@ -2323,7 +2383,9 @@ impl App {
     fn paint(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll();
-        let d = self.data.clone();
+        // Wer ein anderes Laufwerk misst, will nicht das alte sehen. Geht es schnell, flackert auch nichts.
+        let away = self.run.as_ref().is_some_and(|r| r.other && r.since.elapsed() > Duration::from_millis(400));
+        let d = self.data.clone().filter(|_| !away);
         let mut acts = Vec::new();
         self.keys(&ctx, d.as_deref(), &mut acts);
         let th = self.th;
@@ -2332,7 +2394,21 @@ impl App {
         egui::Panel::top("kopf").exact_size(40.0).frame(frame(8, 8, 0, 0)).show(ui, |ui| self.bar(ui, d.as_deref(), &mut acts));
         // Linux liest immer Ordner für Ordner; dort stört nur, was anderen Benutzern gehört
         let locked = d.as_ref().map_or(0, |d| d.tree.errors);
-        if !self.admin && (cfg!(windows) || locked > 0) && !d.as_ref().is_some_and(|d| d.tree.is_remote()) {
+        let missing = d.as_ref().map_or(0, |d| d.tree.missing);
+        if missing > 0 {
+            egui::Panel::top("fehlt").exact_size(34.0).frame(frame(8, 8, 0, 0).fill(map::mix(th.panel, th.notice, 0.22))).show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                    Sign::Warn.paint(ui.painter(), r.center(), 15.0, th.text);
+                    ui.label(format!("Scan vorzeitig beendet: {} Ordner sind noch nicht gelesen und fehlen in den Größen", num(missing)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if (Button { icon: Sign::Rescan, text: "Ganz scannen", ..Default::default() }).show(ui, &th).clicked() {
+                            acts.push(Act::Full(d.as_ref().unwrap().path.clone()));
+                        }
+                    });
+                });
+            });
+        } else if !self.admin && (cfg!(windows) || locked > 0) && !d.as_ref().is_some_and(|d| d.tree.is_remote()) {
             egui::Panel::top("rechte").exact_size(34.0).frame(frame(8, 8, 0, 0).fill(map::mix(th.panel, th.notice, 0.22))).show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
@@ -2629,6 +2705,82 @@ mod tests {
         s.app.forget(gone);
         assert!(!s.app.data.as_ref().unwrap().tree.exists(gone));
         held.join().unwrap();
+    }
+
+    fn texts(out: &egui::FullOutput) -> String {
+        fn walk(s: &egui::Shape, all: &mut String) {
+            match s {
+                egui::Shape::Text(t) => *all += &format!("{}\n", t.galley.text()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, all)),
+                _ => {}
+            }
+        }
+        let mut all = String::new();
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut all));
+        all
+    }
+
+    /// Lange Scans: schon beim Lesen etwas sehen, vorzeitig aufhören, und nichts Falsches glauben.
+    #[test]
+    fn bisheriges_zeigen() {
+        let mut s = Stage::new("bisher");
+        let big = s.dir.join("viele");
+        for i in 0..1200 {
+            let x = big.join(format!("{}/{}/{i}", i % 4, i % 40));
+            std::fs::create_dir_all(&x).unwrap();
+            std::fs::write(x.join("datei"), vec![1u8; 5000]).unwrap();
+        }
+        let ctx = s.ctx.clone();
+        // auf einem ausgelasteten Rechner kommt das Beenden auch mal zu spät
+        for _ in 0..50 {
+            s.app.act(&ctx, Act::Full(big.display().to_string()));
+            let prog = s.app.run.as_ref().unwrap().prog.clone();
+            assert!(s.app.run.as_ref().unwrap().other == (s.app.data.as_ref().unwrap().path != big.display().to_string()));
+            while prog.done.load(Relaxed) < 100 {
+                std::hint::spin_loop();
+            }
+            s.app.act(&ctx, Act::Enough);
+            s.settle();
+            if s.app.data.as_ref().unwrap().tree.missing > 0 {
+                break;
+            }
+        }
+        let d = s.app.data.clone().unwrap();
+        let t = &d.tree;
+        assert!(t.missing > 0 && t.partly(t.root) && s.app.before.is_none());
+        let all = texts(&s.step(vec![]));
+        assert!(all.contains("vorzeitig beendet") && all.contains(&format!("> {}", bytes(t.alloc(t.root)))), "{all}");
+        // vor dem Löschen steht dabei, dass mehr darin liegen kann
+        let half = *t.kids(t.root).iter().find(|&&k| t.partly(k)).unwrap();
+        s.app.act(&ctx, Ask::one(half, false));
+        s.step(vec![]);
+        assert!(texts(&s.step(vec![])).contains(MORE));
+        s.key(K::Escape);
+        drop(d);
+        // F5 holt den Rest
+        s.key(K::F5);
+        s.settle();
+        let t = &s.app.data.as_ref().unwrap().tree;
+        assert_eq!((t.missing, t.size(t.root)), (0, 6_000_000));
+        assert!(!texts(&s.step(vec![])).contains("vorzeitig beendet"));
+
+        // beim Lesen: die Anzeige mit den obersten Ordnern
+        let (tx, rx) = channel();
+        let prog = Arc::new(Progress::default());
+        prog.tops.get_or_init(|| [("Nichts", 0), ("Musik", 7 << 20), ("Videos", 9 << 30)].map(|x| (x.0.to_string(), x.1.into())).into());
+        prog.done.store(5000, Relaxed);
+        s.app.run = Some(Running { path: "D:\\".into(), prog: prog.clone(), rx, since: Instant::now(), other: true });
+        assert!(!texts(&s.step(vec![])).contains("wird gescannt"), "kurze Scans flackern nicht");
+        s.app.run.as_mut().unwrap().since -= Duration::from_secs(3);
+        let all = texts(&s.step(vec![]));
+        let place = |what: &str| all.find(what).unwrap_or_else(|| panic!("{what} fehlt in {all}"));
+        assert!(place("D:\\ wird gescannt") < place("Videos") && place("Videos") < place("Musik") && !all.contains("Nichts"));
+        place("Bisheriges zeigen");
+        assert!(!all.contains("film.mp4"), "der alte Ordner ist nicht mehr zu sehen");
+        // gestoppt: wieder der Stand davor
+        s.key(K::Escape);
+        assert!(prog.stop.load(Relaxed) && texts(&s.step(vec![])).contains("viele"));
+        drop(tx);
     }
 
     #[test]

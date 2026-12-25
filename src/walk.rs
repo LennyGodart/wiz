@@ -1,7 +1,7 @@
 //! Ordner für Ordner lesen: ohne Adminrechte, für einzelne Ordner, Netzlaufwerke, exFAT.
 use crate::names::{Arena, ExtCache, ExtTable, NameWriter, Seen};
 use crate::nodes::Store;
-use crate::tree::{flags, Node, Tree, DIR};
+use crate::tree::{flags, Node, Tree, DIR, PART, UNREAD};
 use crate::sys::{self, Edge};
 use crate::Progress;
 use rayon::prelude::*;
@@ -36,6 +36,8 @@ pub(crate) struct Shared<'a> {
     pub dirs: Option<Mutex<Vec<(u64, u32)>>>,
     /// Unterordner, die sich nicht (ganz) lesen ließen
     pub errors: AtomicU64,
+    /// Ordner, die nach `Progress::enough` nicht mehr an die Reihe kamen
+    missed: Mutex<Vec<u32>>,
     /// Dateien mit mehreren Namen, die schon gezählt sind
     twins: Mutex<HashSet<u64>>,
     edges: sys::Edges,
@@ -44,7 +46,7 @@ pub(crate) struct Shared<'a> {
 impl<'a> Shared<'a> {
     /// `ids`: Kennungen der Ordner mitlesen
     pub fn new(root: &Path, prog: &'a Progress, arena: &'a Arena, table: &'a ExtTable, ids: bool) -> Self {
-        Shared { prog, arena, table, seen: Seen::default(), store: Store::new(), dirs: ids.then(Mutex::default), errors: AtomicU64::new(0), twins: Mutex::default(), edges: sys::Edges::new(root) }
+        Shared { prog, arena, table, seen: Seen::default(), store: Store::new(), dirs: ids.then(Mutex::default), errors: AtomicU64::new(0), missed: Mutex::default(), twins: Mutex::default(), edges: sys::Edges::new(root) }
     }
 }
 
@@ -59,18 +61,29 @@ pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Result
     let rs = root.to_string_lossy().into_owned();
     let own = if cfg!(windows) { 0 } else { sys::file_size(&rs).map_or(0, |x| x.1) };
     all.store.add(&[Node { alloc: own, name: NameWriter::new(&arena).push_str(&rs).at, tag: DIR, ..Default::default() }]);
-    let top = folder(&rs, 0, &all, None);
+    let top = list(&rs, 0, &all, None, Sum::Top);
     prog.go_on()?;
     crate::prof("Ordner gelesen", t0.elapsed());
     #[cfg_attr(not(windows), allow(unused_variables))]
-    let Shared { store, dirs, errors, .. } = all;
+    let Shared { store, dirs, errors, missed, .. } = all;
     #[cfg(windows)]
     if let (Some(t), Some(d)) = (&mut trail, dirs) {
         t.add(d.into_inner().unwrap());
     }
-    let mut t = Tree::new(store.done(), arena, table, 0, root.to_path_buf());
+    let (mut nodes, missed) = (store.done(), missed.into_inner().unwrap());
+    for &i in &missed {
+        nodes[i as usize].tag |= UNREAD;
+        let mut up = i;
+        while nodes[up as usize].tag & PART == 0 {
+            nodes[up as usize].tag |= PART;
+            up = nodes[up as usize].parent;
+        }
+    }
+    let mut t = Tree::new(nodes, arena, table, 0, root.to_path_buf());
     t.finish();
-    t.trail = trail;
+    t.missing = missed.len() as u64;
+    // was fehlt, holt nur ein ganzer Scan
+    t.trail = trail.filter(|_| missed.is_empty());
     t.errors = errors.into_inner() + !top.ok as u64;
     t.method = method;
     t.secs = t0.elapsed().as_secs_f64();
@@ -90,10 +103,28 @@ pub(crate) struct Block {
     pub ok: bool,
 }
 
+/// Wo mitgezählt wird, was ein Ordner belegt.
+#[derive(Clone, Copy)]
+enum Sum<'a> {
+    None,
+    /// ganz oben: jeder Unterordner bekommt seine eigene Summe in `Progress::tops`
+    Top,
+    In(&'a AtomicU64),
+}
+
 /// Einen Ordner und alles darunter lesen. `parent`: Nummer, die seine Einträge als Ordner bekommen.
 /// `known`: Unterordner (Kennung, Name), die nicht noch einmal gelesen werden sollen.
+#[cfg(windows)]
 pub(crate) fn folder(path: &str, parent: u32, all: &Shared, known: Option<&dyn Fn(u64, &str) -> bool>) -> Block {
-    if all.prog.go_on().is_err() {
+    list(path, parent, all, known, Sum::None)
+}
+
+fn list(path: &str, parent: u32, all: &Shared, known: Option<&dyn Fn(u64, &str) -> bool>, sum: Sum) -> Block {
+    let enough = all.prog.enough.load(Relaxed);
+    if enough || all.prog.go_on().is_err() {
+        if enough {
+            all.missed.lock().unwrap().push(parent);
+        }
         return Block { first: 0, len: 0, ok: true };
     }
     let (arena, table) = (all.arena, all.table);
@@ -137,22 +168,78 @@ pub(crate) fn folder(path: &str, parent: u32, all: &Shared, known: Option<&dyn F
     SPOT.set((key, p, e));
     all.prog.done.fetch_add(block.len as u64, Relaxed);
     all.prog.room.fetch_add(room, Relaxed);
+    if let Sum::In(n) = sum {
+        n.fetch_add(room, Relaxed);
+    }
     if let Some(d) = all.dirs.as_ref().filter(|_| !dirs.is_empty()) {
         d.lock().unwrap().extend(dirs.iter().map(|d| (d.1, block.first + d.0)));
     }
-    dirs.into_par_iter().for_each(|(at, _, name)| {
-        if !folder(&join(path, &name), block.first + at, all, None).ok {
+    let tops = matches!(sum, Sum::Top).then(|| all.prog.tops.get_or_init(|| dirs.iter().map(|d| (d.2.clone(), AtomicU64::new(0))).collect()));
+    dirs.into_par_iter().enumerate().for_each(|(i, (at, _, name))| {
+        let sum = tops.map_or(sum, |t| Sum::In(&t[i].1));
+        if !list(&join(path, &name), block.first + at, all, None, sum).ok {
             all.errors.fetch_add(1, Relaxed);
         }
     });
     block
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 mod tests {
     use crate::{scan, Progress};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// Vorzeitig beendet: Was gelesen ist, stimmt. Was fehlt, ist als fehlend zu erkennen.
+    #[test]
+    fn vorzeitig_beendet() {
+        let d = std::env::temp_dir().join(format!("wiz-halb-{}", std::process::id()));
+        for i in 0..900 {
+            let x = d.join(format!("{}/{}/{i}", i % 9, i % 30));
+            std::fs::create_dir_all(&x).unwrap();
+            std::fs::write(x.join("datei"), [1; 10]).unwrap();
+        }
+        let halfway = || {
+            let prog = Progress::default();
+            let t = std::thread::scope(|s| {
+                s.spawn(|| {
+                    while prog.done.load(Relaxed) < 60 {
+                        std::hint::spin_loop();
+                    }
+                    prog.enough.store(true, Relaxed);
+                });
+                scan(d.to_str().unwrap(), &prog).unwrap()
+            });
+            (t, prog)
+        };
+        // auf einem ausgelasteten Rechner kommt das Beenden auch mal zu spät
+        let (t, prog) = (0..50).map(|_| halfway()).find(|x| x.0.missing > 0).unwrap();
+        let all = 0..t.nodes.len() as u32;
+        let unread: Vec<u32> = all.clone().filter(|&i| t.unread(i)).collect();
+        assert!(!unread.is_empty() && unread.len() as u64 == t.missing, "{} fehlen", unread.len());
+        assert!(all.clone().filter(|&i| t.is_dir(i)).count() > 9);
+        for i in all.filter(|&i| t.is_dir(i)) {
+            let real = std::fs::read_dir(t.path_of(i)).unwrap().count();
+            assert_eq!(t.kids(i).len(), if t.unread(i) { 0 } else { real }, "{}", t.label(i));
+            assert_eq!(t.partly(i), unread.iter().any(|&u| t.is_under(u, i)), "{}", t.label(i));
+        }
+        // die Summen je oberstem Ordner sind dieselben wie im Baum
+        let tops = prog.tops.get().unwrap();
+        assert_eq!(tops.len(), 9);
+        for &k in t.kids(t.root) {
+            let own = t.nodes[k as usize].alloc; // zählt beim Ordner darüber mit
+            assert_eq!(tops.iter().find(|x| x.0 == t.name(k)).unwrap().1.load(Relaxed), t.alloc(k) - own);
+        }
+        #[cfg(windows)]
+        assert!(t.trail.is_none() && crate::changes(&t, &Progress::default()).unwrap().is_none());
+
+        // ohne Abbruch fehlt nichts
+        let t = scan(d.to_str().unwrap(), &Progress::default()).unwrap();
+        assert!(t.missing == 0 && !t.partly(t.root) && t.size(t.root) == 9000);
+        std::fs::remove_dir_all(d).unwrap();
+    }
 
     /// Hardlinks, Verknüpfungen, Ordner selbst: `du` muss auf das Byte dasselbe sagen.
+    #[cfg(not(windows))]
     #[test]
     fn zaehlt_wie_du() {
         let d = std::env::temp_dir().join(format!("wiz-du-{}", std::process::id()));

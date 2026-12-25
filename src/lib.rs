@@ -43,7 +43,7 @@ pub struct Trail;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Zeiten je Schritt nach stderr, wenn WIZ_PROFILE gesetzt ist.
@@ -69,6 +69,10 @@ pub struct Progress {
     pub step: AtomicU32,
     /// abbrechen, das Ergebnis will niemand mehr
     pub stop: AtomicBool,
+    /// Nicht weiterlesen, sondern zeigen, was schon da ist. Geht nur Ordner für Ordner.
+    pub enough: AtomicBool,
+    /// Beim Lesen Ordner für Ordner: die obersten Ordner und was sie bisher belegen
+    pub tops: OnceLock<Vec<(String, AtomicU64)>>,
 }
 
 impl Progress {

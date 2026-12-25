@@ -19,6 +19,10 @@ pub const CLOUD: u32 = 1 << 29;
 pub const SHORT: u32 = 1 << 28;
 /// der Haupteintrag in der MFT ist gelesen
 pub const READ: u32 = 1 << 27;
+/// Ordner, den ein vorzeitig beendeter Scan nicht mehr gelesen hat
+pub const UNREAD: u32 = 1 << 26;
+/// irgendwo darin (oder er selbst) ist ein Ordner `UNREAD`
+pub const PART: u32 = 1 << 25;
 /// Der Rest ist die Nummer der Endung.
 pub const EXT: u32 = (1 << 24) - 1;
 /// So viele größte Dateien merkt sich der Baum.
@@ -133,6 +137,8 @@ pub struct Tree {
     /// größte Dateien, absteigend
     pub biggest: Vec<u32>,
     pub errors: u64,
+    /// so viele Ordner fehlen, weil der Scan vorzeitig beendet wurde
+    pub missing: u64,
     pub secs: f64,
     pub method: String,
 }
@@ -239,6 +245,7 @@ impl Tree {
             ext_order: vec![],
             biggest: vec![],
             errors: 0,
+            missing: 0,
             secs: 0.0,
             method: String::new(),
         }
@@ -249,6 +256,14 @@ impl Tree {
     }
     pub fn is_dir(&self, i: u32) -> bool {
         self.nodes[i as usize].is_dir()
+    }
+    /// Der Scan wurde beendet, bevor dieser Ordner an der Reihe war.
+    pub fn unread(&self, i: u32) -> bool {
+        self.nodes[i as usize].tag & UNREAD != 0
+    }
+    /// In Wirklichkeit liegt hier vielleicht mehr, als der Baum weiß.
+    pub fn partly(&self, i: u32) -> bool {
+        self.nodes[i as usize].tag & PART != 0
     }
     pub fn dir(&self, i: u32) -> Option<&DirAgg> {
         self.dirs.get(*self.dir_ix.get(i as usize)? as usize)
