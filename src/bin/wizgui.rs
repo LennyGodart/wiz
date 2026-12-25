@@ -3374,9 +3374,9 @@ mod tests {
                 _ => Modifiers::NONE,
             };
             let mut events = vec![Event::ModifiersChanged(mods)];
-            match any(20) {
+            match any(21) {
                 0..=7 => {
-                    let at = pos2(any(size.x as usize) as f32, any(size.y as usize) as f32);
+                    let at = pos2(any(size.x as usize + 1) as f32, any(size.y as usize + 1) as f32);
                     events.push(Event::PointerMoved(at));
                     let button = [PointerButton::Primary, PointerButton::Primary, PointerButton::Primary, PointerButton::Secondary, PointerButton::Extra1, PointerButton::Extra2][any(6)];
                     for _ in 0..1 + any(2) {
@@ -3406,7 +3406,8 @@ mod tests {
                         _ => _ = std::fs::write(&one, vec![any(3) as u8; any(3_000_000)]),
                     }
                 }
-                18 => size = [vec2(1440.0, 900.0), vec2(700.0, 420.0), vec2(2560.0, 1400.0), vec2(960.0, 600.0)][any(4)],
+                18 => size = [vec2(1440.0, 900.0), vec2(700.0, 420.0), vec2(2560.0, 1400.0), vec2(960.0, 600.0), vec2(200.0, 90.0), vec2(0.0, 0.0)][any(6)],
+                20 => s.ctx.set_zoom_factor([1.0, 1.0, 1.5, 3.0][any(4)]),
                 // in ein anderes Programm und länger als eine Sekunde später zurück
                 19 if any(2) == 0 => s.app.away = Instant::now().checked_sub(Duration::from_secs(2)),
                 19 if s.app.ask.is_none() => {
