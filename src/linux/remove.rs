@@ -28,6 +28,7 @@ fn words(e: Errno) -> String {
         Errno::ROFS => "das Laufwerk ist schreibgeschützt".into(),
         Errno::BUSY => "wird vom System gerade benutzt".into(),
         Errno::NOTEMPTY => "der Ordner ist nicht leer".into(),
+        Errno::LOOP => "dort liegt jetzt eine Verknüpfung".into(),
         Errno::XDEV => "dort ist ein anderes Laufwerk eingehängt".into(),
         e => io::Error::from(e).to_string(),
     }
@@ -65,7 +66,8 @@ impl Run<'_> {
     }
 
     /// `at` ist der Ordner, in dem `name` liegt; er dient nur für Meldungen.
-    fn dir(&self, parent: BorrowedFd, name: &CString, at: &Path) -> bool {
+    /// `keep`: nur leeren, der Ordner selbst bleibt.
+    fn dir(&self, parent: BorrowedFd, name: &CString, at: &Path, keep: bool) -> bool {
         if self.job.stop.load(Relaxed) {
             return false;
         }
@@ -100,10 +102,10 @@ impl Run<'_> {
         }
         let here = fd.as_fd();
         all &= files.par_iter().with_min_len(64).map(|f| !self.job.stop.load(Relaxed) && self.file(here, f, &p)).reduce(|| true, |a, b| a & b);
-        all &= dirs.par_iter().map(|d| self.dir(here, d, &p)).reduce(|| true, |a, b| a & b);
+        all &= dirs.par_iter().map(|d| self.dir(here, d, &p, false)).reduce(|| true, |a, b| a & b);
         drop(fd);
         // Blieb darin etwas übrig, ist der Grund schon gemeldet
-        all && self.check(|| p, rfs::unlinkat(parent, name, AtFlags::REMOVEDIR))
+        all && (keep || self.check(|| p, rfs::unlinkat(parent, name, AtFlags::REMOVEDIR)))
     }
 }
 
@@ -134,6 +136,11 @@ fn more_files() {
 
 /// Sofort und endgültig löschen.
 pub fn forever(path: &str, job: &Job) -> Result<(), Trouble> {
+    once(path, false, job)
+}
+
+/// `keep`: von einem Ordner nur den Inhalt.
+pub fn once(path: &str, keep: bool, job: &Job) -> Result<(), Trouble> {
     if !ready(path)? {
         return Ok(());
     }
@@ -145,7 +152,11 @@ pub fn forever(path: &str, job: &Job) -> Result<(), Trouble> {
     let go = || -> Result<(), Errno> {
         let up = rfs::open(at, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
         let s = rfs::statat(&up, &name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(s.st_mode) == FileType::Directory { run.dir(up.as_fd(), &name, at) } else { run.file(up.as_fd(), &name, at) };
+        match FileType::from_raw_mode(s.st_mode) {
+            FileType::Directory => run.dir(up.as_fd(), &name, at, keep),
+            FileType::Symlink if keep => return Err(Errno::LOOP),
+            _ => run.file(up.as_fd(), &name, at),
+        };
         Ok(())
     };
     go().map_err(|e| trouble(path, words(e)))?;
@@ -314,7 +325,7 @@ mod tests {
         let job = Job::default();
         let run = Run { job: &job, left: AtomicU64::new(0), bad: Mutex::new(None) };
         let up = rfs::open(&d, OFlags::PATH | OFlags::DIRECTORY, Mode::empty()).unwrap();
-        assert!(!run.dir(up.as_fd(), &CString::new("a").unwrap(), &d));
+        assert!(!run.dir(up.as_fd(), &CString::new("a").unwrap(), &d, false));
         assert_eq!(run.bad.into_inner().unwrap(), Some((m.clone(), Errno::XDEV)));
         assert!(m.join("wichtig").exists());
         assert!(std::process::Command::new("umount").arg(&m).status().unwrap().success());

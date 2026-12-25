@@ -28,6 +28,10 @@ pub struct Trail {
     disk: String,
     journal: u64,
     next: u64,
+    /// Kennung des gescannten Ordners selbst
+    top: u64,
+    /// ließen sich zuletzt nicht lesen, obwohl sich darin etwas geändert hat
+    again: Vec<u64>,
     /// (Kennung bei NTFS, Knoten) aller gelesenen Ordner, nach Kennung sortiert
     dirs: Vec<(u64, u32)>,
     /// Offene Dateien und ihr Ordner: Weiteres Wachsen meldet Windows erst beim Schließen. None =
@@ -60,9 +64,10 @@ fn query(f: &File) -> Result<[u64; 3], String> {
 }
 
 /// Alle Meldungen ab `from` und die neue Position.
-fn changes(f: &File, journal: u64, from: u64) -> Result<(Vec<Change>, u64), String> {
+fn changes(f: &File, journal: u64, from: u64, prog: &Progress) -> Result<(Vec<Change>, u64), String> {
     let (mut out, mut pos, mut buf) = (Vec::new(), from, vec![0u64; 128 << 10]);
     loop {
+        prog.go_on()?;
         // Position, alle Gründe, nicht warten, Nummer des Journals
         let n = ioctl(f, READ, &[pos, u32::MAX as u64, 0, 0, journal], &mut buf)?;
         if n < 8 {
@@ -116,7 +121,7 @@ impl Trail {
             return None; // hinter einer Verknüpfung auf ein anderes Laufwerk
         }
         let [journal, _, next] = query(&open(&disk).ok()?).ok()?;
-        Some(Trail { disk, journal, next, dirs: vec![(id, 0)], open: None })
+        Some(Trail { disk, journal, next, top: id, again: vec![], dirs: vec![(id, 0)], open: None })
     }
 
     /// Die übrigen gelesenen Ordner: (Kennung, Knoten)
@@ -132,7 +137,7 @@ impl Trail {
     }
 
     /// Was neu zu lesen ist, dazu die neue Position und die offenen Dateien.
-    fn pull(&self) -> Result<(HashSet<u64>, u64, HashMap<u64, u64>), String> {
+    fn pull(&self, prog: &Progress) -> Result<(HashSet<u64>, u64, HashMap<u64, u64>), String> {
         let f = open(&self.disk)?;
         let [journal, first, next] = query(&f)?;
         if journal != self.journal {
@@ -143,9 +148,11 @@ impl Trail {
         }
         // gültig sind nur Grenzen zwischen Meldungen, bei jedem Vielfachen von 4096 ist eine
         let from = if self.open.is_some() { self.next } else { first.max(self.next.saturating_sub(OPEN) & !4095) };
-        let (list, next) = changes(&f, journal, from)?;
+        let (list, next) = changes(&f, journal, from, prog)?;
         let mut open = self.open.clone().unwrap_or_default();
-        Ok((due(&list, self.next, &mut open), next, open))
+        let mut ids = due(&list, self.next, &mut open);
+        ids.extend(&self.again);
+        Ok((ids, next, open))
     }
 }
 
@@ -155,7 +162,11 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
     if old.arena.crowded() {
         return Err("Namensspeicher voll".into());
     }
-    let (ids, next, open) = trail.pull()?;
+    // Umbenannt, gelöscht oder neu angelegt: davon steht im Journal nichts, was wiz zuordnen könnte
+    if sys::file_id(&old.root_path.to_string_lossy()).is_none_or(|id| id.1 != trail.top) {
+        return Err("der Ordner selbst ist nicht mehr derselbe".into());
+    }
+    let (ids, next, open) = trail.pull(prog)?;
     let list: HashSet<u32> = ids.into_iter().filter_map(|i| trail.node(i)).filter(|&n| old.dir(n).is_some()).collect();
     prof(&format!("  Journal: {} Ordner neu zu lesen", list.len()), t0.elapsed());
 
@@ -183,14 +194,21 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
     const OFF: u32 = NONE - 1;
     let mut place = vec![NONE; items.len()];
     let mut tops: Vec<(u32, Range<usize>)> = Vec::new();
+    let mut missed: HashSet<u32> = HashSet::new();
     for (d, b) in read {
         let all = b.first as usize..(b.first + b.len) as usize;
         // schon mit dem Ordner darüber verschwunden, oder jetzt unlesbar: dann bleibt es, wie es war
         if nodes[d as usize].name == 0 || !b.ok {
+            missed.extend((!b.ok).then_some(d));
             place[all].fill(OFF);
             continue;
         }
-        let mut had: HashMap<&str, u32> = old.kids(d).iter().map(|&k| (old.name(k), k)).collect();
+        let mut gone: Vec<u32> = Vec::new();
+        let mut had: HashMap<&str, u32> = HashMap::new();
+        for &k in old.kids(d) {
+            // Namen mit ungültigen Zeichen können gleich aussehen, die kommen einfach neu dazu
+            gone.extend(had.insert(old.name(k), k));
+        }
         for i in all.clone() {
             let (n, name) = (&items[i], aside.get(items[i].name));
             let Some(&k) = had.get(name).filter(|&&k| old.is_dir(k) == n.is_dir() && !new.contains(&(i as u32))) else { continue };
@@ -202,8 +220,11 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
             place[i] = OFF; // erledigt
         }
         // übrig ist, was es nicht mehr gibt
-        let mut gone: Vec<u32> = had.into_values().collect();
+        gone.extend(had.into_values());
         while let Some(i) = gone.pop() {
+            if nodes[i as usize].name == 0 {
+                continue; // `i` lag in einem Ordner, der schon an der Reihe war
+            }
             nodes[i as usize] = Node::default();
             free.push(i);
             count += 1;
@@ -215,6 +236,7 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
     for (_, all) in tops.extract_if(.., |(d, _)| nodes[*d as usize].name == 0) {
         place[all].fill(OFF);
     }
+    let again = trail.dirs.iter().filter(|d| missed.contains(&d.1) && nodes[d.1 as usize].name != 0).map(|d| d.0).collect();
     let mut dirs: Vec<(u64, u32)> = trail.dirs.par_iter().copied().filter(|d| nodes[d.1 as usize].name != 0).collect();
     let mut names = NameWriter::new(&old.arena);
     let mut put = |i: usize, parent: u32| {
@@ -244,7 +266,7 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
     let mut t = Tree::new(nodes, old.arena.clone(), old.table.clone(), old.root, old.root_path.clone());
     t.metric = old.metric;
     t.finish();
-    let mut trail = Trail { disk: trail.disk.clone(), journal: trail.journal, next, dirs: Vec::new(), open: Some(open) };
+    let mut trail = Trail { disk: trail.disk.clone(), journal: trail.journal, next, top: trail.top, again, dirs: Vec::new(), open: Some(open) };
     trail.add(dirs);
     t.trail = Some(trail);
     t.follows = true;
@@ -337,6 +359,74 @@ mod tests {
                 let _ = fs::rename(top.join(format!("c/{}", i % 7)), top.join(format!("c/d/{i}")));
             }
             check(&mut t, "durcheinander");
+        }
+        fs::remove_dir_all(&top).unwrap();
+    }
+
+    /// Gleicher Name, neuer Ordner: Welcher der beiden zuerst an der Reihe ist, ist Zufall.
+    #[test]
+    fn jede_nummer_nur_einmal() {
+        let top = std::env::temp_dir().join(format!("wiz-spur-neu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        let fill = |round: usize| {
+            for i in 0..12 {
+                let d = top.join(format!("p/bau/{}{}", if i < 6 { "fest" } else { "wechselnd" }, if i < 6 { i } else { i + round * 100 }));
+                fs::create_dir_all(&d).unwrap();
+                fs::write(d.join("a.o"), vec![1u8; 5000 + i]).unwrap();
+            }
+            fs::write(top.join(format!("p/{round}.log")), "x").unwrap();
+        };
+        fill(0);
+        let prog = Progress::default();
+        let mut t = crate::scan(top.to_str().unwrap(), &prog).unwrap();
+        for round in 1..25 {
+            fs::remove_dir_all(top.join("p/bau")).unwrap();
+            fill(round);
+            t = rescan(&t, &prog, Instant::now()).unwrap();
+            assert_eq!(all(&t), all(&crate::scan(top.to_str().unwrap(), &prog).unwrap()), "Runde {round}");
+        }
+        fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[test]
+    fn der_ordner_selbst_ist_ein_anderer() {
+        let top = std::env::temp_dir().join(format!("wiz-spur-top-{}", std::process::id()));
+        let (here, there) = (top.join("a/hier"), top.join("weg"));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(&here).unwrap();
+        fs::write(here.join("1.txt"), "1").unwrap();
+        let prog = Progress::default();
+        let t = crate::scan(here.to_str().unwrap(), &prog).unwrap();
+        // der Ordner darüber umbenannt: ihn gibt es dort nicht mehr
+        fs::rename(top.join("a"), &there).unwrap();
+        assert!(rescan(&t, &prog, Instant::now()).is_err() && crate::rescan(&t, &prog).is_err());
+        // an seiner Stelle steht ein neuer: alles lesen, danach geht es wieder schnell
+        fs::create_dir_all(&here).unwrap();
+        fs::write(here.join("2.txt"), "22").unwrap();
+        assert!(rescan(&t, &prog, Instant::now()).is_err());
+        let t = crate::rescan(&t, &prog).unwrap();
+        fs::write(here.join("3.txt"), "333").unwrap();
+        let t = rescan(&t, &prog, Instant::now()).unwrap();
+        assert_eq!(all(&t).iter().map(|x| x.2).collect::<Vec<_>>(), [2, 3]);
+        fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[test]
+    fn unlesbare_zeichen_im_namen() {
+        use std::os::windows::ffi::OsStringExt;
+        let top = std::env::temp_dir().join(format!("wiz-spur-zeichen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(&top).unwrap();
+        // zwei halbe Zeichen, beide werden als dasselbe Ersatzzeichen angezeigt
+        for half in [0xD800u16, 0xD801] {
+            fs::write(top.join(std::ffi::OsString::from_wide(&[half])), "1").unwrap();
+        }
+        let prog = Progress::default();
+        let mut t = crate::scan(top.to_str().unwrap(), &prog).unwrap();
+        for i in 0..5 {
+            fs::write(top.join(format!("{i}.txt")), "1").unwrap();
+            t = rescan(&t, &prog, Instant::now()).unwrap();
+            assert_eq!(t.dir(t.root).unwrap().files, 3 + i);
         }
         fs::remove_dir_all(&top).unwrap();
     }

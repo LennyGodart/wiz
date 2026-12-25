@@ -48,7 +48,7 @@ fn twins(path: &str, most: usize) -> Result<(), String> {
     for s in found.sets.iter().take(most) {
         println!("{:>10}  {} mal {}", human(s.spare()), s.files.len(), human(s.size));
         for f in &s.files {
-            println!("            {}", t.label(f.0));
+            println!("            {}", t.label(f.id));
         }
     }
     println!("{:>10}  doppelt in {} Gruppen, {} Dateien nicht lesbar", human(found.sets.iter().map(|s| s.spare()).sum()), found.sets.len(), found.skipped);

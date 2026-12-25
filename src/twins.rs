@@ -22,8 +22,30 @@ const ENDS: usize = 4096;
 pub struct Set {
     /// Größe jeder einzelnen
     pub size: u64,
-    /// (Knoten, Änderung in Unix-Sekunden), die älteste zuerst
-    pub files: Vec<(u32, u32)>,
+    /// die älteste zuerst
+    pub files: Vec<Twin>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Twin {
+    pub id: u32,
+    /// Änderung in Unix-Sekunden
+    pub mtime: u32,
+    /// Prüfsumme des Pfads. Nach einem Rescan kann die Nummer einer anderen Datei gehören
+    place: u64,
+}
+
+fn place(path: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    h.write(path.as_bytes());
+    h.finish()
+}
+
+impl Twin {
+    /// Steht sie im Baum noch genauso da wie bei der Suche?
+    pub fn here(&self, t: &Tree, size: u64) -> bool {
+        t.exists(self.id) && t.nodes[self.id as usize].size == size && t.mtime(self.id) == self.mtime && place(&t.label(self.id)) == self.place
+    }
 }
 
 impl Set {
@@ -98,7 +120,7 @@ impl Search {
             alike.into_par_iter().with_max_len(1).flat_map_iter(|(size, g)| equal(size, g, &skipped, prog).into_iter().map(move |files| Set { size, files })).collect()
         });
         prog.go_on().map_err(|_| "Suche gestoppt")?;
-        sets.sort_by_key(|s| (std::cmp::Reverse(s.spare()), s.files[0].0));
+        sets.sort_by_key(|s| (std::cmp::Reverse(s.spare()), s.files[0].id));
         Ok(Found { sets, skipped: skipped.into_inner() })
     }
 }
@@ -149,8 +171,13 @@ fn unix(m: &std::fs::Metadata) -> u32 {
 }
 
 /// Gibt es diese Datei noch, unverändert seit dem Scan?
-pub fn still(path: &str, size: u64, mtime: u32) -> bool {
+fn still(path: &str, size: u64, mtime: u32) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size && unix(&m) == mtime)
+}
+
+/// Beide (Pfad, Änderung) noch unverändert, und wirklich zwei Dateien statt zwei Wege zur selben?
+pub fn both(a: (&str, u32), b: (&str, u32), size: u64) -> bool {
+    still(a.0, size, a.1) && still(b.0, size, b.1) && matches!((sys::file_id(a.0), sys::file_id(b.0)), (Some(x), Some(y)) if x != y)
 }
 
 /// Nach Anfang und Ende trennen. Mehrere Namen derselben Datei belegen keinen Platz, einer genügt.
@@ -201,7 +228,7 @@ fn fill(file: &mut File, buf: &mut [u8], n: usize) -> bool {
 }
 
 /// Alle nebeneinander lesen und trennen, sobald sich ein Stück unterscheidet.
-fn equal(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Vec<(u32, u32)>> {
+fn equal(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Vec<Twin>> {
     struct Open {
         one: One,
         file: File,
@@ -253,7 +280,7 @@ fn equal(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Ve
         let mut c: Vec<One> = c.into_iter().map(|f| f.one).filter(|f| still(&f.path, size, f.mtime)).collect();
         c.sort_by(|a, b| (a.mtime, a.path.len(), &a.path).cmp(&(b.mtime, b.path.len(), &b.path)));
         if c.len() > 1 {
-            out.push(c.iter().map(|f| (f.id, f.mtime)).collect());
+            out.push(c.iter().map(|f| Twin { id: f.id, mtime: f.mtime, place: place(&f.path) }).collect());
         }
     }
     out
@@ -296,7 +323,7 @@ mod tests {
         let t = crate::scan(top.to_str().unwrap(), &Progress::default()).unwrap();
         let prog = Progress::default();
         let found = Search::new(&t, t.root, 0).run(&prog).unwrap();
-        let mut got: Vec<Vec<&str>> = found.sets.iter().map(|s| s.files.iter().map(|f| t.name(f.0)).collect()).collect();
+        let mut got: Vec<Vec<&str>> = found.sets.iter().map(|s| s.files.iter().map(|f| t.name(f.id)).collect()).collect();
         got[1].sort();
         assert_eq!(got, [vec!["film (2).mp4", "film.mp4", "Kopie von film.mp4"], vec!["eins", "zwei"]]);
         assert_eq!((found.sets[0].spare(), found.skipped), (2 * N as u64, 0));

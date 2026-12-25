@@ -242,7 +242,7 @@ impl Server {
         for s in found.sets.iter().take(most) {
             let _ = writeln!(out, "{:>10} zu viel, {} mal {}", human(s.spare()), s.files.len(), human(s.size));
             for f in &s.files {
-                let _ = writeln!(out, "            {}", t.label(f.0));
+                let _ = writeln!(out, "            {}", t.label(f.id));
             }
         }
         if found.sets.len() > most {

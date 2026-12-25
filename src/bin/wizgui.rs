@@ -29,7 +29,7 @@ use wiz::remove::{self, Job, Trouble};
 use wiz::clean;
 use wiz::search::Wanted;
 use wiz::sys::{self, DriveInfo};
-use wiz::twins::still;
+use wiz::twins;
 use wiz::{Metric, Progress, Tree, NONE};
 
 const ROW: f32 = 22.0;
@@ -233,6 +233,7 @@ impl Ask {
     }
 }
 
+#[derive(Clone)]
 struct Target {
     path: String,
     files: u64,
@@ -240,6 +241,8 @@ struct Target {
     inside: bool,
     /// Doppelte Datei: Größe und Änderung, dazu Pfad und Änderung der anderen, die bleibt
     twin: Option<(u64, u32, String, u32)>,
+    /// Notiz des Papierkorbs, die danach weg kann
+    note: Option<String>,
 }
 
 /// Ein Löschwunsch. Die Pfade zählen, die Nummern gelten nur für den Stand `version`.
@@ -257,50 +260,47 @@ struct Wish {
 
 impl Wish {
     fn several(&self) -> bool {
-        self.tidy || self.list.len() > 1
+        self.tidy || self.list.len() > 1 || self.list.iter().any(|x| x.note.is_some())
     }
 }
 
 /// Mehrere Dinge löschen. Was nicht geht, wird nur gezählt.
-fn clear(list: &[Target], forever: bool, job: &Job) -> Result<(), Trouble> {
-    let mut left = 0;
-    let mut go = Vec::new();
+fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
+    let (mut bad, mut kept) = (None, 0);
     for x in list {
         // Ist die andere inzwischen weg oder verändert, wäre das hier die letzte
-        if x.twin.as_ref().is_none_or(|(size, mine, keep, theirs)| still(&x.path, *size, *mine) && still(keep, *size, *theirs)) {
-            go.push((x.path.clone(), x.inside, x.files));
+        if x.twin.as_ref().is_some_and(|(size, mine, keep, theirs)| !twins::both((&x.path, *mine), (keep, *theirs), *size)) {
+            kept += 1;
+            continue;
+        }
+        let res = if forever {
+            remove::sweep(&x.path, x.inside, x.note.as_deref(), job)
+        } else if job.stop.load(Relaxed) {
+            Err(Trouble { stopped: true, ..Default::default() })
         } else {
-            left += 1;
-        }
-    }
-    let mut res = if forever {
-        remove::sweep(&go.into_iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(), job)
-    } else {
-        let mut all = Ok(());
-        for (path, _, files) in &go {
-            if job.stop.load(Relaxed) {
-                return Err(Trouble { stopped: true, ..Default::default() });
-            }
-            job.done.fetch_add(*files, Relaxed);
-            match remove::to_bin(path) {
-                Err(t) if t.stopped => return Err(t),
-                Err(t) => all = Err(Trouble { left: t.left + all.as_ref().err().map_or(0, |a: &Trouble| a.left), ..t }),
-                Ok(()) => {}
+            remove::to_bin(&x.path).map(|()| _ = job.done.fetch_add(x.files, Relaxed))
+        };
+        if let Err(t) = res {
+            let halt = t.stopped;
+            bad = Some(t.after(bad.take()));
+            if halt {
+                break;
             }
         }
-        all
-    };
-    if left > 0 {
-        let t = res.err().unwrap_or_default();
-        res = Err(Trouble { left: t.left + left, ..t });
     }
-    res
+    Report { res: bad.map_or(Ok(()), Err), kept }
+}
+
+struct Report {
+    res: Result<(), Trouble>,
+    /// blieben liegen, weil die andere Kopie weg oder verändert ist
+    kept: u64,
 }
 
 struct Deleting {
     wish: Wish,
     job: Arc<Job>,
-    rx: Receiver<Result<(), Trouble>>,
+    rx: Receiver<Report>,
 }
 
 struct Stuck {
@@ -534,8 +534,8 @@ impl App {
             }
         }
         if let Some(res) = self.bin.as_ref().and_then(|b| b.rx.try_recv().ok()) {
-            let w = self.bin.take().unwrap().wish;
-            self.removed(w, res);
+            let b = self.bin.take().unwrap();
+            self.removed(b.wish, res, b.job.done.load(Relaxed));
         }
         if let Some(e) = self.tidy.poll(self.data.as_ref().map(|d| &d.tree)) {
             self.say(e, true);
@@ -549,17 +549,21 @@ impl App {
         // Sind die Nummern dieselben (in der MFT immer), bleiben Auswahl und offene Ordner
         let keep = same && (t.follows || t.mark.is_some() && old.as_ref().is_some_and(|o| o.tree.mark.is_some()));
         self.before = if same { old.as_ref().map(|o| o.tree.alloc(o.tree.root)) } else { None };
-        if keep {
-            self.open.retain(|&i| t.dir(i).is_some());
-            self.sel = self.sel.filter(|&i| t.exists(i));
-            self.more.retain(|&i| t.exists(i));
-            if t.dir(self.root).is_none() {
+        if let Some(o) = old.as_ref().filter(|_| keep) {
+            // Freie Nummern werden neu vergeben. Dasselbe ist nur, was noch am selben Ort liegt
+            let same = |i: u32| t.exists(i) && o.tree.exists(i) && t.is_dir(i) == o.tree.is_dir(i) && t.label(i) == o.tree.label(i);
+            self.open.retain(|&i| same(i) && t.dir(i).is_some());
+            self.sel = self.sel.filter(|&i| same(i));
+            self.anchor = self.anchor.filter(|&i| same(i));
+            self.more.retain(|&i| same(i));
+            self.tidy.keep(same);
+            if !same(self.root) || t.dir(self.root).is_none() {
                 self.root = t.root;
             }
             if let Focus::Ext(e) = self.focus {
                 // Endungen werden bei jedem Scan neu nummeriert
-                let name = old.as_ref().map(|o| o.tree.exts[e as usize].name.clone()).unwrap_or_default();
-                self.focus = t.exts.iter().position(|x| x.name == name).map_or(Focus::All, |i| Focus::Ext(i as u32));
+                let name = &o.tree.exts[e as usize].name;
+                self.focus = t.exts.iter().position(|x| x.name == *name).map_or(Focus::All, |i| Focus::Ext(i as u32));
             }
         } else {
             self.tidy.reset();
@@ -688,6 +692,14 @@ impl App {
         }
     }
 
+    /// Reiter wechseln. Mehrfach ausgewählt bleibt nur, was man auch sieht.
+    fn turn(&mut self, to: Tab) {
+        if self.tab != to {
+            self.tab = to;
+            self.more.clear();
+        }
+    }
+
     fn is_on(&self, id: u32) -> bool {
         self.sel == Some(id) || self.more.contains(&id)
     }
@@ -744,7 +756,7 @@ impl App {
             }
             Act::Reveal(id) => {
                 if self.tab != Tab::Files {
-                    self.tab = Tab::Folders;
+                    self.turn(Tab::Folders);
                 }
                 if ctx.input(|i| i.modifiers.command) { self.add(id) } else { self.pick(Some(id)) }
                 self.reveal(id);
@@ -752,6 +764,14 @@ impl App {
             Act::Toggle(id) => {
                 if !self.open.remove(&id) {
                     self.open.insert(id);
+                } else if let Some(d) = &self.data {
+                    // zugeklappt: Was darin ausgewählt war, sieht jetzt niemand mehr
+                    let hidden = |i: u32| i != id && d.tree.is_under(i, id);
+                    self.more.retain(|&i| !hidden(i));
+                    if self.sel.is_some_and(hidden) {
+                        self.more.remove(&id);
+                        (self.sel, self.anchor) = (Some(id), Some(id));
+                    }
                 }
                 self.rows = None;
             }
@@ -771,16 +791,20 @@ impl App {
                 let Some(d) = self.data.clone() else { return };
                 let t = &d.tree;
                 ids.retain(|&i| t.exists(i) && removable(t, i));
+                let gone: HashSet<u32> = ids.iter().copied().collect();
+                let mut list = Vec::new();
+                ids.retain(|&i| {
+                    let Ok(twin) = (if tidy { self.tidy.other(t, i, &gone) } else { Ok(None) }) else { return false };
+                    list.push(Target {
+                        path: t.label(i),
+                        files: t.dir(i).map_or(1, |x| x.files as u64),
+                        inside: tidy && self.tidy.inside(i),
+                        twin: twin.map(|(size, me, keep)| (size, me.mtime, t.label(keep.id), keep.mtime)),
+                        note: clean::note(t, i),
+                    });
+                    true
+                });
                 let Some(&first) = ids.first() else { return };
-                let target = |&i: &u32| Target {
-                    path: t.label(i),
-                    files: t.dir(i).map_or(1, |x| x.files as u64),
-                    inside: tidy && self.tidy.inside(i),
-                    twin: self.tidy.other(i, &ids).filter(|_| tidy).map(|(size, mine, keep, theirs)| (size, mine, t.label(keep), theirs)),
-                };
-                let mut list: Vec<Target> = ids.iter().map(target).collect();
-                // zu einem Stück aus dem Papierkorb gehört die Notiz daneben
-                list.extend(ids.iter().filter_map(|&i| clean::note(t, i)).map(|path| Target { path, files: 0, inside: false, twin: None }));
                 let w = Wish {
                     version: self.version,
                     list,
@@ -839,7 +863,7 @@ impl App {
             }
             Act::Admin => {
                 #[cfg(windows)]
-                if sys::relaunch_admin(&quote(&self.input)) {
+                if sys::relaunch_admin(&arguments(&self.input)) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -1145,7 +1169,7 @@ impl App {
         let row = Rect::from_min_max(pos2(all.min.x, all.min.y + 3.0), pos2(all.max.x, pane.min.y));
         let (to, x) = tabs(ui, &th, row, self.tab, &[(Tab::Folders, "Ordner"), (Tab::Files, "Dateien"), (Tab::Types, "Endungen"), (Tab::Tidy, "Aufräumen")]);
         if let Some(t) = to {
-            self.tab = t;
+            self.turn(t);
             self.scroll = t == Tab::Folders;
         }
 
@@ -1158,7 +1182,7 @@ impl App {
         if r.changed() {
             self.hits = None;
             if !self.query.is_empty() {
-                self.tab = Tab::Files;
+                self.turn(Tab::Files);
             }
         }
         if !self.query.is_empty() {
@@ -1359,7 +1383,13 @@ impl App {
         let th = self.th;
         let t = &d.tree;
         if self.hits.is_none() {
-            self.hits = Some(self.find(d));
+            let h = self.find(d);
+            // andere Suche, anderer Filter: Was nicht mehr in der Liste steht, ist nicht mehr mit ausgewählt
+            if !self.more.is_empty() {
+                let shown: HashSet<u32> = h.ids.iter().copied().collect();
+                self.more.retain(|i| shown.contains(i));
+            }
+            self.hits = Some(h);
         }
         let h = self.hits.as_ref().unwrap();
         let title = format!("Name ({} Treffer, {})", num(h.count as u64), bytes(h.sum));
@@ -1532,7 +1562,7 @@ impl App {
             ui.painter().text(area.center(), Align2::CENTER_CENTER, "Hier liegt nichts", font(13.0), th.soft);
             return;
         }
-        let key = map::Key { root: self.root, px, focus: self.focus, dark: th.dark, version: self.version };
+        let key = map::Key { root: self.root, px, focus: self.focus, query: self.query.clone(), dark: th.dark, version: self.version };
         if self.map.as_ref().is_none_or(|m| m.key != key) {
             let before = self.map.as_ref().map(|m| m.key.root);
             let m = map::build(ui.ctx(), t, &d.kinds, th, key, scale);
@@ -1786,7 +1816,7 @@ impl App {
         let ids: Vec<u32> = ask.ids.iter().copied().filter(|&i| t.exists(i)).collect();
         // Geleerte Zwischenspeicher im Papierkorb brächten keinen Platz
         let bin = !ids.iter().any(|&i| ask.tidy && self.tidy.inside(i) || clean::note(t, i).is_some());
-        let twins = ask.tidy && ids.iter().any(|&i| self.tidy.other(i, &ids).is_some());
+        let twins = ask.tidy && self.tidy.any_twin(&ids);
         let title = if ids.len() == 1 { "1 Eintrag löschen".to_owned() } else { format!("{} Einträge löschen", num(ids.len() as u64)) };
         let body = |ui: &mut Ui| {
             const LINES: usize = 8;
@@ -1886,7 +1916,7 @@ impl App {
         let job = Arc::new(Job::default());
         let ((tx, rx), c, j, forever) = (channel(), ctx.clone(), job.clone(), w.forever);
         if w.several() {
-            let list: Vec<Target> = w.list.iter().map(|x| Target { path: x.path.clone(), files: x.files, inside: x.inside, twin: x.twin.clone() }).collect();
+            let list = w.list.clone();
             std::thread::spawn(move || {
                 let _ = tx.send(clear(&list, forever, &j));
                 sys::refresh_bin();
@@ -1900,24 +1930,42 @@ impl App {
             let closed = close.map_or(Ok(()), |t| {
                 sys::close_users(&t.path, &t.users).map_err(|why| Trouble { why, users: sys::users(&t.path), ..t })
             });
-            let _ = tx.send(closed.and_then(|()| if forever { remove::forever(&path, &j) } else { remove::to_bin(&path) }));
+            let res = closed.and_then(|()| if forever { remove::forever(&path, &j) } else { remove::to_bin(&path) });
+            let _ = tx.send(Report { res, kept: 0 });
             c.request_repaint();
         });
         self.bin = Some(Deleting { wish: w, job, rx });
     }
 
-    fn removed(&mut self, w: Wish, res: Result<(), Trouble>) {
+    /// `done`: so viele Dateien sind weg.
+    fn removed(&mut self, w: Wish, Report { res, kept }: Report, done: u64) {
         let fresh = w.version == self.version;
         if w.several() {
             // von manchem bleibt der Ordner oder etwas Benutztes übrig: nachsehen statt rechnen
             self.reload();
             self.tidy.clear_marks();
-            let what = if w.forever { "gelöscht" } else { "im Papierkorb" };
-            return match res {
-                Ok(()) => self.say(format!("{} {what}, {}", w.name, bytes(w.size)), false),
-                Err(t) if t.stopped => self.say("Löschen abgebrochen", false),
-                Err(t) => self.say(format!("{} {what}. {} Dateien sind in Benutzung oder gesperrt und bleiben", w.name, num(t.left)), false),
+            if self.sel.iter().chain(&self.more).any(|i| w.ids.contains(i)) {
+                self.pick(None);
+            }
+            let left = match res {
+                Ok(()) => 0,
+                Err(t) if t.stopped => return self.say("Löschen abgebrochen", false),
+                Err(t) => t.left,
             };
+            let what = if w.forever { "gelöscht" } else { "im Papierkorb" };
+            let mut s = match (kept, left) {
+                (0, 0) => format!("{} {what}, {}", w.name, bytes(w.size)),
+                _ if done == 0 => "Nichts gelöscht".into(),
+                (0, _) => format!("{} {what}", w.name),
+                _ => format!("{} von {} Einträgen {what}", num(w.ids.len() as u64 - kept), num(w.ids.len() as u64)),
+            };
+            if kept > 0 {
+                s += &format!(". Von {} hat sich die andere Kopie geändert, darum bleiben sie", if kept == 1 { "1 Datei".into() } else { format!("{} Dateien", num(kept)) });
+            }
+            if left > 0 {
+                s += &format!(". {} Dateien sind in Benutzung oder gesperrt und bleiben", num(left));
+            }
+            return self.say(s, false);
         }
         match res {
             Ok(()) => {
@@ -2114,10 +2162,15 @@ impl App {
     }
 }
 
+/// Fenster ohne OpenGL aufbauen.
+#[cfg(windows)]
+const NO_GL: &str = "--ohne-opengl";
+
 #[cfg(windows)]
 /// Abschließendes \ weglassen: \" würde das Anführungszeichen schlucken.
-fn quote(path: &str) -> String {
-    format!("\"{}\"", path.trim_matches('"').trim_end_matches('\\'))
+fn arguments(path: &str) -> String {
+    let gl = if std::env::args().any(|a| a == NO_GL) { NO_GL } else { "" };
+    format!("\"{}\" {gl}", path.trim_matches('"').trim_end_matches('\\'))
 }
 
 fn main() -> eframe::Result {
@@ -2127,7 +2180,7 @@ fn main() -> eframe::Result {
     let path = path.unwrap_or_else(|| if cfg!(windows) { std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()) } else { "/".into() });
     // Nur mit Adminrechten lässt sich die Platte direkt lesen. Wer ablehnt, bekommt den langsamen Weg.
     #[cfg(windows)]
-    if ask && !sys::is_admin() && sys::relaunch_admin(&quote(&path)) {
+    if ask && !sys::is_admin() && sys::relaunch_admin(&arguments(&path)) {
         return Ok(());
     }
     wiz::init_pool();
@@ -2146,13 +2199,13 @@ fn main() -> eframe::Result {
     // OpenGL kommt mit einem Bruchteil des Speichers aus. Fehlt es, bricht eframe ab, je nach Grund
     // mitten im Aufbau: dann neu starten, mit Vulkan oder DirectX.
     #[cfg(windows)]
-    if !std::env::args().any(|a| a == "--ohne-opengl") {
+    if !std::env::args().any(|a| a == NO_GL) {
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(eframe::Renderer::Glow)));
         if first.borrow().is_none() {
             return done.unwrap_or_else(|why| std::panic::resume_unwind(why));
         }
         // die Frage nach Adminrechten ist schon beantwortet
-        let again = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(["--ohne-opengl", "--ohne-admin"]).args(std::env::args_os().skip(1)).spawn());
+        let again = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args([NO_GL, "--ohne-admin"]).args(std::env::args_os().skip(1)).spawn());
         return again.map(|_| ()).map_err(|e| eframe::Error::AppCreation(e.into()));
     }
     open(eframe::Renderer::Wgpu)
@@ -2369,6 +2422,43 @@ mod tests {
         finish_delete(&mut s);
         let t = &s.app.data.as_ref().unwrap().tree;
         assert_eq!((t.exists(a), t.exists(b), t.exists(c), s.app.more.len()), (false, false, true, 0));
+    }
+
+    /// Nach dem Rescan darf eine freie Nummer nicht an der Auswahl hängen bleiben.
+    #[test]
+    fn auswahl_zeigt_nie_auf_etwas_anderes() {
+        let mut s = Stage::set("nummern", |d| {
+            for i in 0..20 {
+                std::fs::write(d.join(format!("alt{i:02}.txt")), vec![1; 5000 + i]).unwrap();
+            }
+        });
+        let ids: Vec<u32> = (0..20).map(|i| s.id(&format!("alt{i:02}.txt"))).collect();
+        s.app.pick(Some(ids[0]));
+        s.app.more = ids[1..15].iter().copied().collect();
+        // 0 bis 9 verschwinden, dafür kommen neue dazu und bekommen ihre Nummern
+        for i in 0..10 {
+            std::fs::remove_file(s.dir.join(format!("alt{i:02}.txt"))).unwrap();
+            std::fs::write(s.dir.join(format!("neu{i:02}.txt")), "wichtig").unwrap();
+        }
+        s.key(K::F5);
+        s.settle();
+        let t = &s.app.data.as_ref().unwrap().tree;
+        let mut names: Vec<&str> = s.app.picked(t).iter().map(|&i| t.name(i)).collect();
+        names.sort();
+        let left: Vec<String> = if t.follows { (10..15).map(|i| format!("alt{i}.txt")).collect() } else { vec![] };
+        assert_eq!(names, left);
+        assert!(!cfg!(windows) || t.follows);
+        // zugeklappt oder in einem anderen Reiter ist nichts mehr heimlich ausgewählt
+        let (dir, one, two) = (s.id("gross"), s.id("film.mp4"), s.id("ton.mp3"));
+        s.app.pick(Some(one));
+        s.app.more = [two].into();
+        s.app.open.insert(dir);
+        let ctx = s.ctx.clone();
+        s.app.act(&ctx, Act::Toggle(dir));
+        assert_eq!((s.app.sel, s.app.more.len()), (Some(dir), 0));
+        s.app.more = [two].into();
+        s.app.turn(Tab::Files);
+        assert_eq!((s.app.sel, s.app.more.len()), (Some(dir), 0));
     }
 
     #[test]

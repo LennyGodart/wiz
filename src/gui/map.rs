@@ -1,6 +1,7 @@
 //! Die Karte: jede Datei ein Grundstück, Fläche = Platzbedarf, Ordner liegen ineinander.
 use crate::theme::{bytes, Theme, KINDS};
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect};
+use wiz::search::Wanted;
 use wiz::Tree;
 
 /// Höhe der Namenszeile eines Ordners in Punkten.
@@ -28,6 +29,8 @@ pub struct Key {
     pub root: u32,
     pub px: [usize; 2],
     pub focus: Focus,
+    /// was im Suchfeld steht
+    pub query: String,
     pub dark: bool,
     pub version: u64,
 }
@@ -120,6 +123,7 @@ struct Draw<'a> {
     kinds: &'a [u8],
     th: Theme,
     focus: Focus,
+    want: Option<Wanted>,
     scale: f32,
     cv: Canvas,
     hits: Vec<(Rect, u32)>,
@@ -131,18 +135,25 @@ impl Draw<'_> {
         self.kinds.get(self.t.nodes[id as usize].ext as usize).copied().unwrap_or(crate::theme::OTHER)
     }
 
-    fn shown(&self, id: u32) -> bool {
-        match self.focus {
-            Focus::All => true,
-            Focus::Kind(x) => x == self.kind(id),
-            Focus::Ext(e) => e == self.t.nodes[id as usize].ext,
-        }
+    /// Ein Ordner, den die Suche findet: dann gehört alles darin zu den Treffern.
+    fn found(&self, dir: u32) -> bool {
+        self.want.as_ref().is_some_and(|w| w.dirs && w.fits(self.t, dir, &self.t.nodes[dir as usize]))
     }
 
-    fn file_color(&self, id: u32) -> Color32 {
+    fn shown(&self, id: u32, inside: bool) -> bool {
+        let n = &self.t.nodes[id as usize];
+        let kind = match self.focus {
+            Focus::All => true,
+            Focus::Kind(x) => x == self.kind(id),
+            Focus::Ext(e) => e == n.ext,
+        };
+        kind && (inside || self.want.as_ref().is_none_or(|w| w.fits(self.t, id, n)))
+    }
+
+    fn file_color(&self, id: u32, shown: bool) -> Color32 {
         let n = &self.t.nodes[id as usize];
         let c = KINDS[self.kind(id) as usize].1;
-        if !self.shown(id) {
+        if !shown {
             // blasser als der Grund, damit die Kacheln trotzdem zu erkennen sind
             return if self.th.dark { mix(self.th.back, c, 0.10) } else { mix(mix(self.th.back, Color32::WHITE, 0.5), c, 0.10) };
         }
@@ -152,11 +163,12 @@ impl Draw<'_> {
     }
 
     /// Farbe eines Bereichs, der zu klein für Einzelheiten ist: die seiner größten Datei.
-    fn dominant(&self, mut id: u32) -> Color32 {
+    fn dominant(&self, mut id: u32, mut inside: bool) -> Color32 {
         for _ in 0..256 {
             if !self.t.is_dir(id) {
-                return self.file_color(id);
+                return self.file_color(id, self.shown(id, inside));
             }
+            inside |= self.found(id);
             match self.t.kids(id).first() {
                 Some(&k) => id = k,
                 None => break,
@@ -165,24 +177,26 @@ impl Draw<'_> {
         mix(self.th.back, KINDS[8].1, 0.5)
     }
 
-    fn node(&mut self, id: u32, r: Rect, depth: u32) {
+    fn node(&mut self, id: u32, r: Rect, depth: u32, inside: bool) {
         self.hits.push((r, id));
         let (w, h, s) = (r.width(), r.height(), self.scale);
         // ein Pixel Abstand zum Nachbarn, aber nur wenn danach noch etwas übrig bleibt
         let gap = if w > 4.0 && h > 4.0 { 1.0 } else { 0.0 };
         let tile = Rect::from_min_max(r.min, r.max - vec2(gap, gap));
         if !self.t.is_dir(id) {
-            let c = self.file_color(id);
-            // was der Filter ausblendet, bleibt flach
-            if self.shown(id) { self.cv.tile(tile, c) } else { self.cv.fill(tile, c) }
+            let shown = self.shown(id, inside);
+            let c = self.file_color(id, shown);
+            // was Filter oder Suche ausblenden, bleibt flach
+            if shown { self.cv.tile(tile, c) } else { self.cv.fill(tile, c) }
             if w > 64.0 * s && h > 20.0 * s {
                 self.labels.push(Label { area: tile, name: self.t.name(id).to_owned(), size: bytes(self.t.weight(id)), dir: false, ink: ink_on(c) });
             }
             return;
         }
+        let inside = inside || self.found(id);
         let total = self.t.weight(id) as f64;
         if w < 5.0 || h < 5.0 || total == 0.0 {
-            let c = self.dominant(id);
+            let c = self.dominant(id, inside);
             self.cv.tile(tile, c);
             return;
         }
@@ -222,14 +236,14 @@ impl Draw<'_> {
             let at = items.iter().position(|i| i.1 < left).unwrap_or(items.len() - 1);
             let last = items.len() - 1;
             items[at..=last].rotate_right(1);
-            let c = mix(self.dominant(k), ground, 0.35);
+            let c = mix(self.dominant(k, inside), ground, 0.35);
             for (k, r) in squarify(&items, inner) {
-                if k == wiz::NONE { self.cv.fill(r, c) } else { self.node(k, r, depth + 1) }
+                if k == wiz::NONE { self.cv.fill(r, c) } else { self.node(k, r, depth + 1, inside) }
             }
             return;
         }
         for (k, r) in squarify(&items, inner) {
-            self.node(k, r, depth + 1);
+            self.node(k, r, depth + 1, inside);
         }
     }
 }
@@ -282,8 +296,16 @@ fn squarify(items: &[(u32, f64)], area: Rect) -> Vec<(u32, Rect)> {
 
 pub fn build(ctx: &egui::Context, t: &Tree, kinds: &[u8], th: Theme, key: Key, scale: f32) -> Map {
     let [w, h] = key.px;
-    let mut d = Draw { t, kinds, th, focus: key.focus, scale, cv: Canvas { w, h, px: vec![th.back; w * h] }, hits: Vec::new(), labels: Vec::new() };
-    d.node(key.root, Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32)), 0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
+    let want = Some(key.query.trim()).filter(|q| !q.is_empty()).map(|q| Wanted::read(q, now));
+    let mut d = Draw { t, kinds, th, focus: key.focus, want, scale, cv: Canvas { w, h, px: vec![th.back; w * h] }, hits: Vec::new(), labels: Vec::new() };
+    // steckt schon die ganze Karte in einem gefundenen Ordner?
+    let (mut up, mut inside) = (key.root, false);
+    while up != t.root && !inside {
+        up = t.nodes[up as usize].parent;
+        inside = d.found(up);
+    }
+    d.node(key.root, Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32)), 0, inside);
     let Draw { cv, hits, labels, .. } = d;
     let img = egui::ColorImage::new([w, h], cv.px);
     let tex = ctx.load_texture("karte", img, egui::TextureOptions::LINEAR);

@@ -68,7 +68,8 @@ const PLACES: &[Places] = &[
             "Users/*/AppData/Local/*/*/User Data/*/Cache|Code Cache|GPUCache|DawnGraphiteCache|DawnWebGPUCache",
             "Users/*/AppData/Local/*/*/User Data/GrShaderCache|GraphiteDawnCache|ShaderCache",
             "Users/*/AppData/Local/Mozilla/Firefox/Profiles/*/cache2",
-            "Users/*/AppData/Local/Microsoft/Windows/INetCache",
+            // nicht alles darin: Unter Content.Outlook liegen geöffnete Anhänge
+            "Users/*/AppData/Local/Microsoft/Windows/INetCache/IE|Low",
             "Users/*/AppData/Roaming/*/Code Cache|GPUCache|CachedData|CachedExtensionVSIXs",
         ],
     },

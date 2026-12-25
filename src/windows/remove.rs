@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Duration;
 
+const LINK: &str = "dort liegt jetzt eine Verknüpfung";
+
 struct Run<'a> {
     job: &'a Job,
     left: AtomicU64,
@@ -72,7 +74,8 @@ impl Run<'_> {
         ok
     }
 
-    fn dir(&self, p: &Path) -> bool {
+    /// `keep`: nur leeren, der Ordner selbst bleibt samt seiner desktop.ini.
+    fn dir(&self, p: &Path, keep: bool) -> bool {
         if self.job.stop.load(Relaxed) {
             return false;
         }
@@ -83,6 +86,7 @@ impl Run<'_> {
             Err(e) => return self.check(p, Err(e)),
         };
         match held.metadata() {
+            Ok(m) if m.file_type().is_symlink() && keep => return self.check(p, Err(io::Error::other(LINK))),
             Ok(m) if m.file_type().is_symlink() => {
                 drop(held);
                 return self.check(p, fs::remove_dir(p));
@@ -95,6 +99,7 @@ impl Run<'_> {
             Ok(list) => {
                 for e in list {
                     match e.and_then(|e| Ok((e.file_type()?, e.path()))) {
+                        Ok((_, p)) if keep && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("desktop.ini")) => {}
                         Ok((t, p)) if t.is_symlink_dir() => links.push(p),
                         Ok((t, p)) if t.is_dir() => dirs.push(p),
                         Ok((_, p)) => files.push(p),
@@ -105,21 +110,23 @@ impl Run<'_> {
             Err(e) => return self.check(p, Err(e)),
         }
         all &= files.par_iter().with_min_len(16).map(|f| !self.job.stop.load(Relaxed) && self.file(f)).reduce(|| true, |a, b| a & b);
-        all &= dirs.par_iter().map(|d| self.dir(d)).reduce(|| true, |a, b| a & b);
+        all &= dirs.par_iter().map(|d| self.dir(d, false)).reduce(|| true, |a, b| a & b);
         for l in &links {
             all &= self.check(l, fs::remove_dir(l));
         }
         drop(held);
         // Blieb darin etwas übrig, ist der Grund schon gemeldet
-        all && self.check(p, fs::remove_dir(p))
+        all && (keep || self.check(p, fs::remove_dir(p)))
     }
 
-    fn any(&self, p: &Path, m: &Metadata) {
+    fn any(&self, p: &Path, m: &Metadata, keep: bool) {
         let t = m.file_type();
-        if t.is_symlink_dir() {
+        if t.is_symlink() && keep {
+            self.check(p, Err(io::Error::other(LINK)));
+        } else if t.is_symlink_dir() {
             self.check(p, fs::remove_dir(p));
         } else if t.is_dir() {
-            self.dir(p);
+            self.dir(p, keep);
         } else {
             self.file(p);
         }
@@ -127,7 +134,7 @@ impl Run<'_> {
 }
 
 /// Ein Durchgang. `true` neben dem Grund heißt: Warten könnte helfen.
-fn round(path: &str, job: &Job) -> Result<(), (Trouble, bool)> {
+fn round(path: &str, keep: bool, job: &Job) -> Result<(), (Trouble, bool)> {
     let p = raw(path);
     let m = match fs::symlink_metadata(&p) {
         Ok(m) => m,
@@ -135,7 +142,7 @@ fn round(path: &str, job: &Job) -> Result<(), (Trouble, bool)> {
         Err(e) => return Err((Trouble { path: path.into(), why: words(&e), left: 1, ..Default::default() }, false)),
     };
     let run = Run { job, left: AtomicU64::new(0), bad: Mutex::new(Vec::new()) };
-    run.any(&p, &m);
+    run.any(&p, &m, keep);
     if job.stop.load(Relaxed) {
         return Err((Trouble { path: path.into(), why: "abgebrochen".into(), stopped: true, ..Default::default() }, false));
     }
@@ -146,16 +153,16 @@ fn round(path: &str, job: &Job) -> Result<(), (Trouble, bool)> {
     Err((Trouble { path: plain(at), why: words(e), left: run.left.into_inner(), users: vec![], stopped: false }, held.is_some()))
 }
 
-/// Sofort und endgültig löschen, ohne auf etwas zu warten.
-pub fn once(path: &str, job: &Job) -> Result<(), Trouble> {
-    round(path, job).map_err(|t| t.0)
+/// Sofort und endgültig löschen, ohne auf etwas zu warten. `keep`: von einem Ordner nur den Inhalt.
+pub fn once(path: &str, keep: bool, job: &Job) -> Result<(), Trouble> {
+    round(path, keep, job).map_err(|t| t.0)
 }
 
 /// Sofort und endgültig löschen. Kurze Sperren (Vorschaubilder, Virenscanner) wartet es ab.
 pub fn forever(path: &str, job: &Job) -> Result<(), Trouble> {
     let mut left = 4;
     loop {
-        match round(path, job) {
+        match round(path, false, job) {
             Ok(()) => return Ok(()),
             Err((_, true)) if left > 0 => std::thread::sleep(Duration::from_millis(400)),
             Err((t, _)) if t.stopped => return Err(t),

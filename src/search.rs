@@ -49,7 +49,7 @@ impl Wanted {
             if !after.trim().is_empty() {
                 name = format!("{name} {}", after.trim()).trim().into();
             }
-            let Ok(n) = number.replace(',', ".").parse::<f64>() else { continue };
+            let Some(n) = amount(number) else { continue };
             let (_, one, age) = *known.unwrap_or(&UNITS[2]);
             match (sign, age) {
                 ('>', false) => w.min = (n * one) as u64,
@@ -72,6 +72,15 @@ impl Wanted {
             && !(dated && (when == 0 || when < self.since || when > self.until))
             && self.name.matches(t.arena.get(n.name))
     }
+}
+
+/// Zahlen, wie man sie hier schreibt: `1,5`, `1.500`, `1.500,5`. `1.5` geht auch.
+fn amount(s: &str) -> Option<f64> {
+    let (whole, part) = s.split_once(',').unwrap_or((s, ""));
+    let groups: Vec<&str> = whole.split('.').collect();
+    let thousands = groups.len() > 1 && groups[1..].iter().all(|g| g.len() == 3) && !matches!(groups[0], "" | "0");
+    let whole = if thousands { groups.concat() } else { whole.to_owned() };
+    if part.is_empty() { whole.parse().ok() } else { format!("{whole}.{part}").parse().ok() }
 }
 
 #[derive(Default)]
@@ -111,23 +120,28 @@ pub fn find(t: &Tree, from: u32, want: &Wanted, most: usize) -> Found {
     Found { ids: hits, count, sum }
 }
 
-/// Platz je Dateiendung unterhalb von `from`: (Endung, belegt, Dateien), größte zuerst.
-pub fn types(t: &Tree, from: u32) -> Vec<(&str, u64, u64)> {
+/// Platz und Zahl der Dateien unterhalb von `from`, für jede Endung in `t.exts`.
+pub fn sums(t: &Tree, from: u32) -> Vec<(u64, u64)> {
     let none = || vec![(0u64, 0u64); t.exts.len()];
-    let all = t
-        .all_files()
-        .into_par_iter()
-        .filter(|&i| t.is_under(i, from))
-        .fold(none, |mut sums, i| {
-            if let Some(s) = sums.get_mut(t.nodes[i as usize].ext as usize) {
-                *s = (s.0 + t.weight(i), s.1 + 1);
+    t.nodes
+        .par_iter()
+        .enumerate()
+        .filter(|&(i, n)| n.name != 0 && !n.is_dir() && t.dir(n.parent).is_some() && t.is_under(i as u32, from))
+        .fold(none, |mut sums, (i, n)| {
+            if let Some(s) = sums.get_mut(n.ext as usize) {
+                *s = (s.0 + t.weight(i as u32), s.1 + 1);
             }
             sums
         })
         .reduce(none, |mut a, b| {
             a.iter_mut().zip(b).for_each(|(a, b)| *a = (a.0 + b.0, a.1 + b.1));
             a
-        });
+        })
+}
+
+/// Dasselbe mit Namen: (Endung, belegt, Dateien), größte zuerst.
+pub fn types(t: &Tree, from: u32) -> Vec<(&str, u64, u64)> {
+    let all = sums(t, from);
     let mut list: Vec<_> = t.exts.iter().zip(all).filter(|(_, s)| s.1 > 0).map(|(e, s)| (e.name.as_str(), s.0, s.1)).collect();
     list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     list
@@ -225,6 +239,16 @@ mod tests {
         assert_eq!(look(t.root, &Wanted { until: 1000, ..want("", false) }, 9).1, 0);
         assert_eq!(look(t.root, &Wanted { since: 1000, ..want("", false) }, 9).1, 4);
         assert_eq!(types(&t, a), [("mkv", 90_000, 1), ("tmp", 70_000, 2)]);
+    }
+
+    #[test]
+    fn zahlen() {
+        for (s, n) in [("1.5", 1.5), ("1,5", 1.5), ("1.500", 1500.0), ("1.500,5", 1500.5), ("1.234.567", 1_234_567.0), ("0.125", 0.125), ("7,", 7.0), (".5", 0.5)] {
+            assert_eq!(amount(s), Some(n), "{s}");
+        }
+        for s in ["", ".", "1.2.3", "1,2,3"] {
+            assert_eq!(amount(s), None, "{s}");
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use super::*;
 use parts::{tick, Tick};
 use wiz::clean::{Group, How};
-use wiz::twins::{self, Found, Search};
+use wiz::twins::{self, Found, Search, Twin};
 
 const TALL: f32 = 38.0;
 const TWINS: &str = "Doppelte Dateien";
@@ -71,12 +71,35 @@ impl Tidy {
         self.marks.clear();
     }
 
+    /// Nach einem Rescan: Häkchen nur an dem lassen, was `same` wiedererkennt.
+    pub fn keep(&mut self, same: impl Fn(u32) -> bool) {
+        self.marks.retain(|&i| same(i));
+    }
+
+    /// Häkchen gibt es nur an Zeilen, die in der Liste stehen, und von gleichen Dateien bleibt eine frei.
+    fn prune(&mut self) {
+        if self.marks.is_empty() {
+            return;
+        }
+        let groups = self.groups.iter().flatten().filter(|g| g.how != How::Windows).flat_map(|g| g.ids.iter().copied());
+        let shown: HashSet<u32> = groups.chain(self.sets().iter().flat_map(|s| s.files.iter().map(|f| f.id))).collect();
+        self.marks.retain(|i| shown.contains(i));
+        self.free_one();
+    }
+
+    fn free_one(&mut self) {
+        let full: Vec<u32> = self.sets().iter().filter(|s| s.files.iter().all(|f| self.marks.contains(&f.id))).map(|s| s.files[0].id).collect();
+        for i in full {
+            self.marks.remove(&i);
+        }
+    }
+
     /// Der Baum ist derselbe, aber einzelnes darin hat sich geändert.
     pub fn refresh(&mut self, t: &Tree) {
         self.groups = None;
         self.marks.retain(|&i| t.exists(i));
         if let Some(f) = &mut self.found {
-            f.sets.iter_mut().for_each(|s| s.files.retain(|f| t.exists(f.0) && t.nodes[f.0 as usize].size == s.size && t.mtime(f.0) == f.1));
+            f.sets.iter_mut().for_each(|s| s.files.retain(|f| f.here(t, s.size)));
             f.sets.retain(|s| s.files.len() > 1);
         }
     }
@@ -106,6 +129,7 @@ impl Tidy {
     fn find(&mut self, t: &Tree, ctx: &egui::Context) {
         self.halt();
         self.found = None;
+        self.prune();
         let (prog, (tx, rx), ctx) = (Arc::new(Progress::default()), channel(), ctx.clone());
         let (search, p) = (Search::new(t, t.root, now()), prog.clone());
         std::thread::spawn(move || {
@@ -131,8 +155,8 @@ impl Tidy {
         if self.open.contains(&Fold::Group(TWINS)) {
             for (i, s) in self.sets().iter().enumerate() {
                 out.push(Line::Set(i));
-                if self.open.contains(&Fold::Set(s.files[0].0)) {
-                    out.extend(s.files.iter().map(|f| Line::Copy(f.0)));
+                if self.open.contains(&Fold::Set(s.files[0].id)) {
+                    out.extend(s.files.iter().map(|f| Line::Copy(f.id)));
                 }
             }
         }
@@ -146,16 +170,13 @@ impl Tidy {
             Line::Item(_, id) | Line::Copy(id) => vec![id],
             // nicht alle auf einmal: Kopien in Projekten und Spielen sind oft Absicht
             Line::Twins => vec![],
-            Line::Set(s) => self.sets()[s].files[on as usize..].iter().map(|f| f.0).collect(),
+            Line::Set(s) => self.sets()[s].files[on as usize..].iter().map(|f| f.id).collect(),
         };
         for &i in &ids {
             if on { self.marks.insert(i) } else { self.marks.remove(&i) };
         }
         if on {
-            let full: Vec<u32> = self.sets().iter().filter(|s| s.files.iter().all(|f| self.marks.contains(&f.0))).map(|s| s.files[0].0).collect();
-            for i in full {
-                self.marks.remove(&i);
-            }
+            self.free_one();
         }
     }
 
@@ -184,8 +205,8 @@ impl Tidy {
         // Liegt die letzte Kopie in einem Ordner, der auch weg soll, bleibt die angekreuzte
         for s in self.sets() {
             let gone = |i: u32| self.marks.contains(&i) || covered(i);
-            if s.files.iter().all(|f| gone(f.0)) {
-                v.retain(|i| s.files.iter().all(|f| f.0 != *i));
+            if s.files.iter().all(|f| gone(f.id)) {
+                v.retain(|i| s.files.iter().all(|f| f.id != *i));
             }
         }
         v.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
@@ -197,12 +218,26 @@ impl Tidy {
         self.groups.iter().flatten().any(|g| g.how == How::Empty && g.ids.contains(&id))
     }
 
-    /// Zu einer doppelten Datei eine, die bleibt: (Größe, Änderung, Knoten der anderen, deren Änderung)
-    pub fn other(&self, id: u32, gone: &[u32]) -> Option<(u64, u32, u32, u32)> {
-        let s = self.sets().iter().find(|s| s.files.iter().any(|f| f.0 == id))?;
-        let me = s.files.iter().find(|f| f.0 == id)?;
-        let keep = s.files.iter().find(|f| !gone.contains(&f.0))?;
-        Some((s.size, me.1, keep.0, keep.1))
+    /// Zu einer doppelten Datei eine, die bleibt, auch wenn `gone` mitsamt Inhalt verschwindet:
+    /// (Größe, sie selbst, die andere). Err: Sie wäre die letzte.
+    pub fn other(&self, t: &Tree, id: u32, gone: &HashSet<u32>) -> Result<Option<(u64, Twin, Twin)>, ()> {
+        let find = |s: &twins::Set| Some((s.size, s.files.iter().copied().find(|f| f.id == id)?));
+        let Some((s, (size, me))) = self.sets().iter().find_map(|s| Some((s, find(s)?))) else { return Ok(None) };
+        let goes = |mut i: u32| loop {
+            if gone.contains(&i) {
+                break true;
+            }
+            if i == t.root {
+                break false;
+            }
+            i = t.nodes[i as usize].parent;
+        };
+        s.files.iter().find(|f| !goes(f.id)).map(|&keep| Some((size, me, keep))).ok_or(())
+    }
+
+    /// Sind doppelte Dateien dabei?
+    pub fn any_twin(&self, ids: &[u32]) -> bool {
+        self.sets().iter().any(|s| s.files.iter().any(|f| ids.contains(&f.id)))
     }
 }
 
@@ -268,7 +303,7 @@ impl App {
             }
             Line::Set(i) => {
                 let s = &y.sets()[i];
-                let (first, n) = (s.files[0].0, s.files.len());
+                let (first, n) = (s.files[0].id, s.files.len());
                 View {
                     key: key.with(("satz", first)),
                     level: 1.0,
@@ -276,7 +311,7 @@ impl App {
                     below: format!("{n} mal vorhanden, je {}", bytes(s.size)),
                     size: Some(s.spare()),
                     side: "zu viel".into(),
-                    tick: Some(y.state(s.files.iter().map(|f| f.0), 1)),
+                    tick: Some(y.state(s.files.iter().map(|f| f.id), 1)),
                     fold: Some(Fold::Set(first)),
                     id: None,
                 }
@@ -295,6 +330,7 @@ impl App {
         }
         if self.tidy.groups.is_none() {
             self.tidy.groups = Some(clean::find(t, now()));
+            self.tidy.prune();
         }
         let sum: u64 = self.tidy.groups.iter().flatten().filter(|g| g.how != How::Windows).map(|g| g.sum).sum();
         let head = Rect::from_min_size(all.min, vec2(all.width(), 22.0));
@@ -352,7 +388,7 @@ impl App {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), TALL), Sense::hover());
         let resp = ui.interact(r, v.key, Sense::click());
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, matches!(v.tick, Some(Tick::On)), &v.name));
-        let on = v.id.is_some() && v.id == self.sel;
+        let on = v.id.is_some_and(|i| self.is_on(i));
         let [text, _, mute] = self.row_back(ui, r, &resp, on);
         let (y1, y2) = (r.min.y + 12.0, r.min.y + 27.0);
         let mut x = r.min.x + 14.0 + v.level * 20.0;
@@ -426,7 +462,7 @@ impl App {
             if resp.double_clicked() {
                 acts.push(Act::Explorer(id));
             }
-            resp.context_menu(|ui| menu(ui, &th, t, id, acts));
+            self.row_menu(&resp, t, id, acts);
         } else if cut {
             resp.on_hover_text(&v.below);
         }
@@ -478,7 +514,7 @@ mod tests {
         drop(d);
         s.settle();
         let (one, two) = (s.id("urlaub.mov"), s.id("urlaub kopie.mov"));
-        let mut got: Vec<u32> = s.app.tidy.sets()[0].files.iter().map(|f| f.0).collect();
+        let mut got: Vec<u32> = s.app.tidy.sets()[0].files.iter().map(|f| f.id).collect();
         let first = got[0];
         got.sort();
         assert_eq!((s.app.tidy.sets().len(), got), (1, vec![one.min(two), one.max(two)]));
@@ -506,6 +542,122 @@ mod tests {
         assert!(s.app.tidy.marks.is_empty() && s.app.tidy.sets().is_empty() && s.app.stuck.is_none());
         let t = &s.app.data.as_ref().unwrap().tree;
         assert_eq!(t.dir(t.root).unwrap().files, 4 + 3);
+    }
+
+    /// Zwei gleiche Dateien, die Suche ist schon fertig.
+    fn pair(tag: &str) -> Stage {
+        let mut s = Stage::set(tag, |d| {
+            // beide gleich alt
+            let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            for p in ["eins/a.mov", "zwei/a.mov"] {
+                std::fs::create_dir_all(d.join(p).parent().unwrap()).unwrap();
+                std::fs::write(d.join(p), vec![5; 2 << 20]).unwrap();
+                std::fs::File::options().write(true).open(d.join(p)).unwrap().set_modified(when).unwrap();
+            }
+        });
+        search(&mut s);
+        s
+    }
+
+    fn search(s: &mut Stage) {
+        let (d, ctx) = (s.app.data.clone().unwrap(), s.ctx.clone());
+        s.app.tidy.find(&d.tree, &ctx);
+        drop(d);
+        s.settle();
+    }
+
+    fn left(s: &Stage) -> usize {
+        ["eins/a.mov", "zwei/a.mov"].iter().filter(|p| s.dir.join(p).exists()).count()
+    }
+
+    /// Verschwindet die Zeile aus der Liste, muss auch ihr Häkchen weg sein.
+    #[test]
+    fn kein_haekchen_ohne_zeile() {
+        let mut s = pair("haekchen");
+        s.app.tab = Tab::Tidy;
+        s.step(vec![]);
+        s.app.tidy.mark(Line::Set(0), true);
+        let marked = *s.app.tidy.marks.iter().next().unwrap();
+        let path = |s: &Stage, i: u32| s.app.data.as_ref().unwrap().tree.label(i);
+        let other = s.app.tidy.sets()[0].files.iter().find(|f| f.id != marked).unwrap().id;
+        // die andere wird außerhalb gelöscht
+        std::fs::remove_file(path(&s, other)).unwrap();
+        s.key(K::F5);
+        s.settle();
+        s.step(vec![]);
+        assert!(s.app.tidy.sets().is_empty() && s.app.tidy.marks.is_empty());
+        assert!(s.app.tidy.chosen(&s.app.data.as_ref().unwrap().tree).is_empty());
+
+        // während neu gesucht wird, gilt kein altes Häkchen
+        let mut s = pair("haekchen2");
+        s.app.tab = Tab::Tidy;
+        s.step(vec![]);
+        s.app.tidy.mark(Line::Set(0), true);
+        let (d, ctx) = (s.app.data.clone().unwrap(), s.ctx.clone());
+        s.app.tidy.find(&d.tree, &ctx);
+        assert!(s.app.tidy.marks.is_empty());
+        s.app.tidy.halt();
+    }
+
+    /// Während der Suche wird neu gescannt, und die Nummern gehören jetzt anderen Dateien.
+    #[test]
+    fn suche_ueberlebt_rescan() {
+        let mut s = pair("suche");
+        let before = s.app.tidy.sets()[0].files.clone();
+        for p in ["eins/a.mov", "zwei/a.mov"] {
+            std::fs::rename(s.dir.join(p), s.dir.join(p).with_extension("alt")).unwrap();
+        }
+        let old = Found { sets: vec![twins::Set { size: 2 << 20, files: before }], skipped: 0 };
+        s.key(K::F5);
+        s.settle();
+        // das Ergebnis der alten Suche kommt erst jetzt an
+        let (tx, rx) = channel();
+        s.app.tidy.job = Some((Arc::new(Progress::default()), rx));
+        tx.send(Ok(old)).unwrap();
+        s.step(vec![]);
+        assert!(s.app.tidy.sets().is_empty());
+    }
+
+    /// Aus dem zweiten Ordner wird eine Verknüpfung auf den ersten: dann gibt es nur noch eine Datei.
+    #[test]
+    fn zwei_wege_zur_selben_datei() {
+        let mut s = pair("wege");
+        s.app.tidy.mark(Line::Set(0), true);
+        let t = &s.app.data.as_ref().unwrap().tree;
+        let ids = s.app.tidy.chosen(t);
+        let up = t.nodes[ids[0] as usize].parent;
+        let (from, to) = if t.name(up) == "eins" { ("eins", "zwei") } else { ("zwei", "eins") };
+        std::fs::remove_dir_all(s.dir.join(from)).unwrap();
+        #[cfg(windows)]
+        {
+            // in Pfaden mit / sieht mklink Schalter
+            let path = |p: &str| s.dir.join(p).display().to_string().replace('/', "\\");
+            assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J", &path(from), &path(to)]).output().unwrap().status.success());
+        }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(s.dir.join(to), s.dir.join(from)).unwrap();
+        let ctx = s.ctx.clone();
+        s.app.act(&ctx, Act::Delete(Ask { ids, forever: true, tidy: true }));
+        finish_delete(&mut s);
+        assert!(s.dir.join(to).join("a.mov").exists());
+        assert_eq!(s.app.note.as_ref().unwrap().0, "Nichts gelöscht. Von 1 Datei hat sich die andere Kopie geändert, darum bleiben sie");
+        std::fs::remove_dir(s.dir.join(from)).or_else(|_| std::fs::remove_file(s.dir.join(from))).unwrap();
+    }
+
+    /// Als Ersatz zählt keine Kopie, die in einem Ordner liegt, der selbst mit weg soll.
+    #[test]
+    fn ersatz_liegt_nicht_im_geloeschten_ordner() {
+        let mut s = pair("ersatz");
+        let t = &s.app.data.as_ref().unwrap().tree;
+        let files = s.app.tidy.sets()[0].files.clone();
+        let up = |i: u32| t.nodes[i as usize].parent;
+        let gone = HashSet::from([files[0].id, up(files[1].id)]);
+        assert!(s.app.tidy.other(t, files[0].id, &gone).is_err());
+        let ids: Vec<u32> = gone.into_iter().collect();
+        let ctx = s.ctx.clone();
+        s.app.act(&ctx, Act::Delete(Ask { ids, forever: true, tidy: true }));
+        finish_delete(&mut s);
+        assert_eq!(left(&s), 1);
     }
 
     #[test]
