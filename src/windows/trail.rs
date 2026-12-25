@@ -159,7 +159,8 @@ impl Trail {
 
 /// Neu gelesene Ordner, noch nicht eingetragen.
 pub struct News {
-    read: Vec<(u32, Block)>,
+    /// (Kennung, Knoten, was darin liegt)
+    read: Vec<(u64, u32, Block)>,
     items: Nodes,
     names: Arena,
     /// (Kennung, Platz in `items`) der neuen Ordner
@@ -183,18 +184,18 @@ pub fn look(old: &Tree, prog: &Progress, t0: Instant) -> Result<News, String> {
         return Err("der Ordner selbst ist nicht mehr derselbe".into());
     }
     let (ids, next, open) = trail.pull(prog)?;
-    let list: HashSet<u32> = ids.into_iter().filter_map(|i| trail.node(i)).filter(|&n| old.dir(n).is_some()).collect();
+    let list: Vec<(u64, u32)> = ids.into_iter().filter_map(|id| Some((id, trail.node(id)?))).filter(|d| old.dir(d.1).is_some()).collect();
     prof(&format!("  Journal: {} Ordner neu zu lesen", list.len()), t0.elapsed());
 
     // Namen erst zur Seite schreiben, die meisten gibt es schon
     let names = Arena::new();
     let all = Shared::new(&old.root_path, prog, &names, &old.table, true);
-    let read: Vec<(u32, Block)> = list
+    let read = list
         .into_par_iter()
-        .map(|d| {
+        .map(|(id, d)| {
             // Umbenannt, verschoben oder neu angelegt gilt als neuer Ordner: Die Pfade darin stimmen nicht mehr
             let same = |id: u64, name: &str| trail.node(id).is_some_and(|n| n != d && old.nodes[n as usize].parent == d && old.dir(n).is_some() && old.name(n) == name);
-            (d, walk::folder(&old.path_of(d).to_string_lossy(), d, &all, Some(&same)))
+            (id, d, walk::folder(&old.path_of(d).to_string_lossy(), d, &all, Some(&same)))
         })
         .collect();
     prog.go_on()?;
@@ -210,6 +211,7 @@ pub fn look(old: &Tree, prog: &Progress, t0: Instant) -> Result<News, String> {
 pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, errors, from, next, open, t0 }: News) {
     let mut trail = t.trail.take().filter(|t| t.next == from).expect("Änderungen zu einem anderen Stand");
     let mut known = std::mem::take(&mut t.known);
+    let had = known.len();
     let (nodes, arena, kids) = t.raw();
     let mut count = 0u64;
     let mut free: Vec<u32> = Vec::new();
@@ -220,12 +222,12 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, errors, from
     const OFF: u32 = NONE - 1;
     let mut place = vec![NONE; items.len()];
     let mut tops: Vec<(u32, Range<usize>)> = Vec::new();
-    let mut missed: HashSet<u32> = HashSet::new();
-    for (d, b) in read {
+    let mut missed: Vec<(u64, u32)> = Vec::new();
+    for (id, d, b) in read {
         let all = b.first as usize..(b.first + b.len) as usize;
         // schon mit dem Ordner darüber verschwunden, oder jetzt unlesbar: dann bleibt es, wie es war
         if nodes[d as usize].name == 0 || !b.ok {
-            missed.extend((!b.ok).then_some(d));
+            missed.extend((!b.ok).then_some((id, d)));
             place[all].fill(OFF);
             continue;
         }
@@ -265,8 +267,11 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, errors, from
     for (_, all) in tops.extract_if(.., |(d, _)| nodes[*d as usize].name == 0) {
         place[all].fill(OFF);
     }
-    trail.dirs.retain(|d| lost[d.1 as usize / 64] >> (d.1 % 64) & 1 == 0);
-    trail.again = trail.dirs.iter().filter(|d| missed.contains(&d.1)).map(|d| d.0).collect();
+    // Hunderttausende Ordner durchgehen nur, wenn es sein muss
+    if lost.iter().any(|&l| l != 0) {
+        trail.dirs.retain(|d| lost[d.1 as usize / 64] >> (d.1 % 64) & 1 == 0);
+    }
+    trail.again = missed.into_iter().filter(|d| nodes[d.1 as usize].name != 0).map(|d| d.0).collect();
     let mut names = NameWriter::new(arena);
     let mut put = |i: usize, parent: u32| {
         let n = Node { parent, name: names.push_str(aside.get(items[i].name)).at, ..items[i] };
@@ -296,8 +301,10 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, errors, from
         trail.dirs.extend(fresh.into_iter().map(|(id, i)| (id, place[i as usize])).filter(|d| d.1 != OFF));
         trail.dirs.sort(); // das meiste liegt schon richtig, das geht schnell
     }
-    known.sort();
-    known.dedup(); // eine frei gewordene Nummer, die wieder ein Ordner ist
+    if known.len() > had {
+        known.sort();
+        known.dedup(); // eine frei gewordene Nummer, die wieder ein Ordner ist
+    }
     (trail.next, trail.open) = (next, Some(open));
     drop((kids, items, aside));
     prof("  eingearbeitet", t0.elapsed());
