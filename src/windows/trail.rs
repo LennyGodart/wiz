@@ -4,7 +4,7 @@ use crate::names::{Arena, NameWriter};
 use crate::ntfs::{u32le, u64le};
 use crate::sys;
 use crate::nodes::Nodes;
-use crate::tree::{Node, Tree, NONE};
+use crate::tree::{Node, Tree, LOCKED, NONE};
 use crate::walk::{self, Block, Shared};
 use crate::{prof, Progress};
 use rayon::prelude::*;
@@ -231,6 +231,8 @@ pub fn look(old: &Tree, prog: &Progress, t0: Instant) -> Result<News, String> {
     }
     let mut items = store.done();
     dates.into_inner().unwrap().iter().for_each(|d| items[d.0 as usize].mtime = d.1);
+    shut.iter().for_each(|s| items[s.1 as usize].tag |= LOCKED);
+    let shut = shut.into_iter().map(|s| s.0).collect();
     Ok(News { read, items, names, fresh, holes, shut, from: trail.next, next, open, t0 })
 }
 
@@ -262,7 +264,9 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, shut,
             place[all].fill(OFF);
             continue;
         }
-        trail.shut.remove(&id);
+        if trail.shut.remove(&id) {
+            nodes[d as usize].tag &= !LOCKED;
+        }
         let mut gone: Vec<u32> = Vec::new();
         let mut had: HashMap<&str, u32> = HashMap::new();
         for &k in kids(d) {
@@ -277,6 +281,7 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, shut,
             let mut now = Node { name: was.name, ..*n };
             if now.is_dir() {
                 now.mtime = now.mtime.max(was.mtime); // hier steht das Datum eines Ordners oft noch nicht
+                now.tag |= was.tag & LOCKED;
             }
             count += (now != was) as u64;
             nodes[k as usize] = now;
@@ -471,19 +476,25 @@ mod tests {
         let shut = |p: &str| OpenOptions::new().access_mode(1).share_mode(0).custom_flags(0x0200_0000).open(top.join(p)).unwrap();
         let prog = Progress::default();
         let files = |t: &Tree| t.dir(t.root).unwrap().files;
+        let locked = |t: &Tree| (0..t.nodes.len() as u32).filter(|&i| t.locked(i)).map(|i| t.name(i).to_owned()).collect::<Vec<_>>();
         let lock = shut("zu");
         let mut t = crate::scan(top.to_str().unwrap(), &prog).unwrap();
-        assert_eq!((t.errors, files(&t)), (1, 2));
+        assert_eq!((t.errors, files(&t), locked(&t)), (1, 2, vec!["zu".to_owned()]));
+        // der Ordner darüber wird neu gelesen, gesperrt bleibt gesperrt
+        fs::write(top.join("neu.txt"), "x").unwrap();
+        rescan(&mut t, &prog);
+        assert_eq!((t.errors, files(&t), locked(&t)), (1, 3, vec!["zu".to_owned()]));
+        fs::remove_file(top.join("neu.txt")).unwrap();
         // unter neuem Namen immer noch gesperrt: ein Ordner, nicht zwei
         drop(lock);
         fs::rename(top.join("zu"), top.join("fest zu")).unwrap();
         let lock = shut("fest zu");
         rescan(&mut t, &prog);
-        assert_eq!((t.errors, files(&t)), (1, 2));
+        assert_eq!((t.errors, files(&t), locked(&t)), (1, 2, vec!["fest zu".to_owned()]));
         // wieder frei, sonst hat sich nichts geändert
         drop(lock);
         rescan(&mut t, &prog);
-        assert_eq!((t.errors, files(&t)), (0, 3));
+        assert_eq!((t.errors, files(&t), locked(&t)), (0, 3, vec![]));
         // aus einem gesperrten Ordner heraus verschoben
         fs::rename(top.join("a/x"), top.join("b/x")).unwrap();
         let lock = shut("a");

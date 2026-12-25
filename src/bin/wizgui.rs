@@ -110,11 +110,11 @@ struct Running {
 
 const MORE: &str = "Der Scan wurde vorzeitig beendet: Hier liegt vielleicht mehr, als wiz anzeigt.";
 
-/// Größe für die Listen. Hat ein vorzeitig beendeter Scan hier nicht alles gelesen, steht es dabei.
+/// Größe für die Listen. Hat ein Scan hier nicht alles gelesen, steht es dabei.
 fn weighed(t: &Tree, id: u32) -> String {
     match bytes(t.weight(id)) {
-        _ if t.unread(id) => "?".into(),
-        s if t.partly(id) => format!("> {s}"),
+        _ if t.unread(id) || t.locked(id) && t.weight(id) == 0 => "?".into(),
+        s if t.partly(id) || t.locked(id) => format!("> {s}"),
         s => s,
     }
 }
@@ -1920,6 +1920,9 @@ impl App {
                     left(ui, x + 46.0 + w0, y, "eigenes Laufwerk, Doppelklick misst es", font(12.0), mute, room - w0 - 10.0);
                 } else if t.unread(id) {
                     left(ui, x + 46.0 + w0, y, "noch nicht gelesen", font(12.0), mute, room - w0 - 10.0);
+                } else if t.locked(id) {
+                    let why = if self.admin { "gesperrt" } else if cfg!(windows) { "gesperrt, als Admin sichtbar" } else { "gesperrt" };
+                    left(ui, x + 46.0 + w0, y, why, font(12.0), mute, room - w0 - 10.0);
                 }
                 let mut cx = r.max.x - 8.0;
                 right(ui, cx, y, &weighed(t, id), font(13.0), text);

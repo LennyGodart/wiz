@@ -23,6 +23,8 @@ pub const READ: u32 = 1 << 27;
 pub const UNREAD: u32 = 1 << 26;
 /// irgendwo darin (oder er selbst) ist ein Ordner `UNREAD`
 pub const PART: u32 = 1 << 25;
+/// Ordner, den dieser Benutzer nicht (ganz) lesen darf
+pub const LOCKED: u32 = 1 << 24;
 /// Der Rest ist die Nummer der Endung.
 pub const EXT: u32 = (1 << 24) - 1;
 /// So viele größte Dateien merkt sich der Baum.
@@ -260,6 +262,9 @@ impl Tree {
     /// Der Scan wurde beendet, bevor dieser Ordner an der Reihe war.
     pub fn unread(&self, i: u32) -> bool {
         self.nodes[i as usize].tag & UNREAD != 0
+    }
+    pub fn locked(&self, i: u32) -> bool {
+        self.nodes[i as usize].tag & LOCKED != 0
     }
     /// In Wirklichkeit liegt hier vielleicht mehr, als der Baum weiß.
     pub fn partly(&self, i: u32) -> bool {

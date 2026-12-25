@@ -1,7 +1,7 @@
 //! Ordner für Ordner lesen: ohne Adminrechte, für einzelne Ordner, Netzlaufwerke, exFAT.
 use crate::names::{Arena, ExtCache, ExtTable, NameWriter, Seen};
 use crate::nodes::Store;
-use crate::tree::{flags, Node, Tree, DIR, PART, UNREAD};
+use crate::tree::{flags, Node, Tree, DIR, LOCKED, PART, UNREAD};
 use crate::sys::{self, Edge};
 use crate::Progress;
 use rayon::prelude::*;
@@ -35,8 +35,8 @@ pub(crate) struct Shared<'a> {
     pub store: Store,
     /// (Kennung, Platz) der gelesenen Unterordner, wenn verlangt
     pub dirs: Option<Mutex<Vec<(u64, u32)>>>,
-    /// Kennungen der Unterordner, die sich nicht (ganz) lesen ließen
-    pub shut: Mutex<Vec<u64>>,
+    /// (Kennung, Platz) der Unterordner, die sich nicht (ganz) lesen ließen
+    pub shut: Mutex<Vec<(u64, u32)>>,
     /// Ordner, die nach `Progress::enough` nicht mehr an die Reihe kamen
     missed: Mutex<Vec<u32>>,
     /// (Platz, Datum) der Unterordner, für die im Ordner darüber noch ein altes stand
@@ -67,6 +67,10 @@ pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Result
     let top = list(&rs, 0, &all, None, Sum::Top);
     clear();
     prog.go_on()?;
+    if !top.ok && top.len == 0 {
+        let how = if sys::is_admin() { "" } else if cfg!(windows) { ", das geht nur als Admin" } else { ", das geht nur mit sudo im Terminal" };
+        return Err(format!("{rs} ist gesperrt{how}"));
+    }
     crate::prof("Ordner gelesen", t0.elapsed());
     #[cfg_attr(not(windows), allow(unused_variables))]
     let Shared { store, dirs, shut, missed, dates, .. } = all;
@@ -74,9 +78,10 @@ pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Result
     let errors = shut.len() as u64 + !top.ok as u64;
     #[cfg(windows)]
     if let (Some(t), Some(d)) = (&mut trail, dirs) {
-        t.add(d.into_inner().unwrap(), shut);
+        t.add(d.into_inner().unwrap(), shut.iter().map(|s| s.0).collect());
     }
     let (mut nodes, missed) = (store.done(), missed.into_inner().unwrap());
+    shut.iter().for_each(|s| nodes[s.1 as usize].tag |= LOCKED);
     dates.into_inner().unwrap().iter().for_each(|d| nodes[d.0 as usize].mtime = d.1);
     for &i in &missed {
         nodes[i as usize].tag |= UNREAD;
@@ -199,7 +204,7 @@ fn list(path: &str, parent: u32, all: &Shared, known: Option<&dyn Fn(u64, &str) 
         let sum = tops.and_then(|t| t.get(i)).map_or(sum, |t| Sum::In(&t.1));
         let b = list(&join(path, &name), block.first + at, all, None, sum);
         if !b.ok {
-            all.shut.lock().unwrap().push(id);
+            all.shut.lock().unwrap().push((id, block.first + at));
         }
         if b.when > 0 && b.when != listed {
             all.dates.lock().unwrap().push((block.first + at, b.when));
@@ -212,6 +217,22 @@ fn list(path: &str, parent: u32, all: &Shared, known: Option<&dyn Fn(u64, &str) 
 mod tests {
     use crate::{scan, Progress};
     use std::sync::atomic::Ordering::Relaxed;
+
+    /// „Hier liegt nichts“ wäre gelogen.
+    #[test]
+    #[cfg(windows)]
+    fn gesperrt_ist_nicht_leer() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = std::env::temp_dir().join(format!("wiz-gesperrt-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("x")).unwrap();
+        let held = std::fs::OpenOptions::new().access_mode(1).share_mode(0).custom_flags(0x0200_0000).open(&d).unwrap();
+        let locked = scan(d.to_str().unwrap(), &Progress::default());
+        drop(held);
+        let free = scan(d.join("x").to_str().unwrap(), &Progress::default());
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(locked.is_err_and(|e| e.contains("gesperrt")));
+        assert_eq!(free.unwrap().errors, 0, "leer ist nicht gesperrt");
+    }
 
     /// Vorzeitig beendet: Was gelesen ist, stimmt. Was fehlt, ist als fehlend zu erkennen.
     #[test]
