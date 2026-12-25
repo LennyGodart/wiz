@@ -23,7 +23,7 @@ impl Default for Wanted {
 
 impl Wanted {
     /// Was im Suchfeld steht: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (älter), `<7 Tage` (neuer). Ohne
-    /// Einheit sind es MB. Der Rest ist der Name; ohne ihn geht es nur um Dateien, sonst auch um Ordner.
+    /// Einheit sind es MB. `*.mp4 | *.mkv` meint das eine oder das andere. Der Rest ist der Name; ohne ihn geht es nur um Dateien, sonst auch um Ordner.
     pub fn read(text: &str, now: u32) -> Self {
         let mut w = Wanted::default();
         let cut = |s: &str, inside: fn(char) -> bool| s.find(|c| !inside(c)).unwrap_or(s.len());
@@ -148,10 +148,10 @@ pub fn types(t: &Tree, from: u32) -> Vec<(&str, u64, u64)> {
 }
 
 /// Einmal vorbereitet, dann auf Millionen Namen angewendet. Ohne `*` und `?` reicht es, wenn der
-/// Text irgendwo vorkommt; mit ihnen muss der ganze Name passen.
+/// Text irgendwo vorkommt; mit ihnen muss der ganze Name passen. `|` trennt mehrere, von denen einer reicht.
 pub struct Pattern {
-    /// Stücke zwischen den Sternen, klein geschrieben. Das erste gehört an den Anfang, das letzte ans Ende.
-    parts: Vec<Vec<u8>>,
+    /// Je Muster die Stücke zwischen den Sternen, klein geschrieben. Das erste gehört an den Anfang, das letzte ans Ende.
+    any: Vec<Vec<Vec<u8>>>,
 }
 
 /// So viele Bytes hat das Zeichen, das mit diesem Byte beginnt.
@@ -186,26 +186,30 @@ fn starts(text: &[u8]) -> impl Iterator<Item = usize> + '_ {
 impl Pattern {
     pub fn new(text: &str) -> Self {
         let low = text.to_lowercase();
-        let low = if low.contains(['*', '?']) { low } else { format!("*{low}*") };
-        Pattern { parts: low.split('*').map(|p| p.as_bytes().to_vec()).collect() }
+        // `*.mp4 |` ist nur halb getippt und heißt noch nicht „alles“
+        let some = low.split('|').any(|p| !p.trim().is_empty());
+        let one = |p: &str| if p.contains(['*', '?']) { p.to_owned() } else { format!("*{p}*") };
+        let all = low.split('|').map(|p| if low.contains('|') { p.trim() } else { p }).filter(|p| !some || !p.is_empty());
+        Pattern { any: all.map(|p| one(p).split('*').map(|p| p.as_bytes().to_vec()).collect()).collect() }
     }
 
     pub fn matches(&self, name: &str) -> bool {
         // Kleinschreiben kostet Speicher; nötig ist es nur bei Umlauten und Ähnlichem
-        if name.is_ascii() { self.check(name.as_bytes()) } else { self.check(name.to_lowercase().as_bytes()) }
+        let check = |text: &[u8]| self.any.iter().any(|parts| check(parts, text));
+        if name.is_ascii() { check(name.as_bytes()) } else { check(name.to_lowercase().as_bytes()) }
     }
+}
 
-    fn check(&self, mut text: &[u8]) -> bool {
-        let (first, rest) = self.parts.split_first().unwrap();
-        let Some(used) = fits(first, text) else { return false };
-        text = &text[used..];
-        let Some((last, middle)) = rest.split_last() else { return text.is_empty() };
-        for part in middle.iter().filter(|p| !p.is_empty()) {
-            let Some(end) = starts(text).find_map(|i| Some(i + fits(part, &text[i..])?)) else { return false };
-            text = &text[end..];
-        }
-        last.is_empty() || starts(text).any(|i| text.len() - i >= last.len() && fits(last, &text[i..]) == Some(text.len() - i))
+fn check(parts: &[Vec<u8>], mut text: &[u8]) -> bool {
+    let (first, rest) = parts.split_first().unwrap();
+    let Some(used) = fits(first, text) else { return false };
+    text = &text[used..];
+    let Some((last, middle)) = rest.split_last() else { return text.is_empty() };
+    for part in middle.iter().filter(|p| !p.is_empty()) {
+        let Some(end) = starts(text).find_map(|i| Some(i + fits(part, &text[i..])?)) else { return false };
+        text = &text[end..];
     }
+    last.is_empty() || starts(text).any(|i| text.len() - i >= last.len() && fits(last, &text[i..]) == Some(text.len() - i))
 }
 
 #[cfg(test)]
@@ -281,6 +285,8 @@ mod tests {
             let w = Wanted::read(s, NOW);
             assert!(w.dirs && w.min == 1024 * mb && w.name.matches("x.mp4") && !w.name.matches("x.mp3"), "{s}");
         }
+        let w = Wanted::read("*.mp4 | *.mkv >5 mb", NOW);
+        assert!(w.min == 5 * mb && w.name.matches("a.mkv") && w.name.matches("a.mp4") && !w.name.matches("a.txt"));
         let w = Wanted::read("mein >5 film", NOW);
         assert!(w.min == 5 * mb && w.name.matches("Mein Film.mkv"));
     }
@@ -294,7 +300,10 @@ mod tests {
         for (p, n) in yes {
             assert!(Pattern::new(p).matches(n), "{p} muss auf {n} passen");
         }
-        for (p, n) in [("*.mkv", "film.mp4"), ("film?", "film"), ("a*c*e", "abcd"), ("zo??", "Zoë"), ("ab*ba", "aba"), ("?", "")] {
+        for (p, n) in [("*.mp4 | *.MKV", "Film.mkv"), ("*.mp4|film", "Mein Film.avi"), ("*.mp4 |", "a.mp4"), ("|", "x"), ("| *.iso", "a.iso"), ("a b", "xa bx")] {
+            assert!(Pattern::new(p).matches(n), "{p} muss auf {n} passen");
+        }
+        for (p, n) in [("*.mp4 | *.mkv", "film.avi"), ("*.mp4 |", "a.mkv"), ("a b|c", "ab"), ("*.mkv", "film.mp4"), ("film?", "film"), ("a*c*e", "abcd"), ("zo??", "Zoë"), ("ab*ba", "aba"), ("?", "")] {
             assert!(!Pattern::new(p).matches(n), "{p} darf nicht auf {n} passen");
         }
     }

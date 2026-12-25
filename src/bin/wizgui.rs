@@ -457,12 +457,13 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
 }
 
 /// Was man ins Suchfeld schreiben kann.
-const EXAMPLES: [(Sign, &str, &str); 6] = [
+const EXAMPLES: [(Sign, &str, &str); 7] = [
     (Sign::Search, "Größer als 1 GB", ">1 GB"),
     (Sign::Search, "Seit 1 Jahr unverändert", ">1 Jahr"),
     (Sign::Search, "Groß und alt", ">100 MB >1 Jahr"),
     (Sign::Search, "Diese Woche geändert", "<7 Tage"),
     (Sign::Search, "Nur eine Endung", "*.iso"),
+    (Sign::Search, "Eine von mehreren", "*.zip | *.7z | *.rar"),
     (Sign::Search, "Name und Größe", "backup >10 MB"),
 ];
 
@@ -3146,7 +3147,7 @@ mod tests {
         // die letzte Zeile
         s.click(list.center_bottom() - vec2(0.0, 16.0), 1);
         s.settle();
-        assert_eq!((s.app.query.as_str(), s.app.tab), (EXAMPLES[5].2, Tab::Files));
+        assert_eq!((s.app.query.as_str(), s.app.tab), (EXAMPLES[EXAMPLES.len() - 1].2, Tab::Files));
         assert_eq!(s.app.hits.as_ref().unwrap().count, 0);
     }
 

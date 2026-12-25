@@ -329,7 +329,7 @@ fn tools() -> Value {
         })),
         tool("find_files", FIND.into(), json!(["path"]), json!({
             "path": path,
-            "name": {"type": "string", "description": "Part of the name, or a pattern for the whole name with * and ?, e.g. '*.mkv'. Case does not matter. Leave out for all"},
+            "name": {"type": "string", "description": "Part of the name, or a pattern for the whole name with * and ?, e.g. '*.mkv'. '|' separates alternatives: '*.mkv | *.mp4'. Case does not matter. Leave out for all"},
             "kind": {"type": "string", "enum": ["file", "folder"], "description": "Default file"},
             "min_mb": number("Only matches that take up at least this many MB"),
             "max_mb": number("Only matches that take up at most this many MB"),
