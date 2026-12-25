@@ -83,7 +83,7 @@ const PLACES: &[Places] = &[
     },
     Places {
         name: "Daten von FiveM-Servern",
-        hint: "Kommen beim nächsten Verbinden wieder. Alte Clips aus dem Rockstar Editor gehen danach nicht mehr",
+        hint: "Alte Clips vom Rockstar Editor gehen danach nicht mehr. Sonst kommt alles wieder",
         how: How::Empty,
         age: 0,
         ext: &[],
@@ -160,7 +160,7 @@ const PLACES: &[Places] = &[
     },
     Places {
         name: "Ausgepackte Grafiktreiber",
-        hint: "Älter als einen Monat. Gebraucht nur zum Installieren, NVIDIA bietet sie weiter zum Herunterladen an",
+        hint: "Älter als einen Monat, NVIDIA bietet sie weiter an",
         how: How::Delete,
         age: 30,
         ext: &[],
@@ -173,7 +173,7 @@ const PLACES: &[Places] = &[
     },
     Places {
         name: "Liegen gebliebene Updates",
-        hint: "Installer von Programmen, die sich selbst aktualisieren. Das nächste Update lädt einmal mehr herunter",
+        hint: "Schon installiert. Das nächste Update lädt etwas mehr herunter",
         how: How::Delete,
         age: 14,
         ext: &[],
