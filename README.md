@@ -97,6 +97,7 @@ wiz reads the file list past the Windows cache, so it does not stay there either
 | F5 | fetch the changes since the last scan |
 | Shift+F5 | read the whole drive again (on Linux F5 always does) |
 | Ctrl+F or just type | search |
+| Ctrl+L | type a path or server |
 | Ctrl+1 to Ctrl+4 | folders, files, extensions, clean up |
 | Arrow keys, Page Up/Down, Home, End | move through the lists, with Shift select several |
 | Ctrl+A | select everything in the file list |

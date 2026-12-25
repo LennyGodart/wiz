@@ -591,6 +591,15 @@ fn menu_all(ui: &mut Ui, th: &Theme, t: &Tree, ids: &[u32], acts: &mut Vec<Act>)
     }
 }
 
+/// In ein Textfeld springen. Was schon darin steht, ist ausgewählt, Tippen ersetzt es.
+fn enter(ctx: &egui::Context, id: egui::Id, text: &str) {
+    use egui::text::{CCursor, CCursorRange};
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()))));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
 /// Wurde die Taste gerade gedrückt, und was dazu? Im selben Bild kann Strg schon wieder losgelassen sein.
 fn struck(ctx: &egui::Context, key: K) -> Option<egui::Modifiers> {
     ctx.input(|i| {
@@ -1482,12 +1491,14 @@ impl App {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let now = self.run.as_ref().map(|r| r.path.clone()).or(d.map(|d| d.path.clone())).unwrap_or_default();
+            // im Feld steht schon etwas anderes: Dann meint auch der Knopf das
+            let fresh = !busy && !self.input.trim().is_empty() && self.input != now;
             // bei vielen Laufwerken im kleinen Fenster nur die Buchstaben
             let names: Vec<f32> = self.drives.iter().map(|x| fit(ui, &x.name, strong(13.0), th.text, 90.0).size().x.ceil().max(16.0)).collect();
             let slim = names.iter().map(|w| w + 48.0).sum::<f32>() + 674.0 > ui.available_width();
             // reicht auch das nicht, gibt der Knopf zum Scannen seine Beschriftung her
             let tight = names.iter().map(|w| w + 18.0).sum::<f32>() + 674.0 > ui.available_width();
-            let (label, wide, rest) = if tight { ("", 0.0, 490.0) } else { (if busy { "Stoppen" } else { "Neu scannen" }, 122.0, 584.0) };
+            let (label, wide, rest) = if tight { ("", 0.0, 490.0) } else { (if busy { "Stoppen" } else if fresh { "Scannen" } else { "Neu scannen" }, 122.0, 584.0) };
             for (x, &text) in self.drives.iter().zip(&names) {
                 let (r, resp) = ui.allocate_exact_size(vec2(text + if slim { 16.0 } else { 46.0 }, BUTTON), Sense::click());
                 let here = now.eq_ignore_ascii_case(&x.root);
@@ -1516,13 +1527,13 @@ impl App {
             let scan = if busy {
                 Button { icon: Sign::Stop, ink: Some(th.danger), text: label, hint: "Scan abbrechen (Esc)", min: wide, ..Default::default() }
             } else {
-                Button { icon: Sign::Rescan, ink: Some(th.accent), text: label, hint: RESCAN, min: wide, ..Default::default() }
+                Button { icon: Sign::Rescan, ink: Some(th.accent), text: label, hint: if fresh { "Diesen Ordner scannen (Eingabe)" } else { RESCAN }, min: wide, ..Default::default() }
             };
             let clicked = scan.show(ui, &th).clicked();
             if clicked && busy {
                 acts.push(Act::Stop);
             } else if clicked {
-                let target = d.map_or_else(|| self.input.clone(), |d| d.path.clone());
+                let target = d.filter(|_| !fresh).map_or_else(|| self.input.clone(), |d| d.path.clone());
                 acts.push(if click(ui.ctx()).shift { Act::Full(target) } else { Act::Scan(target) });
             }
             // Stoppuhr: läuft beim Scannen mit und bleibt danach stehen
@@ -2728,8 +2739,10 @@ impl App {
             let p = d.map_or_else(|| self.input.clone(), |d| d.path.clone());
             acts.push(if m.shift { Act::Full(p) } else { Act::Scan(p) });
         }
-        if struck(ctx, K::F).is_some_and(|m| m.command) {
-            ctx.memory_mut(|m| m.request_focus(find));
+        for (key, id, text) in [(K::F, find, &self.query), (K::L, egui::Id::unique("ziel"), &self.input)] {
+            if struck(ctx, key).is_some_and(|m| m.command && !m.alt) {
+                enter(ctx, id, text);
+            }
         }
         let esc = ctx.input(|i| i.key_pressed(K::Escape));
         if esc && self.run.is_some() {
@@ -4162,6 +4175,41 @@ mod tests {
         s.settle();
         assert_eq!((s.app.query.as_str(), s.app.tab), (EXAMPLES[EXAMPLES.len() - 1].2, Tab::Files));
         assert_eq!(s.app.hits.as_ref().unwrap().count, 0);
+    }
+
+    /// Neuer Pfad im Feld: Eingabe und der Knopf daneben scannen ihn, F5 bleibt beim gezeigten Ordner.
+    #[test]
+    fn knopf_neben_dem_pfadfeld() {
+        let mut s = Stage::new("pfadknopf");
+        let button = |s: &mut Stage, name: &str| {
+            let out = s.step(vec![]);
+            out.shapes.iter().find_map(|x| match &x.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => Some(t.pos + t.galley.size() / 2.0),
+                _ => None,
+            })
+        };
+        assert!(button(&mut s, "Neu scannen").is_some());
+        // Strg+L springt ins Feld und wählt alles aus
+        let strg = Modifiers { ctrl: true, command: true, ..Default::default() };
+        s.step(vec![Event::Key { key: K::L, physical_key: None, pressed: true, repeat: false, modifiers: strg }]);
+        let inner = s.dir.join("gross").display().to_string();
+        s.step(vec![Event::Text(inner.clone())]);
+        assert_eq!(s.app.input, inner);
+        assert!(s.app.query.is_empty());
+        let at = button(&mut s, "Scannen").expect("Knopf meint den neuen Pfad");
+        s.click(at, 1);
+        s.settle();
+        assert_eq!(s.app.data.as_ref().unwrap().path, inner);
+        assert!(button(&mut s, "Neu scannen").is_some());
+        // Strg+F ersetzt die alte Suche
+        s.app.query = "alt".into();
+        s.step(vec![Event::Key { key: K::F, physical_key: None, pressed: true, repeat: false, modifiers: strg }]);
+        s.step(vec![Event::Text("ton".into())]);
+        assert_eq!(s.app.query, "ton");
+        s.app.input = "D:\\gibt es nicht".into();
+        s.key(K::F5);
+        s.settle();
+        assert_eq!(s.app.data.as_ref().unwrap().path, inner);
     }
 
     #[test]

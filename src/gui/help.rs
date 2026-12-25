@@ -7,6 +7,7 @@ const KEYS: &[(&str, &str)] = &[
     ("F5", "Änderungen holen"),
     ("Umschalt+F5", "alles neu lesen"),
     ("Strg+F oder lostippen", "suchen"),
+    ("Strg+L", "Pfad oder Server eintippen"),
     ("Strg+1 bis Strg+4", "Reiter wechseln"),
     ("Pfeile, Bild auf/ab, Pos1, Ende", "durch die Liste"),
     ("dazu Umschalt", "mehrere auswählen"),
