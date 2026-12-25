@@ -1,5 +1,6 @@
 mod mcp;
 
+use std::fmt::Write;
 use wiz::{human, init_pool, report, scan, Progress};
 
 fn run(path: &str, depth: usize, k: usize, nfiles: usize, exts: usize) -> Result<String, String> {
@@ -13,36 +14,47 @@ fn run(path: &str, depth: usize, k: usize, nfiles: usize, exts: usize) -> Result
     Ok(out)
 }
 
+/// Ausgeben. Hört am anderen Ende niemand mehr zu (`wiz … | head`), ist das kein Fehler.
+fn show(text: &str) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(text.as_bytes());
+}
+
 fn now() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32)
 }
 
 /// Bekannte Platzfresser, gelöscht wird nichts.
-fn tidy(path: &str, most: usize) -> Result<(), String> {
-    let t = scan(path, &Progress::default())?;
+fn tidy(path: &str, most: usize) -> Result<String, String> {
+    let (t, mut out) = (scan(path, &Progress::default())?, String::new());
     let start = std::time::Instant::now();
     let groups = wiz::clean::find(&t, now());
     wiz::prof("Aufräumen gesucht", start.elapsed());
+    if groups.is_empty() {
+        out += "Nichts gefunden, was meistens weg kann\n";
+    }
     for g in &groups {
-        println!("{:>10}  {}\n            {}", human(g.sum), g.name, g.hint);
+        let _ = writeln!(out, "{:>10}  {}\n            {}", human(g.sum), g.name, g.hint);
         for &i in g.ids.iter().take(most) {
-            println!("{:>22}  {}", human(t.alloc(i)), wiz::clean::origin(&t, i).map_or_else(|| t.label(i), |o| o.0));
+            let _ = writeln!(out, "{:>22}  {}", human(t.alloc(i)), wiz::clean::origin(&t, i).map_or_else(|| t.label(i), |o| o.0));
         }
         if g.ids.len() > most {
-            println!("{:>22}  … {} weitere", "", g.ids.len() - most);
+            let _ = writeln!(out, "{:>22}  … {} weitere", "", g.ids.len() - most);
         }
     }
-    println!("{:>10}  zusammen", human(groups.iter().map(|g| g.sum).sum()));
+    if groups.len() > 1 {
+        let _ = writeln!(out, "{:>10}  zusammen", human(groups.iter().map(|g| g.sum).sum()));
+    }
     let games = wiz::games::list(&t, t.root, wiz::games::LEAST, most);
     if !games.is_empty() {
-        print!("\n{games}");
+        let _ = write!(out, "\n{games}");
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Dasselbe wie das Suchfeld im Fenster.
-fn seek(path: &str, text: &str, most: usize) -> Result<(), String> {
-    let t = scan(path, &Progress::default())?;
+fn seek(path: &str, text: &str, most: usize) -> Result<String, String> {
+    let (t, mut out) = (scan(path, &Progress::default())?, String::new());
     let mut want = wiz::search::Wanted::read(text, now());
     // mit Namen geht es auch um Ordner, die zuerst
     for dirs in [true, false] {
@@ -60,34 +72,41 @@ fn seek(path: &str, text: &str, most: usize) -> Result<(), String> {
             (false, 1) => "Datei",
             (false, _) => "Dateien",
         };
-        println!("{:>10}  in {} {what}", human(found.sum), found.count);
+        let _ = writeln!(out, "{:>10}  in {} {what}", human(found.sum), found.count);
         for &i in &found.ids {
-            println!("{:>22}  {}", human(t.weight(i)), wiz::clean::origin(&t, i).map_or_else(|| t.label(i), |o| o.0 + " (im Papierkorb)"));
+            let _ = writeln!(out, "{:>22}  {}", human(t.weight(i)), wiz::clean::origin(&t, i).map_or_else(|| t.label(i), |o| o.0 + " (im Papierkorb)"));
         }
         if found.count > found.ids.len() {
-            println!("{:>22}  … {} weitere, mehr mit -k", "", found.count - found.ids.len());
+            let _ = writeln!(out, "{:>22}  … {} weitere, mehr mit -k", "", found.count - found.ids.len());
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Dateien mit gleichem Inhalt, gelöscht wird nichts.
-fn twins(path: &str, most: usize) -> Result<(), String> {
-    let t = scan(path, &Progress::default())?;
+fn twins(path: &str, most: usize) -> Result<String, String> {
+    let (t, mut out) = (scan(path, &Progress::default())?, String::new());
     let start = std::time::Instant::now();
     let search = wiz::twins::Search::new(&t, t.root, now());
     wiz::prof("Doppelte: Vorauswahl", start.elapsed());
     let prog = Progress::default();
     let found = search.run(&prog)?;
     wiz::prof(&format!("Doppelte: {} verglichen", human(prog.total.load(std::sync::atomic::Ordering::Relaxed))), start.elapsed());
+    if found.sets.is_empty() {
+        out += "Keine doppelten Dateien ab 1 MB\n";
+        if found.skipped > 0 {
+            let _ = writeln!(out, "{} Dateien waren nicht lesbar", found.skipped);
+        }
+        return Ok(out);
+    }
     for s in found.sets.iter().take(most) {
-        println!("{:>10}  {} mal {}", human(s.spare()), s.files.len(), human(s.size));
+        let _ = writeln!(out, "{:>10}  {} mal {}", human(s.spare()), s.files.len(), human(s.size));
         for f in &s.files {
-            println!("            {}", t.label(f.id));
+            let _ = writeln!(out, "            {}", t.label(f.id));
         }
     }
-    println!("{:>10}  doppelt in {} Gruppen, {} Dateien nicht lesbar", human(found.sets.iter().map(|s| s.spare()).sum()), found.sets.len(), found.skipped);
-    Ok(())
+    let _ = writeln!(out, "{:>10}  doppelt in {} Gruppen, {} Dateien nicht lesbar", human(found.sets.iter().map(|s| s.spare()).sum()), found.sets.len(), found.skipped);
+    Ok(out)
 }
 
 /// Mehrere Durchgänge messen, jeder liest alles neu.
@@ -265,7 +284,8 @@ const HELP: &str = "wiz [PFAD | SERVER:/PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDN
   --mft-probe C:  nachrechnen, ob sich die Dateiliste des Laufwerks frisch ablegen lässt
   --mft-neu C:    Dateiliste frisch ablegen, damit die SSD sie schneller liest
   --mcp       MCP-Server über stdin/stdout
-  --shellport-plugin  den Plugin-Ordner für Shellport schreiben und seinen Pfad zeigen";
+  --shellport-plugin  den Plugin-Ordner für Shellport schreiben und seinen Pfad zeigen
+  --version   welche Version das ist";
 #[cfg(not(windows))]
 const HELP: &str = "wiz [PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖSSTE_DATEIEN=20]
   --bench N   N Durchgänge messen
@@ -273,7 +293,8 @@ const HELP: &str = "wiz [PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖ
   --aufraeumen  zeigen, was sich meistens löschen lässt
   --doppelte   Dateien mit gleichem Inhalt suchen (ab 1 MB)
   --suche \"TEXT\"  wie im Suchfeld: Name, Größe, Alter, zum Beispiel \"*.mp4 >1 GB\" oder \"node_modules\"
-  --mcp       MCP-Server über stdin/stdout";
+  --mcp       MCP-Server über stdin/stdout
+  --version   welche Version das ist";
 
 // Dateiliste und Änderungsjournal gibt es nur bei NTFS unter Windows
 #[cfg(not(windows))]
@@ -291,10 +312,10 @@ fn relocate(_: &str, _: bool) -> Result<(), String> {
 
 fn main() {
     init_pool();
-    let mut path = String::from(".");
+    let mut place: Option<String> = None;
     let (mut depth, mut k, mut nfiles, mut rounds, mut probes, mut exts) = (2usize, 15usize, 20usize, 0usize, 0usize, 0usize);
     let (mut again, mut moving) = (0usize, None);
-    let mut special: Option<fn(&str, usize) -> Result<(), String>> = None;
+    let mut special: Option<fn(&str, usize) -> Result<String, String>> = None;
     let mut wanted = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -357,14 +378,21 @@ fn main() {
                 }
                 return;
             }
-            "-h" | "--help" => {
-                println!("{HELP}");
-                return;
+            "-h" | "--help" | "/?" => return show(&format!("{HELP}\n")),
+            "-V" | "--version" => return show(concat!("wiz ", env!("CARGO_PKG_VERSION"), "\n")),
+            _ if a.starts_with('-') && !std::path::Path::new(&a).exists() => {
+                eprintln!("{a} kennt wiz nicht. Alles, was geht, zeigt wiz --help");
+                std::process::exit(2);
             }
-            _ => path = a,
+            _ if place.is_some() => {
+                eprintln!("Nur ein Ordner auf einmal. Steht im Pfad ein Leerzeichen, gehört er in Anführungszeichen");
+                std::process::exit(2);
+            }
+            _ => place = Some(a),
         }
     }
-    let res = if let Some(w) = wanted { seek(&path, &w, k) } else if let Some(f) = special { f(&path, k) } else if let Some(dry) = moving { relocate(&path, dry) } else if again > 0 { rescans(&path, again) } else if probes > 0 { check(&path, probes) } else if rounds > 0 { bench(&path, rounds) } else { run(&path, depth, k, nfiles, exts).map(|t| print!("{t}")) };
+    let path = place.unwrap_or(".".into());
+    let res = if let Some(w) = wanted { seek(&path, &w, k).map(|t| show(&t)) } else if let Some(f) = special { f(&path, k).map(|t| show(&t)) } else if let Some(dry) = moving { relocate(&path, dry) } else if again > 0 { rescans(&path, again) } else if probes > 0 { check(&path, probes) } else if rounds > 0 { bench(&path, rounds) } else { run(&path, depth, k, nfiles, exts).map(|t| show(&t)) };
     if let Err(e) = res {
         eprintln!("{e}");
         std::process::exit(1);
