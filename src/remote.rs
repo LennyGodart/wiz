@@ -228,8 +228,9 @@ fn refresh_plugin() {
 
 /// Auspacken, so weit es reicht. Eine angefangene letzte Zeile zählt nicht.
 fn unpack(data: &[u8]) -> String {
+    const MOST: u64 = 2 << 30; // zig Millionen Einträge. Mehr ist keine ehrliche Antwort
     let mut out = Vec::new();
-    let _ = flate2::read::GzDecoder::new(data).read_to_end(&mut out);
+    let _ = flate2::read::GzDecoder::new(data).take(MOST).read_to_end(&mut out);
     out.truncate(out.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1));
     String::from_utf8_lossy(&out).into_owned()
 }

@@ -82,7 +82,7 @@ wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt 
 
 - **Messlatte:** das ganze Laufwerk nach Dateiarten, rechts der freie Platz. Ein Klick filtert Karte und Dateiliste. Mit „Alter“ zeigen Messlatte, Karte und Listen statt der Dateiart, wie lange sich eine Datei nicht geändert hat, von blau (unter 1 Monat) bis rot (über 5 Jahre).
 - **Karte:** jede Datei eine Fläche, so groß wie ihr Platzbedarf. Doppelklick oder Mausrad geht in einen Ordner hinein, Rücktaste wieder hinaus. Die Daumentasten der Maus blättern zurück und vor. Bleibt die Maus auf einer kleinen Fläche stehen, erscheinen Name und Größe daneben. Bei einer Suche leuchten nur die Treffer.
-- **Listen:** Ordnerbaum, alle Dateien, Endungen. Zeigt die Karte einen Ordner, lassen sich Dateien und Endungen mit einem Haken auf ihn begrenzen. „Größte Dateien darin“ im Menü der rechten Maustaste macht beides auf einmal. Ein Klick auf einen Spaltenkopf sortiert, ein zweiter dreht um. Strg und Umschalt wählen mehrere Einträge aus, auch auf der Karte, zum Löschen oder Kopieren der Pfade auf einmal.
+- **Listen:** Ordnerbaum, alle Dateien, Endungen. Zeigt die Karte einen Ordner, lassen sich Dateien und Endungen mit einem Haken auf ihn begrenzen. „Größte Dateien darin“ im Menü der rechten Maustaste macht beides auf einmal. Ein Klick auf einen Spaltenkopf sortiert, ein zweiter dreht um. Ein Doppelklick auf eine Endung listet alle ihre Dateien auf. Strg und Umschalt wählen mehrere Einträge aus, auch auf der Karte, zum Löschen oder Kopieren der Pfade auf einmal.
 - **Zeile unten:** voller Pfad, Größe und Datum. Bei Bekanntem steht dabei, was es ist, zum Beispiel bei `pagefile.sys`, `WinSxS` oder allem, was der Reiter „Aufräumen“ kennt.
 - **Suche:** Teile des Namens oder `*.mp4`, Groß und Klein ist egal. `*.mp4 | *.mkv` findet beides, `!steamapps` lässt alles aus, was so heißt oder in einem solchen Ordner liegt. Dazu Größe und Alter: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (seitdem nicht geändert), `<7 Tage` (in dieser Zeit geändert). Der Pfeil im Suchfeld zeigt Beispiele zum Anklicken.
 - **Aufräumen:** was meistens weg kann, nach Gruppen: Papierkorb mit altem Namen und Ort (Rechtsklick stellt einzelnes wieder her), temporäre Dateien, Zwischenspeicher von Browsern und Programmen (Spotify, WhatsApp, Teams, FiveM-Server und viele mehr), Bauergebnisse von Projekten, alte Installationsdateien und liegen gebliebene Updates. Ankreuzen, einmal bestätigen, weg. Auf Wunsch sucht wiz auch doppelte Dateien ab 1 MB und vergleicht sie Byte für Byte. Von jeder bleibt immer eine übrig. Gibt es einen ganzen Ordner zweimal, ist das eine Zeile, und ein Haken räumt die Kopien aus einem der beiden. Dieselbe Suche findet ZIP- und RAR-Dateien, deren Inhalt schon ausgepackt daneben liegt, geprüft mit den Prüfsummen im Archiv. Was im Download-Ordner seit einem Monat unverändert liegt, steht zum einzelnen Durchsehen da. Große Spiele stehen in einer eigenen Gruppe, bei Steam mit dem Tag, an dem sie zuletzt liefen, und lassen sich von dort über Steam deinstallieren.
@@ -100,7 +100,8 @@ wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt 
 | Pfeile, Bild auf/ab, Pos1, Ende | durch die Listen, mit Umschalt mehrere auswählen |
 | Strg+A | in der Dateiliste alles auswählen |
 | Strg+C | Pfade der Auswahl kopieren |
-| Eingabe | Ordner auf- und zuklappen, Datei öffnen, in der Dateiliste im Explorer zeigen |
+| Eingabe | Ordner auf- und zuklappen, Datei öffnen, in der Dateiliste im Explorer zeigen, zu einer Endung die Dateien auflisten |
+| Leertaste | die Zeile unter „Aufräumen“ ankreuzen |
 | Rücktaste | Karte eine Ebene höher |
 | Alt+Links, Alt+Rechts | Karte zurück und vor |
 | Entf | Auswahl in den Papierkorb, mit Rückfrage |
