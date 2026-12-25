@@ -621,11 +621,15 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
     item(ui, (Sign::Close, th.danger), "Endgültig löschen …", "Umschalt+Entf", can, Ask::one(id, true));
     if !can {
         rule(ui, th);
-        egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 5 }).show(ui, |ui| {
-            ui.set_width(240.0);
-            let text = ui.painter().layout(fixed(t, id), font(12.0), th.soft, 240.0);
-            ui.add(egui::Label::new(text));
-        });
+        let text = ui.painter().layout(fixed(t, id), font(12.0), th.soft, 222.0);
+        let (r, resp) = ui.allocate_exact_size(vec2(264.0, text.size().y + 8.0), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.text()));
+        ui.painter().galley(r.min + vec2(32.0, 2.0), text, th.soft);
+        if let Some((label, what)) = wiz::known::settings(t, id) {
+            if entry(ui, th, (Sign::Open, th.accent), label, "", true) {
+                sys::open(&what);
+            }
+        }
     }
 }
 

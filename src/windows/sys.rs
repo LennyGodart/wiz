@@ -36,6 +36,7 @@ extern "system" {
     fn GlobalLock(h: isize) -> *mut c_void;
     fn GlobalUnlock(h: isize) -> i32;
     fn GlobalFree(h: isize) -> isize;
+    fn GlobalMemoryStatusEx(state: *mut c_void) -> i32;
     fn GetLogicalDriveStringsW(len: u32, out: *mut u16) -> u32;
     fn GetDiskFreeSpaceExW(root: *const u16, mine: *mut u64, total: *mut u64, free: *mut u64) -> i32;
     fn GetVolumeInformationW(root: *const u16, name: *mut u16, nlen: u32, serial: *mut u32, maxc: *mut u32, flags: *mut u32, fs: *mut u16, fslen: u32) -> i32;
@@ -280,6 +281,13 @@ fn explorer(args: &str) {
     use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("explorer.exe").raw_arg(args).spawn();
 }
+/// Eingebauter Arbeitsspeicher in Bytes, 0 = unbekannt. (MEMORYSTATUSEX: Länge und Last in % stehen vorn)
+pub fn memory() -> u64 {
+    let mut state = [0u64; 8];
+    state[0] = 64;
+    if unsafe { GlobalMemoryStatusEx(state.as_mut_ptr().cast()) } == 0 { 0 } else { state[1] }
+}
+
 /// Mit dem Standardprogramm öffnen.
 pub fn open(path: &str) {
     explorer(&format!("\"{path}\""));
@@ -639,6 +647,12 @@ pub fn list_dir(path: &str, ids: bool, mut f: impl FnMut(Entry)) -> (bool, u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arbeitsspeicher() {
+        let gb = memory() >> 30;
+        assert!((1..4096).contains(&gb), "{gb}");
+    }
 
     #[test]
     fn grundordner_sind_geschuetzt() {

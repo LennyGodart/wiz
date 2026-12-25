@@ -154,7 +154,10 @@ impl Seen {
 impl Drop for NameWriter<'_> {
     fn drop(&mut self) {
         if self.pos + Self::ROOM <= self.end {
-            self.arena.spare.lock().unwrap().push((self.pos, self.end));
+            // nach einem Absturz im Scan nicht noch einmal abstürzen
+            if let Ok(mut spare) = self.arena.spare.lock() {
+                spare.push((self.pos, self.end));
+            }
         }
     }
 }

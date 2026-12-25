@@ -2,14 +2,17 @@
 use crate::Tree;
 use std::path::Component;
 
+const PAGING: (&str, bool, &str) = ("/pagefile.sys", false, "Auslagerungsdatei von Windows. Einstellbar unter „Virtueller Arbeitsspeicher“");
+const RESTORE: (&str, bool, &str) = ("/System Volume Information", true, "Wiederherstellungspunkte von Windows. Einstellbar unter „Computerschutz“");
+
 /// Mit `/` vorn ab der Wurzel des Laufwerks, sonst überall. `*` steht für jeden Namen, `|` trennt
 /// mehrere. `true` = gilt auch für alles, was darin liegt.
 const KNOWN: &[(&str, bool, &str)] = &[
-    ("/pagefile.sys", false, "Auslagerungsdatei von Windows. Einstellbar unter „Virtueller Arbeitsspeicher“"),
+    PAGING,
     ("/swapfile.sys", false, "Auslagerungsdatei für Apps aus dem Store"),
     ("/hiberfil.sys", false, "Für Ruhezustand und Schnellstart. Weg geht sie nur mit „powercfg /h off“ als Admin"),
     ("/$MFT|$MFTMirr|$LogFile|$Bitmap|$Boot|$Secure|$UpCase|$AttrDef|$Volume|$BadClus|$Extend", true, "Gehört zum Dateisystem selbst"),
-    ("/System Volume Information", true, "Wiederherstellungspunkte von Windows. Einstellbar unter „Computerschutz“"),
+    RESTORE,
     ("/Windows/WinSxS", true, "Vorrat für Updates und Reparaturen. Nie von Hand löschen"),
     ("/Windows/Installer", true, "Gebraucht, um Programme zu reparieren und zu entfernen. Nie von Hand löschen"),
     ("/Windows/System32/DriverStore", true, "Vorrat an Treibern. Nie von Hand löschen"),
@@ -38,6 +41,17 @@ pub fn about(t: &Tree, i: u32) -> Option<String> {
 /// Nur, wenn der Eintrag selbst bekannt ist, nicht bloß der Ordner, in dem er liegt.
 pub fn itself(t: &Tree, i: u32) -> Option<&'static str> {
     look(t, i).filter(|x| x.0.is_none()).map(|x| x.1)
+}
+
+/// Wo sich in Windows einstellen lässt, wie groß das wird: Beschriftung und was zu öffnen ist.
+pub fn settings(t: &Tree, i: u32) -> Option<(&'static str, String)> {
+    let windows = std::env::var("SystemRoot").ok().filter(|_| cfg!(windows) && !t.is_remote())?;
+    let (text, exe) = match itself(t, i)? {
+        x if x == PAGING.2 => ("Größe einstellen …", "Performance"),
+        x if x == RESTORE.2 => ("Computerschutz öffnen …", "Protection"),
+        _ => return None,
+    };
+    Some((text, format!(r"{windows}\System32\SystemProperties{exe}.exe")))
 }
 
 fn look(t: &Tree, mut i: u32) -> Option<(Option<String>, &'static str)> {

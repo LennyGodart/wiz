@@ -29,6 +29,9 @@ pub struct Group {
     pub sum: u64,
 }
 
+/// Sehr große Auslagerungsdatei: Name, Erklärung. Windows lässt sie bis zum Dreifachen des Arbeitsspeichers wachsen.
+const PAGING: (&str, &str) = ("Sehr große Auslagerungsdatei", "Kleiner einstellbar unter „Erweitert“, „Virtueller Arbeitsspeicher“");
+
 /// Kleineres lohnt keine eigene Zeile.
 const LEAST: u64 = 1 << 20;
 const DAY: u32 = 86_400;
@@ -382,9 +385,16 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
     let mut ids: Vec<u32> = OLD.at.iter().flat_map(|at| locate(t, at)).filter(|&i| t.alloc(i) >= LEAST && old(&OLD, i) && !taken.contains(&i)).collect();
     ids.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
     groups.push(Group { name: OLD.name, hint: OLD.hint, how: OLD.how, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids });
+    let ids: Vec<u32> = locate(t, "pagefile.sys").into_iter().filter(|&i| cfg!(windows) && oversized(t.alloc(i), sys::memory())).collect();
+    groups.push(Group { name: PAGING.0, hint: PAGING.1, how: How::Windows, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids });
     groups.retain(|g| g.sum >= LEAST);
     groups.sort_by_key(|g| (g.how == How::Pick, std::cmp::Reverse(g.sum)));
     groups
+}
+
+/// Mehr als das Doppelte des Arbeitsspeichers. `memory` 0 = unbekannt.
+fn oversized(file: u64, memory: u64) -> bool {
+    memory > 0 && file > 2 * memory && file > 8 << 30
 }
 
 /// Was zusammen meistens weg kann.
@@ -576,6 +586,15 @@ mod tests {
         assert_eq!(got.last().unwrap(), &(OLD.name, vec!["Video".to_owned(), "Foto.jpg".to_owned(), "Projekt".to_owned()]));
         assert!(got.contains(&("Bibliotheken in Projekten", vec!["node_modules".to_owned()])));
         assert_eq!(total(&find(&big, NOW)), (9 + 5 + 4) << 20);
+        for (file, memory, want) in [(72 << 30, 32 << 30, true), (60 << 30, 32 << 30, false), (8 << 30, 2 << 30, false), (72 << 30, 0, false)] {
+            assert_eq!(oversized(file, memory), want, "{file} {memory}");
+        }
+        // Auslagerungsdatei: gehört nicht zu dem, was weg kann, und nur ganz oben auf dem Laufwerk ist sie es
+        let huge = 2 * sys::memory() + (9 << 30);
+        let paging = build(r"C:\", &[(1, 1, "C:", 0, 0), (2, 1, "pagefile.sys", huge, NOW), (3, 1, "x", 0, 0), (4, 3, "pagefile.sys", huge, NOW)]);
+        let found = find(&paging, NOW);
+        assert_eq!((found.len(), found[0].name, &found[0].ids[..], total(&found)), (1, PAGING.0, &[2][..], 0));
+        assert!(crate::known::settings(&paging, 2).unwrap().1.ends_with("SystemPropertiesPerformance.exe") && crate::known::settings(&paging, 4).is_none());
         // ganzes Laufwerk: derselbe Fund, eine Ebene über den Benutzern
         let mut all = vec![(1, 1, "C:", 0, 0), (40, 1, "Users", 0, 0), (41, 40, "ich", 0, 0)];
         all.extend(home.map(|(i, p, n, s, m)| (i, if p == 1 { 41 } else { p }, n, s, m)));

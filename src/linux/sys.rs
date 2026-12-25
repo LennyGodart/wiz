@@ -305,6 +305,11 @@ fn launch(cmd: &str, args: &[&str]) -> bool {
     Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
+/// Nur unter Windows gebraucht.
+pub fn memory() -> u64 {
+    0
+}
+
 /// Mit dem Standardprogramm öffnen.
 pub fn open(path: &str) {
     let p = path.to_owned();

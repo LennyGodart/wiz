@@ -47,7 +47,7 @@ enum Do {
     Mark(Line, bool),
     Find,
     Stop,
-    Windows,
+    Windows(usize),
     Pack(u32),
     Leave(usize),
 }
@@ -628,7 +628,11 @@ impl App {
                 Do::Find => self.tidy.find(t, ui.ctx()),
                 Do::Stop => self.tidy.halt(),
                 Do::Pack(id) => acts.push(Act::Pack(id)),
-                Do::Windows => sys::open("ms-settings:storagesense"),
+                Do::Windows(g) => {
+                    let g = &self.tidy.groups.as_ref().unwrap()[g];
+                    let own = g.ids.first().and_then(|&i| wiz::known::settings(t, i));
+                    sys::open(own.as_ref().map_or("ms-settings:storagesense", |x| &x.1));
+                }
                 Do::Leave(i) => {
                     let g = &self.tidy.games.as_ref().unwrap()[i];
                     match g.steam.clone() {
@@ -689,7 +693,7 @@ impl App {
                 let hint = if self.tidy.games.as_ref().unwrap()[i].steam.is_some() { "Mit Steam deinstallieren …" } else { "Installierte Apps in Windows öffnen, dort lässt es sich deinstallieren" };
                 Some((Button { icon: Sign::Trash, hint, ..Default::default() }, Do::Leave(i))).filter(|_| cfg!(windows) || hint.starts_with("Mit"))
             }
-            Line::Group(g) if cfg!(windows) && self.tidy.groups.as_ref().unwrap()[g].how == How::Windows => Some((Button { icon: Sign::Open, hint: "Speicher-Einstellungen von Windows öffnen", ..Default::default() }, Do::Windows)),
+            Line::Group(g) if cfg!(windows) && self.tidy.groups.as_ref().unwrap()[g].how == How::Windows => Some((Button { icon: Sign::Open, hint: "Passende Einstellung in Windows öffnen", ..Default::default() }, Do::Windows(g))),
             _ => None,
         };
         let two = match l {
