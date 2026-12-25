@@ -52,16 +52,16 @@ Vor dem Installieren prüft wiz, ob der Installer die Unterschrift von wiz träg
 
 ## Tempo
 
-Gemessen unter Windows 11 (Samsung 980 PRO, i9-11900K), ganzes Laufwerk C: mit 2,29 Mio. Dateien:
+Gemessen unter Windows 11 (Samsung 980 PRO, i9-11900K), ganzes Laufwerk C: mit 2,49 Mio. Dateien:
 
 | | Zeit |
 |---|---|
-| Voller Scan nach dem Start | 0,86 s |
-| F5 bei offener App | 0,06 s |
+| Voller Scan nach dem Start | 1,16 s |
+| F5 bei offener App | 0,04 s |
 | Voller Scan ohne Adminrechte | rund 6 s |
 | F5 ohne Adminrechte | 0,1 bis 0,5 s |
 
-Das meiste davon ist reines Lesen: Die Dateiliste dieser Platte ist 5,7 GB groß, das Rechnen danach dauert unter 50 ms. Mit 4,87 Mio. Dateien waren es auf derselben Platte 1,15 s.
+Das meiste davon ist reines Lesen: Die Dateiliste dieser Platte ist 5,7 GB groß, das Rechnen danach dauert unter 50 ms. Die Zahl der Dateien macht wenig aus: Auf derselben Platte waren es 0,86 s mit 2,29 Mio. Dateien und 1,15 s mit 4,87 Mio.
 
 **F5 holt unter Windows nur die Änderungen** seit dem letzten Scan, darüber führt Windows lückenlos Buch, auch ohne Adminrechte. Fehlt dort etwas, liest wiz alles neu. Wer aus einem anderen Programm zu wiz zurückkommt, sieht den neuen Stand auch ohne F5. Umschalt+F5 liest immer alles neu. Auf der Platte wird kein Ergebnis gespeichert: Der erste Scan nach dem Start ist immer vollständig.
 
@@ -71,8 +71,8 @@ Gemessen auf demselben Laufwerk, mit Adminrechten:
 
 | | Arbeitsspeicher |
 |---|---|
-| Fenster offen | 520 MB |
-| beim Scannen kurz | bis 850 MB |
+| Fenster offen | 380 MB |
+| beim Scannen kurz | bis 450 MB |
 | Fenster minimiert | 3 MB |
 | wiz geschlossen | 0 |
 

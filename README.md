@@ -54,16 +54,16 @@ Before installing, wiz checks that the installer carries the wiz signature. The 
 
 ## Speed
 
-Measured on Windows 11 (Samsung 980 PRO, i9-11900K), the whole drive C: with 2.29 million files:
+Measured on Windows 11 (Samsung 980 PRO, i9-11900K), the whole drive C: with 2.49 million files:
 
 | | Time |
 |---|---|
-| Full scan after the start | 0.86 s |
-| F5 while the app is open | 0.06 s |
+| Full scan after the start | 1.16 s |
+| F5 while the app is open | 0.04 s |
 | Full scan without administrator rights | about 6 s |
 | F5 without administrator rights | 0.1 to 0.5 s |
 
-Most of it is plain reading: the file list of this drive is 5.7 GB, the calculation afterwards takes less than 50 ms. With 4.87 million files it was 1.15 s on the same drive.
+Most of it is plain reading: the file list of this drive is 5.7 GB, the calculation afterwards takes less than 50 ms. The number of files hardly matters: on the same drive it was 0.86 s with 2.29 million files and 1.15 s with 4.87 million.
 
 **On Windows, F5 only fetches the changes** since the last scan, Windows keeps a complete record of them. This works without administrator rights, too. If something is missing there, wiz reads everything again. When you come back to wiz from another program, it shows the new state without F5. Shift+F5 always reads everything. No result is stored on the disk: the first scan after the start is always a full one.
 
@@ -73,8 +73,8 @@ Measured on the same drive, with administrator rights:
 
 | | Memory |
 |---|---|
-| Window open | 520 MB |
-| for a moment while scanning | up to 850 MB |
+| Window open | 380 MB |
+| for a moment while scanning | up to 450 MB |
 | Window minimized | 3 MB |
 | wiz closed | 0 |
 

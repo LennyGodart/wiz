@@ -488,6 +488,49 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Mit Adminrechten liest wiz die Dateiliste selbst. Was in den Papierkorb kommt, zurückgeholt oder gelöscht
+    /// wird, muss danach auch mit F5 stimmen, samt allem darin.
+    #[test]
+    #[ignore = "braucht Adminrechte, benutzt den echten Papierkorb"]
+    fn mit_adminrechten() {
+        let d = place("admin");
+        let (top, gone) = (d.display().to_string(), d.join("Ordner mit ü"));
+        let path = gone.display().to_string();
+        let mut t = crate::scan(&format!("{}\\", &top[..2]), &Default::default()).unwrap();
+        assert!(t.mark.is_some(), "nicht über die Dateiliste gelesen: {}", t.method);
+        let renew = |t: &mut crate::Tree| t.update(crate::changes(t, &Default::default()).unwrap().expect("nur die Änderungen"));
+        let size = |t: &crate::Tree, i: u32| t.dir(i).map(|a| (a.files, a.folders, a.size));
+        fs::create_dir_all(gone.join("unter/leer")).unwrap();
+        fs::write(gone.join("a.bin"), vec![1; 70_000]).unwrap();
+        fs::write(gone.join("unter/b.bin"), vec![1; 5_000]).unwrap();
+        renew(&mut t);
+        let id = t.find(&path).unwrap();
+        let whole = size(&t, id);
+        assert_eq!(whole.map(|a| (a.0, a.2)), Some((2, 75_000)));
+        for round in 0..3 {
+            let since = std::time::SystemTime::now();
+            assert_eq!(to_bin(&path, 2), Ok(()));
+            // so macht es das Fenster: erst selbst austragen, dann nachsehen
+            t.remove(id);
+            assert!(t.find(&path).is_none());
+            renew(&mut t);
+            assert!(t.label(id).contains("$Recycle.Bin") && t.find(&path).is_none(), "{round}: {}", t.label(id));
+            assert_eq!(size(&t, id), whole, "{round}: im Papierkorb");
+            assert_eq!(super::super::undo(std::slice::from_ref(&path), since, std::time::SystemTime::now()), (1, None));
+            renew(&mut t);
+            assert_eq!((t.find(&path), size(&t, id)), (Some(id), whole), "{round}: zurückgeholt");
+        }
+        let mut perm = fs::metadata(gone.join("unter")).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(gone.join("unter"), perm).unwrap();
+        assert_eq!(forever(&path, &Job::default()), Ok(()));
+        t.remove(id);
+        renew(&mut t);
+        assert!(t.find(&path).is_none() && !gone.exists());
+        assert_eq!(size(&t, t.find(&top).unwrap()).map(|a| (a.0, a.2)), Some((0, 0)));
+        fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn loescht_alles_aber_nicht_hinter_verknuepfungen() {
         let d = place("baum");
