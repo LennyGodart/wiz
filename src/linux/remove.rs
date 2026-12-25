@@ -1,6 +1,6 @@
 //! Löschen unter Linux. Jeder Schritt geht vom schon geöffneten Ordner aus, deshalb kann niemand
 //! zwischendurch einen Ordner gegen eine Verknüpfung tauschen. Eingehängte Laufwerke sind tabu.
-use super::{Job, Trouble, NO_BIN};
+use super::{Batch, Job, Trouble, NO_BIN};
 use crate::sys;
 use rayon::prelude::*;
 use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, CWD};
@@ -252,8 +252,8 @@ fn bin(path: &str) -> Result<(), String> {
 }
 
 /// Einzeln geht es hier schnell genug.
-pub fn all_to_bin(list: &[(&str, u64)]) -> (Vec<bool>, u64) {
-    (vec![false; list.len()], 0)
+pub fn all_to_bin(list: &[(&str, u64)]) -> Batch {
+    Batch { gone: vec![false; list.len()], ..Default::default() }
 }
 
 pub fn to_bin(path: &str, _size: u64) -> Result<(), Trouble> {

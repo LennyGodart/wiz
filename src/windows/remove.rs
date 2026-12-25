@@ -1,5 +1,5 @@
 //! Löschen unter Windows.
-use super::{Job, Trouble};
+use super::{Batch, Job, Trouble};
 use crate::sys;
 use rayon::prelude::*;
 use std::fs::{self, Metadata, OpenOptions};
@@ -209,10 +209,9 @@ pub fn to_bin(path: &str, size: u64) -> Result<(), Trouble> {
     if fs::symlink_metadata(&p).is_ok() { Err(trouble("Windows hat es liegen lassen")) } else { Ok(()) }
 }
 
-/// Viele einzelne Dateien auf einmal, mit ihrer Größe. `true`: ist weg. Alles andere (Ordner, gerade offen,
-/// zu groß, seltsamer Name) bleibt liegen, das ist etwas für `to_bin`. Dahinter, wie viele von den
-/// verschwundenen nicht im Papierkorb ankamen.
-pub fn all_to_bin(list: &[(&str, u64)]) -> (Vec<bool>, u64) {
+/// Viele einzelne Dateien auf einmal, mit ihrer Größe. Alles andere (Ordner, gerade offen, zu groß, seltsamer
+/// Name) bleibt liegen, das ist etwas für `to_bin`.
+pub fn all_to_bin(list: &[(&str, u64)]) -> Batch {
     let ready = |&(path, size): &(&str, u64)| {
         let p = raw(path);
         fs::symlink_metadata(&p).is_ok_and(|m| m.is_file())
@@ -223,12 +222,14 @@ pub fn all_to_bin(list: &[(&str, u64)]) -> (Vec<bool>, u64) {
     let sent: Vec<bool> = list.iter().map(ready).collect();
     let paths: Vec<&str> = list.iter().zip(&sent).filter(|x| *x.1).map(|x| x.0.0).collect();
     if paths.len() < 2 {
-        return (vec![false; list.len()], 0);
+        return Batch { gone: vec![false; list.len()], ..Default::default() };
     }
-    let landed = sys::recycle_all(&paths);
+    let (landed, missing, stopped) = sys::recycle_all(&paths);
     let gone: Vec<bool> = list.iter().zip(sent).map(|(x, sent)| sent && fs::symlink_metadata(raw(x.0)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)).collect();
-    let lost = gone.iter().filter(|&&g| g).count().saturating_sub(landed) as u64;
-    (gone, lost)
+    // Übersprungenes meldet Windows genauso, liegt aber noch da. Und was ein Programm in diesem Moment selbst
+    // weggeräumt hat, fehlt zwar im Papierkorb, war aber nicht Windows
+    let lost = gone.iter().filter(|&&g| g).count().saturating_sub(landed).min(missing) as u64;
+    Batch { gone, lost, stopped }
 }
 
 // ---------- Zurückholen ----------
@@ -444,9 +445,9 @@ mod tests {
         let hold = OpenOptions::new().read(true).share_mode(1).open(d.join("offen")).unwrap();
         paths.extend(["ordner", "punkt.", "offen", "gibt es nicht"].map(at));
         let t = std::time::Instant::now();
-        let (gone, lost) = all_to_bin(&paths.iter().map(|p| (p.as_str(), 1)).collect::<Vec<_>>());
+        let Batch { gone, lost, stopped } = all_to_bin(&paths.iter().map(|p| (p.as_str(), 1)).collect::<Vec<_>>());
         println!("30 Dateien in {:?}", t.elapsed());
-        assert_eq!((gone.iter().filter(|&&g| g).count(), lost), (30, 0));
+        assert_eq!((gone.iter().filter(|&&g| g).count(), lost, stopped), (30, 0, false));
         assert!(gone[..30].iter().all(|&g| g) && paths[..30].iter().all(|p| !Path::new(p).exists()));
         assert_eq!(fs::read_dir(&d).unwrap().count(), 3);
         assert_eq!(super::super::undo(&paths[..30], since), (30, None));

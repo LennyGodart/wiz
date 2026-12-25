@@ -34,6 +34,22 @@ pub struct Trouble {
     pub stopped: bool,
 }
 
+/// Was aus vielen Dateien wurde, die gemeinsam in den Papierkorb sollten.
+#[derive(Debug, Default)]
+pub struct Batch {
+    /// je Datei: ist weg
+    pub gone: Vec<bool>,
+    /// weg, aber nicht im Papierkorb
+    pub lost: u64,
+    /// im Fenster von Windows abgebrochen
+    pub stopped: bool,
+}
+
+/// Das Laufwerk oder die Freigabe hinter diesem Ordner, 0: unbekannt. `None`: gerade nicht erreichbar.
+pub fn volume(dir: &Path) -> Option<u64> {
+    dir.is_dir().then(|| sys::file_id(&dir.display().to_string()).map_or(0, |id| id.0))
+}
+
 /// So fängt `Trouble::why` an, wenn es an diesem Ort nur endgültig geht.
 pub const NO_BIN: &str = "geht nicht in den Papierkorb";
 /// Sollte nie vorkommen, wiz hält Windows vorher auf.

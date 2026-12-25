@@ -73,8 +73,8 @@ struct Ear {
     refused: Cell<bool>,
     /// so viel liegt jetzt im Papierkorb
     landed: Cell<usize>,
-    /// ist gelöscht, liegt aber nicht im Papierkorb
-    lost: Cell<bool>,
+    /// so viel ist gelöscht, liegt aber nicht im Papierkorb
+    lost: Cell<usize>,
     /// womit das Löschen endete
     code: Cell<i32>,
 }
@@ -114,7 +114,7 @@ unsafe extern "system" fn before(this: Any, flags: u32, _: Any) -> i32 {
 unsafe extern "system" fn after(this: Any, _: u32, _: Any, code: i32, new: Any) -> i32 {
     let ear = unsafe { &*this.cast::<Ear>() };
     ear.code.set(code);
-    ear.lost.set(ear.lost.get() || code >= 0 && new.is_null());
+    ear.lost.set(ear.lost.get() + (code >= 0 && new.is_null()) as usize);
     ear.landed.set(ear.landed.get() + (code >= 0 && !new.is_null()) as usize);
     0
 }
@@ -208,19 +208,24 @@ pub fn recycle(path: &str, size: u64) -> Result<(), String> {
         return Err(format!("{NO_BIN}, an diesem Ort gibt es keinen"));
     }
     // Übersprungen liegt es noch da, das meldet Windows auch ohne neuen Ort als Erfolg
-    if ear.lost.get() && std::fs::symlink_metadata(path).is_err() {
+    let lost = ear.lost.get() > 0;
+    if lost && std::fs::symlink_metadata(path).is_err() {
         return Err(LOST.into());
     }
     let step = |code: i32| if code < 0 { Err(words(code)) } else { Ok(()) };
     step(ear.code.get())?;
     step(end)?;
-    if halt || ear.lost.get() { Err(String::new()) } else { Ok(()) }
+    if halt || lost { Err(String::new()) } else { Ok(()) }
 }
 
 /// Viele auf einmal, schon bei 30 Dateien rund 7-mal so schnell wie einzeln (0,23 statt 1,7 s). Jede muss vorher mit `fits` geprüft
-/// sein. Liefert, wie viele im Papierkorb angekommen sind; was noch daliegt, zeigt erst ein Blick auf die Platte.
-pub fn recycle_all(paths: &[&str]) -> usize {
-    send(paths).map_or(0, |(ear, ..)| ear.landed.get())
+/// sein. Liefert, wie viele im Papierkorb ankamen, wie viele nicht (auch Übersprungenes) und ob jemand im
+/// Fenster von Windows abgebrochen hat. Was noch daliegt, zeigt erst ein Blick auf die Platte.
+pub fn recycle_all(paths: &[&str]) -> (usize, usize, bool) {
+    let Ok((ear, end, halt)) = send(paths) else { return (0, 0, false) };
+    // wiz selbst bricht auch ab, wenn etwas endgültig weg wäre
+    let halt = !ear.refused.get() && (halt || end < 0 && words(end).is_empty());
+    (ear.landed.get(), ear.lost.get(), halt)
 }
 
 /// Der Auftrag an Windows: was es dabei gemeldet hat, womit es endete, ob abgebrochen wurde.
@@ -235,7 +240,7 @@ fn send(paths: &[&str]) -> Result<(Ear, i32, bool), String> {
         before as _, after as _, other as _, other as _, // löschen, anlegen
         work as _, quiet as _, quiet as _, quiet as _,
     ];
-    let mut ear = Ear { list: &list, refused: Cell::new(false), landed: Cell::new(0), lost: Cell::new(false), code: Cell::new(0) };
+    let mut ear = Ear { list: &list, refused: Cell::new(false), landed: Cell::new(0), lost: Cell::new(0), code: Cell::new(0) };
     let step = |code: i32| if code < 0 { Err(words(code)) } else { Ok(()) };
     unsafe {
         step(CoInitializeEx(null(), 2 | 4))?;

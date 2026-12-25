@@ -69,6 +69,8 @@ struct Data {
     /// Dateiart je Endung
     kinds: Vec<u8>,
     drive: Option<DriveInfo>,
+    /// `remove::volume` beim Scan: Steckt dort jetzt ein anderes?
+    volume: u64,
     path: String,
 }
 
@@ -162,7 +164,8 @@ fn start(path: &str, metric: Metric, old: Option<Arc<Data>>, ctx: Arc<OnceLock<e
             }
             let root = tree.root_path.to_string_lossy().into_owned();
             let drive = sys::drive_info(&root);
-            Arrival::Whole(Data { kinds: kinds(&tree), tree, drive, path: if image { p } else { root } })
+            let volume = if tree.is_remote() { 0 } else { remove::volume(&tree.root_path).unwrap_or(0) };
+            Arrival::Whole(Data { kinds: kinds(&tree), tree, drive, volume, path: if image { p } else { root } })
         });
         let _ = tx.send(r);
         if let Some(c) = ctx.get() {
@@ -382,12 +385,14 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
             break;
         }
         let part: Vec<&Target> = part.iter().filter(|x| !x.inside && x.note.is_none() && x.twin.as_ref().is_none_or(|t| !all.contains(t.2.as_str())) && !last(x)).collect();
-        let (done, missing) = remove::all_to_bin(&part.iter().map(|x| (x.path.as_str(), x.size)).collect::<Vec<_>>());
-        for x in part.iter().zip(done).filter_map(|(x, done)| done.then_some(x)) {
+        let batch = remove::all_to_bin(&part.iter().map(|x| (x.path.as_str(), x.size)).collect::<Vec<_>>());
+        for x in part.iter().zip(batch.gone).filter_map(|(x, done)| done.then_some(x)) {
             quick.insert(&x.path);
             job.done.fetch_add(x.files, Relaxed);
         }
-        lost += missing;
+        lost += batch.lost;
+        // dann auch der Rest nicht mehr
+        job.stop.fetch_or(batch.stopped, Relaxed);
     }
     gone += quick.len();
     for x in list.iter().filter(|x| !quick.contains(x.path.as_str())) {
@@ -433,8 +438,11 @@ struct Report {
 }
 
 impl Report {
-    fn at(self, root: &std::path::Path) -> Self {
-        if root.is_dir() { self } else { Report { away: true, gone: 0, ..self } }
+    /// `volume`: das Laufwerk beim Scan. Unter Linux bleibt der leere Ordner nach dem Aushängen stehen, und
+    /// unter Windows kann inzwischen ein anderer Stick denselben Buchstaben haben.
+    fn at(self, root: &std::path::Path, volume: u64) -> Self {
+        let same = remove::volume(root).is_some_and(|now| now == volume || now == 0 || volume == 0);
+        Report { away: !same, ..self }
     }
 }
 
@@ -2719,11 +2727,11 @@ impl App {
         self.note = None;
         let job = Arc::new(Job::default());
         let ((tx, rx), c, j, forever, since) = (channel(), ctx.clone(), job.clone(), w.forever, SystemTime::now());
-        let root = self.data.as_ref().map(|d| d.tree.root_path.clone()).unwrap_or_default();
+        let (root, volume) = self.data.as_ref().map(|d| (d.tree.root_path.clone(), d.volume)).unwrap_or_default();
         if w.several() {
             let list = w.list.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(clear(&list, forever, &j).at(&root));
+                let _ = tx.send(clear(&list, forever, &j).at(&root, volume));
                 sys::refresh_bin();
                 c.request_repaint();
             });
@@ -2737,7 +2745,7 @@ impl App {
             });
             let res = closed.and_then(|()| if forever { remove::forever(&path, &j) } else { remove::to_bin(&path, size) });
             let gone = res.is_ok() as usize;
-            let _ = tx.send(Report { res, kept: 0, gone, unfit: vec![], lost: 0, away: false }.at(&root));
+            let _ = tx.send(Report { res, kept: 0, gone, unfit: vec![], lost: 0, away: false }.at(&root, volume));
             c.request_repaint();
         });
         self.bin = Some(Deleting { wish: w, since, job, rx });
@@ -2760,9 +2768,10 @@ impl App {
 
     /// `done`: so viele Dateien sind weg.
     fn removed(&mut self, w: Wish, Report { res, kept, unfit, lost, away, .. }: Report, done: u64) {
+        let alarm = if lost > 0 { format!(". Achtung: {} hat Windows endgültig gelöscht statt in den Papierkorb gelegt", files(lost)) } else { String::new() };
         if away {
             let at = self.data.as_ref().map(|d| d.path.clone()).unwrap_or_default();
-            return self.say(format!("{at} ist nicht mehr erreichbar. Was davon noch da ist, zeigt F5, sobald es wieder verbunden ist"), true);
+            return self.say(format!("{at} ist nicht mehr erreichbar. Was davon noch da ist, zeigt F5, sobald es wieder verbunden ist{alarm}"), true);
         }
         let fresh = w.version == self.version;
         if w.several() {
@@ -2774,7 +2783,7 @@ impl App {
             }
             let left = match res {
                 Ok(()) => 0,
-                Err(t) if t.stopped => return self.say("Löschen abgebrochen", false),
+                Err(t) if t.stopped => return self.say(format!("Löschen abgebrochen{alarm}"), false),
                 Err(t) => t.left,
             };
             let what = if w.forever { "gelöscht" } else { "im Papierkorb" };
@@ -2787,9 +2796,7 @@ impl App {
             if kept > 0 {
                 s += &format!(". Von {} hat sich die andere Kopie geändert, darum bleiben sie", files(kept));
             }
-            if lost > 0 {
-                s += &format!(". Achtung: {} hat Windows endgültig gelöscht statt in den Papierkorb gelegt", files(lost));
-            }
+            s += &alarm;
             if let Some(why) = unfit.first() {
                 s += &if unfit.len() == 1 { format!(". 1 Eintrag bleibt: {why}") } else { format!(". {} Einträge bleiben: {why}", num(unfit.len() as u64)) };
             }
@@ -4584,6 +4591,10 @@ mod tests {
             assert!(s.app.gone.is_empty() && s.app.stuck.is_none());
         }
         std::fs::rename(&away, &s.dir).unwrap();
+        // unter demselben Namen ein anderes Laufwerk
+        let volume = s.app.data.as_ref().unwrap().volume;
+        let away = |v| clear(&[], true, &Job::default()).at(&s.dir, v).away;
+        assert!(volume != 0 && !away(volume) && !away(0) && away(volume ^ 1));
         s.app.act(&s.ctx.clone(), Act::Delete(Ask { ids: vec![gross], forever: true, tidy: false }));
         finish_delete(&mut s);
         assert!(!s.dir.join("gross").exists() && s.dir.join("klein/text.txt").exists());
