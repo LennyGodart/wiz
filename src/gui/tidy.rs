@@ -9,7 +9,7 @@ use wiz::twins::{self, Found, Search, Twin};
 const TALL: f32 = 38.0;
 const TWINS: &str = "Doppelte Dateien";
 const GAMES: &str = "Spiele kleiner ablegen";
-/// So groß muss ein Spiel sein und so viel muss es sparen.
+/// So groß muss ein Spiel sein und so viel muss es sparen, dazu mindestens ein Zwanzigstel.
 const GAME: u64 = if cfg!(test) { 1 << 20 } else { 1 << 30 };
 
 /// Was aufgeklappt ist; Gruppen am Namen, gleiche Dateien an der ersten.
@@ -99,9 +99,10 @@ impl Tidy {
                 let mut all = Vec::new();
                 for (g, path, used) in got.unwrap_or_default() {
                     self.tasted.insert(path, (used, g.gain));
-                    all.push(g);
+                    if g.gain >= GAME && g.gain * 20 >= used {
+                        all.push(g);
+                    }
                 }
-                all.retain(|g| g.gain >= GAME);
                 all.sort_by_key(|g| (std::cmp::Reverse(g.gain), g.id));
                 self.games = Some(all);
             }
