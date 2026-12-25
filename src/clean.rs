@@ -34,6 +34,8 @@ const PAGING: (&str, &str) = ("Sehr große Auslagerungsdatei", "Kleiner einstell
 
 /// Kleineres lohnt keine eigene Zeile.
 const LEAST: u64 = 1 << 20;
+/// Hier zählt auch Kleines: Davon liegen oft Tausende da und bremsen jeden Scan. In Windows/Temp fehlen meist die Rechte.
+const CRUMBS: &str = if cfg!(windows) { "Users/*/AppData/Local/Temp/*" } else { "" };
 const DAY: u32 = 86_400;
 
 /// Feste Orte ab der Wurzel des Laufwerks. `*` steht für jeden Namen, `*-ende` für jeden mit diesem
@@ -367,6 +369,7 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
     for (k, (name, hint)) in PROJECTS.into_iter().enumerate() {
         groups.push(Group { name, hint, how: How::Delete, ids: found.iter().filter(|f| f.1 == k).map(|f| f.0).collect(), sum: 0 });
     }
+    let crumbs: HashSet<u32> = locate(t, CRUMBS).into_iter().collect();
     for g in &mut groups {
         g.ids.retain(|&i| {
             // steckt schon in einem anderen Fund?
@@ -377,7 +380,7 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
                     return false;
                 }
             }
-            t.alloc(i) >= LEAST || g.name == BIN.0
+            t.alloc(i) >= LEAST || g.name == BIN.0 || crumbs.contains(&i)
         });
         g.ids.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
         g.sum = g.ids.iter().map(|&i| t.alloc(i)).sum();
@@ -542,6 +545,14 @@ mod tests {
         list.extend(home);
         assert_eq!(names(&build(r"C:\Users\ich", &list)), want);
         assert_eq!(names(&build(r"C:\Daten\ich", &list)), []);
+        // auch Kleines im eigenen Temp-Ordner, aber nicht in dem von Windows
+        let mut tiny = list.clone();
+        tiny.extend([(40, 4, "krümel", 0, stale), (41, 40, "x", 7, stale), (42, 4, "krümel.neu", 7, fresh)]);
+        assert_eq!(names(&build(r"C:\Users\ich", &tiny))[0].1, ["alt.tmp", "krümel"]);
+        let own = |list: &[(u32, u32, &str, u64, u32)], root| find(&build(root, list), NOW).first().map(|g| g.ids.clone());
+        let temp = [(1, 1, "x", 0, 0), (2, 1, "a", 5 << 20, stale), (3, 1, "b", 7, stale)];
+        assert_eq!(own(&temp, r"C:\Users\ich\AppData\Local\Temp"), Some(vec![2, 3]));
+        assert_eq!(own(&temp, r"C:\Windows\Temp"), Some(vec![2]));
         // jeder Name mit diesem Ende, aber nichts, was noch wartet oder anders heißt
         let mut left = list.clone();
         left.extend([

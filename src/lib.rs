@@ -53,7 +53,9 @@ use std::time::{Duration, Instant};
 pub fn prof(label: &str, took: Duration) {
     static LOUD: LazyLock<bool> = LazyLock::new(|| std::env::var_os("WIZ_PROFILE").is_some());
     if *LOUD {
-        eprintln!("  {:>7.1} ms  {label}", took.as_secs_f64() * 1e3);
+        // in einem Stück: `eprintln!` schreibt jedes Teil einzeln, das verfälscht die Zeiten
+        let line = format!("  {:>7.1} ms  {label}\n", took.as_secs_f64() * 1e3);
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
     }
 }
 
