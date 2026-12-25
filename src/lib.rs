@@ -232,6 +232,11 @@ pub fn scan(path: &str, prog: &Progress) -> Result<Tree, String> {
     walk::scan(&folder, prog, start, method)
 }
 
+/// „in …“: `1 Eintrag` oder `3 Einträgen`.
+pub fn entries(n: usize) -> String {
+    if n == 1 { "1 Eintrag".into() } else { format!("{n} Einträgen") }
+}
+
 /// Größe zum Lesen: `1.5 KB`.
 pub fn human(bytes: u64) -> String {
     let step = (bytes.max(1).ilog2() / 10) as usize;

@@ -12,7 +12,7 @@ use wiz::clean;
 use wiz::remote::{self, Target};
 use wiz::search::{self, Wanted};
 use wiz::twins::Search;
-use wiz::{human, report, scan, Progress, Tree};
+use wiz::{entries, human, report, scan, Progress, Tree};
 
 #[cfg(windows)]
 const PATH: &str = "Folder or drive, e.g. 'C:' or 'C:\\Users'. Also works on the Linux servers saved in Shellport, written as 'name:/path' (names as in Shellport's list_hosts, e.g. 'NAS:/volume1')";
@@ -215,7 +215,7 @@ impl Server {
             if ids.is_empty() {
                 continue;
             }
-            let _ = writeln!(out, "{}, {} in {} Einträgen\n  {}", g.name, human(ids.iter().map(|&i| t.alloc(i)).sum()), ids.len(), g.hint);
+            let _ = writeln!(out, "{}, {} in {}\n  {}", g.name, human(ids.iter().map(|&i| t.alloc(i)).sum()), entries(ids.len()), g.hint);
             for &i in ids.iter().take(most) {
                 let was = clean::origin(t, i).map_or(String::new(), |o| format!("  (vorher {})", o.0));
                 let _ = writeln!(out, "{:>12}  {}{was}", human(t.alloc(i)), t.label(i));

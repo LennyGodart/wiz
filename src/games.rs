@@ -1,7 +1,7 @@
 //! Installierte Spiele. Wie sie heißen und wann sie zuletzt liefen, schreibt Steam selbst neben den
 //! Ordner mit den Spielen, in `steamapps\appmanifest_<Nummer>.acf`.
 use crate::tree::{Tree, CLOUD, LINK};
-use crate::{human, sys};
+use crate::{entries, human, sys};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 /// Ordner, in denen jedes Spiel seinen eigenen Ordner hat. Sagt der Name allein zu wenig, dahinter der Ordner darüber.
-const SHELVES: [(&str, &str); 9] = [
+const SHELVES: [(&str, &str); 12] = [
     ("common", "steamapps"), ("Epic Games", ""), ("XboxGames", ""), ("Riot Games", ""), ("EA Games", ""), ("GOG Games", ""), ("Games", "GOG Galaxy"),
-    ("games", "Ubisoft Game Launcher"), ("Roberts Space Industries", ""),
+    ("games", "Ubisoft Game Launcher"), ("Roberts Space Industries", ""), ("Rockstar Games", ""), ("Origin Games", ""),
+    ("Library", "Amazon Games"),
 ];
 /// Liegt neben den Spielen, ist aber keins.
-const TOOLS: [&str; 4] = ["Launcher", "DirectXRedist", "Riot Client", "Steamworks Shared"];
+const TOOLS: [&str; 5] = ["Launcher", "DirectXRedist", "Riot Client", "Social Club", "Steamworks Shared"];
 /// Kleiner lohnt sich keine eigene Zeile.
 pub const LEAST: u64 = 1 << 30;
 pub const HINT: &str = "Am längsten nicht gespielt zuerst";
@@ -87,7 +88,7 @@ pub fn list(t: &Tree, below: u32, least: u64, most: usize) -> String {
     all.sort_by_key(|g| order(g.1.as_ref()));
     let mut out = String::new();
     if !all.is_empty() {
-        let _ = writeln!(out, "Spiele, {} in {} Einträgen\n  {HINT}. Nicht von Hand löschen, sondern dort deinstallieren, wo sie herkommen", human(all.iter().map(|g| t.alloc(g.0)).sum()), all.len());
+        let _ = writeln!(out, "Spiele, {} in {}\n  {HINT}. Nicht von Hand löschen, sondern dort deinstallieren, wo sie herkommen", human(all.iter().map(|g| t.alloc(g.0)).sum()), entries(all.len()));
     }
     for (i, s) in all.iter().take(most) {
         let last = s.as_ref().map(Steam::last).filter(|l| !l.is_empty()).map_or(String::new(), |l| format!("  ({l})"));

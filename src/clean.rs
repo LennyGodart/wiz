@@ -239,9 +239,10 @@ fn has(t: &Tree, dir: u32, test: impl Fn(&str) -> bool) -> bool {
 }
 
 /// Hier liegen Programme und Spiele, keine eigenen Dateien.
-const FOREIGN: [&str; 14] = [
+const FOREIGN: [&str; 22] = [
     "AppData", "Program Files", "Program Files (x86)", "ProgramData", "Windows", "Windows.old", "WindowsApps", "$Recycle.Bin", "System Volume Information", "Recovery",
-    "steamapps", "XboxGames", "Epic Games", "Riot Games",
+    "steamapps", "XboxGames", "Epic Games", "Riot Games", "EA Games", "Origin Games", "GOG Games", "GOG Galaxy", "Rockstar Games", "Amazon Games",
+    "Ubisoft Game Launcher", "Roberts Space Industries",
 ];
 
 /// Gehört das zu einem Programm oder zu Windows? Auch alles in versteckten Ordnern wie `.vscode` und
