@@ -358,7 +358,7 @@ impl Wish {
 
 /// Mehrere Dinge löschen. Was nicht geht, wird nur gezählt.
 fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
-    let (mut bad, mut kept) = (None, 0);
+    let (mut bad, mut kept, mut gone) = (None, 0, 0);
     for x in list {
         // Ist die andere inzwischen weg oder verändert, wäre das hier die letzte
         if x.twin.as_ref().is_some_and(|(size, mine, keep, theirs)| !twins::both((&x.path, *mine), (keep, *theirs), *size)) {
@@ -372,21 +372,26 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
         } else {
             remove::to_bin(&x.path).map(|()| _ = job.done.fetch_add(x.files, Relaxed))
         };
-        if let Err(t) = res {
-            let halt = t.stopped;
-            bad = Some(t.after(bad.take()));
-            if halt {
-                break;
+        match res {
+            Ok(()) => gone += 1,
+            Err(t) => {
+                let halt = t.stopped;
+                bad = Some(t.after(bad.take()));
+                if halt {
+                    break;
+                }
             }
         }
     }
-    Report { res: bad.map_or(Ok(()), Err), kept }
+    Report { res: bad.map_or(Ok(()), Err), kept, gone }
 }
 
 struct Report {
     res: Result<(), Trouble>,
     /// blieben liegen, weil die andere Kopie weg oder verändert ist
     kept: u64,
+    /// so viele Einträge der Liste sind ganz weg
+    gone: usize,
 }
 
 struct Deleting {
@@ -397,6 +402,7 @@ struct Deleting {
 }
 
 /// Einmal gelöscht, in den Papierkorb: alles, was Strg+Z zum Zurückholen braucht.
+#[derive(Clone)]
 struct Gone {
     paths: Vec<String>,
     since: SystemTime,
@@ -405,6 +411,16 @@ struct Gone {
 
 /// Wie viele Stücke wieder an ihrem Platz liegen, und was beim ersten anderen im Weg war.
 type Back = (usize, Option<String>);
+
+/// Wird gerade zurückgelegt.
+struct Returning {
+    name: String,
+    /// danach auswählen
+    first: String,
+    /// für einen zweiten Versuch, falls gar nichts ging
+    undo: Option<Gone>,
+    rx: Receiver<Back>,
+}
 
 struct Stuck {
     wish: Wish,
@@ -472,8 +488,8 @@ struct App {
     note: Option<(String, bool, Instant, bool)>,
     /// gelöscht, seit wiz offen ist, das Neueste zuletzt
     gone: Vec<Gone>,
-    /// wird gerade zurückgelegt: Name für die Meldung, Pfad zum Auswählen
-    back: Option<(String, String, Receiver<Back>)>,
+    back: Option<Returning>,
+    /// Pfad, der nach dem nächsten Scan ausgewählt sein soll
     seek: Option<String>,
     updates: updates::Updater,
     /// so heißt das Fenster gerade
@@ -783,7 +799,7 @@ impl App {
                 Some(res) => {
                     let gone = Gone { paths: b.wish.list.iter().map(|x| x.path.clone()).collect(), since: b.since, name: b.wish.name.clone() };
                     let done = b.job.done.load(Relaxed);
-                    let undo = !b.wish.forever && (res.res.is_ok() || done > 0);
+                    let undo = !b.wish.forever && res.gone > 0;
                     self.removed(b.wish, res, done);
                     if undo {
                         self.gone.push(gone);
@@ -799,11 +815,16 @@ impl App {
                 }
             }
         }
-        if let Some(res) = self.back.as_ref().and_then(|b| sent(&b.2)) {
-            let (name, first, _) = self.back.take().unwrap();
-            self.seek = res.as_ref().is_some_and(|r| r.0 > 0).then_some(first);
+        if let Some(res) = self.back.as_ref().and_then(|b| sent(&b.rx)) {
+            let Returning { name, first, undo, .. } = self.back.take().unwrap();
+            if res.as_ref().is_some_and(|r| r.0 == 0 && r.1.is_some()) {
+                // ganz nach hinten, damit es die anderen nicht aufhält
+                undo.into_iter().for_each(|g| self.gone.insert(0, g));
+            }
             self.reload();
+            self.seek = res.as_ref().is_some_and(|r| r.0 > 0).then_some(first);
             match res {
+                Some((0, None)) => self.say("Es war nichts zurückzulegen", false),
                 Some((_, None)) => self.say(format!("{name} wieder am alten Ort"), false),
                 Some((0, Some(why))) => self.say(format!("Nicht zurückgelegt: {why}"), true),
                 Some((n, Some(why))) => self.say(format!("Nur {} zurückgelegt, beim Rest: {why}", num(n as u64)), true),
@@ -936,6 +957,7 @@ impl App {
         }
         self.hush();
         self.note = None;
+        self.seek = None;
         self.halted = false;
         self.input = path.clone();
         let other = self.data.as_ref().is_some_and(|d| d.path != path);
@@ -1103,7 +1125,7 @@ impl App {
     fn act(&mut self, ctx: &egui::Context, a: Act) {
         let path = |s: &Self, id: u32| s.data.as_ref().map(|d| d.tree.label(id)).unwrap_or_default();
         // auf Servern wird nur angeschaut
-        if matches!(a, Act::Open(_) | Act::Explorer(_) | Act::Ask(..) | Act::Delete(..)) && self.data.as_ref().is_some_and(|d| d.tree.is_remote()) {
+        if matches!(a, Act::Open(_) | Act::Explorer(_) | Act::Ask(..) | Act::Delete(..) | Act::Restore(..)) && self.data.as_ref().is_some_and(|d| d.tree.is_remote()) {
             return self.say("Auf Servern zeigt wiz nur an. Den Pfad kannst du kopieren", false);
         }
         match a {
@@ -1208,14 +1230,14 @@ impl App {
                 self.remove(ctx, w, None);
             }
             Act::Undo => {
-                if self.moving() || self.run.is_some() {
+                if self.moving() {
                     return;
                 }
                 let Some(g) = self.gone.pop() else { return self.say("In diesem Fenster kam noch nichts in den Papierkorb", false) };
-                self.put_back(ctx, g.name, g.paths[0].clone(), move || remove::undo(&g.paths, g.since));
+                self.put_back(ctx, g.name.clone(), g.paths[0].clone(), Some(g.clone()), move || remove::undo(&g.paths, g.since));
             }
             Act::Restore(ids) => {
-                let Some(d) = self.data.clone().filter(|_| !self.moving() && self.run.is_none()) else { return };
+                let Some(d) = self.data.clone().filter(|_| !self.moving()) else { return };
                 let t = &d.tree;
                 let list: Vec<(String, String)> = ids.iter().filter(|&&i| t.exists(i)).filter_map(|&i| Some((clean::note(t, i)?, self.origin(t, i)?.0))).collect();
                 let name = match &list[..] {
@@ -1223,7 +1245,7 @@ impl App {
                     [one] => one.1.clone(),
                     _ => format!("{} Einträge", num(list.len() as u64)),
                 };
-                self.put_back(ctx, name, list[0].1.clone(), move || {
+                self.put_back(ctx, name, list[0].1.clone(), None, move || {
                     let (mut n, mut bad) = (0, None);
                     for (note, to) in list {
                         match remove::restore(note.as_ref(), &to) {
@@ -2491,25 +2513,30 @@ impl App {
                 sys::close_users(&t.path, &t.users).map_err(|why| Trouble { why, users: sys::users(&t.path), ..t })
             });
             let res = closed.and_then(|()| if forever { remove::forever(&path, &j) } else { remove::to_bin(&path) });
-            let _ = tx.send(Report { res, kept: 0 });
+            let gone = res.is_ok() as usize;
+            let _ = tx.send(Report { res, kept: 0, gone });
             c.request_repaint();
         });
         self.bin = Some(Deleting { wish: w, since, job, rx });
     }
 
-    fn put_back(&mut self, ctx: &egui::Context, name: String, first: String, work: impl FnOnce() -> Back + Send + 'static) {
+    fn put_back(&mut self, ctx: &egui::Context, name: String, first: String, undo: Option<Gone>, work: impl FnOnce() -> Back + Send + 'static) {
         self.hush();
+        // Danach wird sowieso neu gelesen
+        if let Some(run) = self.run.take_if(|r| !r.other) {
+            run.prog.stop.store(true, Relaxed);
+        }
         self.note = None;
         let ((tx, rx), c) = (channel(), ctx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(work());
             c.request_repaint();
         });
-        self.back = Some((name, first, rx));
+        self.back = Some(Returning { name, first, undo, rx });
     }
 
     /// `done`: so viele Dateien sind weg.
-    fn removed(&mut self, w: Wish, Report { res, kept }: Report, done: u64) {
+    fn removed(&mut self, w: Wish, Report { res, kept, .. }: Report, done: u64) {
         let fresh = w.version == self.version;
         if w.several() {
             // von manchem bleibt der Ordner oder etwas Benutztes übrig: nachsehen statt rechnen
@@ -3262,6 +3289,16 @@ mod tests {
         let area = s.ctx.memory(|m| m.area_rect(egui::Id::unique("hilfe"))).unwrap();
         let cut: Vec<&str> = texts.iter().filter(|t| t.galley.elided && area.contains(t.pos)).map(|t| t.galley.text()).collect();
         assert!(cut.is_empty() && area.width() < 960.0 && area.height() < 600.0, "{cut:?} {area:?}");
+        // Ein Update-Fenster, das noch wartet, sperrt die Tasten nicht
+        updates::offer(&mut s.app.updates, wiz::update::Release { version: "9.9.9".into(), notes: String::new(), msi: None, sig: None });
+        s.key(K::F1);
+        assert!(!s.app.help);
+        s.step(vec![]);
+        s.key(K::F1);
+        assert!(!s.app.help, "jetzt ist es zu sehen");
+        s.app.updates = updates::Updater::idle();
+        s.key(K::F1);
+        assert!(s.app.help);
         // Tasten gelten so lange nur für die Hilfe, und Esc macht erst sie zu
         s.key(K::F5);
         assert!(s.app.run.is_none());
@@ -3689,6 +3726,24 @@ mod tests {
         s.click(pos2(1440.0 - 8.0 - 50.0, 900.0 - 16.0), 1);
         wait(&mut s);
         assert!(s.dir.join("gross/ton.mp3").exists() && s.app.gone.is_empty());
+        // liegt dort inzwischen etwas anderes, bleibt es dabei, und ein zweiter Versuch ist möglich.
+        // Ein laufender Scan hält nicht auf
+        std::fs::write(bin.join("$RNEU.mp3"), "alt").unwrap();
+        std::fs::write(bin.join("$INEU.mp3"), note(&at(&s, "gross/ton.mp3"))).unwrap();
+        let paths = vec![at(&s, "gross/ton.mp3")];
+        s.app.gone.push(Gone { paths, since, name: "ton.mp3".into() });
+        for left in [1, 0] {
+            s.app.reload();
+            assert!(s.app.run.is_some());
+            s.app.act(&s.ctx.clone(), Act::Undo);
+            assert!(s.app.run.is_none() && s.app.moving());
+            wait(&mut s);
+            assert_eq!(s.app.gone.len(), left, "{:?}", s.app.note);
+            assert_eq!(std::fs::metadata(s.dir.join("gross/ton.mp3")).unwrap().len() == 3, left == 0);
+            if left == 1 {
+                std::fs::remove_file(s.dir.join("gross/ton.mp3")).unwrap();
+            }
+        }
         // aus dem Menü, für alles im Papierkorb
         std::fs::rename(s.dir.join("gross"), bin.join("$RGROSS")).unwrap();
         std::fs::write(bin.join("$IGROSS"), note(&at(&s, "gross"))).unwrap();
@@ -3855,6 +3910,7 @@ mod tests {
         s.step(vec![]);
         assert!(s.ctx.read_response(egui::Id::unique("neu")).is_none() && !s.ctx.memory(|m| m.top_modal_layer().is_some()));
         s.key(K::Escape);
+        assert!(s.app.run.is_none(), "Esc stoppt den Scan, auch wenn das Fenster schon wartet");
         s.settle();
         s.step(vec![]);
         s.step(vec![]);

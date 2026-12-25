@@ -22,6 +22,8 @@ pub struct Updater {
     pub settings: Settings,
     state: Option<State>,
     admin: bool,
+    /// steht gerade auf dem Schirm
+    shown: bool,
 }
 
 /// Jedes offene wiz lädt in seinen eigenen Ordner, sonst kämen sich zwei Fenster in die Quere.
@@ -67,15 +69,15 @@ impl Updater {
         std::thread::spawn(|| sweep(&std::env::temp_dir(), std::time::Duration::from_secs(86_400)));
         #[cfg(windows)]
         if let Some((text, bad)) = update::finish_note() {
-            return Updater { settings, state: Some(State::Done(text, bad)), admin };
+            return Updater { settings, state: Some(State::Done(text, bad)), admin, shown: false };
         }
         let state = settings.on.then(|| ask(ctx));
-        Updater { settings, state, admin }
+        Updater { settings, state, admin, shown: false }
     }
 
     /// Ohne Netz und ohne Datei, für die Tests.
     pub fn idle() -> Self {
-        Updater { settings: Settings::default(), state: None, admin: true }
+        Updater { settings: Settings::default(), state: None, admin: true, shown: false }
     }
 
     pub fn on(&self) -> bool {
@@ -95,6 +97,10 @@ impl Updater {
 
     /// Ist gerade ein Fenster offen?
     pub fn showing(&self) -> bool {
+        self.shown
+    }
+
+    fn due(&self) -> bool {
         matches!(self.state, Some(State::Offer(_) | State::Loading { .. } | State::Failed(..) | State::Done(..)))
     }
 
@@ -169,7 +175,8 @@ impl Updater {
     pub fn show(&mut self, ctx: &egui::Context, th: &Theme, free: bool) {
         self.poll(ctx);
         let loading = matches!(self.state, Some(State::Loading { .. }));
-        if !self.showing() || !free && !loading {
+        self.shown = self.due() && (free || loading);
+        if !self.shown {
             return;
         }
         let (th, mut next, mut start, mut skip, mut on) = (*th, None, None, false, self.settings.on);

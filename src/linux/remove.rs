@@ -176,9 +176,11 @@ pub fn once(path: &str, keep: bool, job: &Job) -> Result<(), Trouble> {
 fn bin_for(p: &Path) -> Result<(PathBuf, PathBuf), String> {
     let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute()).ok_or("kein Benutzerordner")?;
     let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|d| d.is_absolute()).unwrap_or(home.join(".local/share"));
-    let up = p.parent().ok_or("das lässt sich nicht löschen")?;
+    p.file_name().ok_or("das lässt sich nicht löschen")?;
+    // beim Zurückholen kann der Ordner darüber inzwischen fehlen
+    let up = p.ancestors().skip(1).find(|d| fs::metadata(d).is_ok()).ok_or("das lässt sich nicht löschen")?;
     let dev = |p: &Path| fs::metadata(p).map(|m| m.dev()).map_err(|e| e.to_string());
-    let real = fs::canonicalize(up).map_err(|e| e.to_string())?.join(p.file_name().ok_or("das lässt sich nicht löschen")?);
+    let real = fs::canonicalize(up).map_err(|e| e.to_string())?.join(p.strip_prefix(up).map_err(|e| e.to_string())?);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&data).map_err(|e| e.to_string())?;
     if dev(up)? == dev(&data)? {
         return Ok((data.join("Trash"), real));
@@ -266,6 +268,9 @@ pub fn key(note: &Path) -> Option<String> {
 pub fn restore(note: &Path, to: &str) -> Result<(), String> {
     let gone = || "liegt nicht mehr im Papierkorb".to_owned();
     let from = note.parent().and_then(Path::parent).ok_or_else(gone)?.join("files").join(note.file_stem().ok_or_else(gone)?);
+    if let Some(up) = Path::new(to).parent() {
+        fs::create_dir_all(up).map_err(|e| e.to_string())?;
+    }
     let taken = || "am alten Ort liegt schon etwas mit diesem Namen".to_owned();
     let moved = match rfs::renameat_with(CWD, &from, CWD, to, RenameFlags::NOREPLACE) {
         Err(Errno::INVAL | Errno::NOSYS) if fs::symlink_metadata(to).is_ok() => return Err(taken()),
@@ -388,6 +393,11 @@ mod tests {
         assert_eq!(fs::read_to_string(&f).unwrap(), "zwei");
         let (n, why) = undo();
         assert!(n == 0 && why.is_some_and(|w| w.contains("schon etwas")) && fs::read_to_string(&f).unwrap() == "zwei");
+        assert_eq!(to_bin(f.to_str().unwrap()), Ok(()));
+        // auch wenn der Ordner darüber inzwischen weg ist
+        fs::remove_dir(&d).unwrap();
+        assert_eq!(undo(), (1, None));
+        std::thread::sleep(std::time::Duration::from_millis(30));
         assert_eq!(to_bin(f.to_str().unwrap()), Ok(()));
         let mut found: Vec<String> = Vec::new();
         for e in fs::read_dir(bin.join("info")).unwrap().flatten() {

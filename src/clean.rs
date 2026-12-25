@@ -338,7 +338,7 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
 /// Die kleine Datei, in der Windows zu einem Stück im Papierkorb den alten Ort vermerkt.
 pub fn note(t: &Tree, i: u32) -> Option<String> {
     let user = t.nodes[i as usize].parent;
-    let inside = cfg!(windows) && i != t.root && user != t.root && t.name(t.nodes[user as usize].parent) == "$Recycle.Bin";
+    let inside = cfg!(windows) && !t.is_remote() && i != t.root && user != t.root && t.name(t.nodes[user as usize].parent) == "$Recycle.Bin";
     let name = t.name(i).strip_prefix("$R").filter(|_| inside)?;
     Some(format!("{}\\$I{name}", t.label(user)))
 }
