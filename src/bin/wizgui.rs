@@ -16,7 +16,7 @@ mod updates;
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Key as K, Layout, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 use map::{Focus, Map};
-use parts::{bevel, chip, dialog, entry, field, fit, focus_ring, gap, left, meter, progress, right, rule, sunk, tabs, title_bar, whole, Button, BUTTON};
+use parts::{bevel, chip, dialog, entry, field, fit, focus_ring, gap, left, meter, progress, right, rule, sunk, tabs, tick, title_bar, whole, Button, Tick, BUTTON};
 use rayon::prelude::*;
 use signs::Sign;
 use std::collections::{HashMap, HashSet};
@@ -120,7 +120,7 @@ fn start(path: &str, metric: Metric, old: Option<Arc<Data>>, ctx: Arc<OnceLock<e
     Running { path: path.to_owned(), prog, rx, since }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Tab {
     Folders,
     Files,
@@ -182,6 +182,8 @@ enum Act {
     Reveal(u32),
     Toggle(u32),
     Zoom(u32),
+    /// die größten Dateien in diesem Ordner auflisten
+    Largest(u32),
     Open(u32),
     Explorer(u32),
     Copy(Vec<u32>),
@@ -329,8 +331,10 @@ struct App {
     tab: Tab,
     /// je Reiter
     sort: [Order; 3],
-    /// Endungen in der gewählten Reihenfolge
-    exts: Option<Vec<u32>>,
+    /// (Endung, Platz, Dateien) in der gewählten Reihenfolge
+    exts: Option<Vec<(u32, u64, u64)>>,
+    /// Dateien und Endungen nur aus dem Ordner, den die Karte zeigt
+    within: bool,
     open: HashSet<u32>,
     rows: Option<Vec<Row>>,
     sel: Option<u32>,
@@ -373,6 +377,7 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
         item(ui, (Sign::Rescan, th.accent), "Dieses Laufwerk messen", "", true, Act::Scan(t.label(id)));
     } else if t.is_dir(id) {
         item(ui, (Sign::Folder, th.folder), "Auf der Karte öffnen", "", true, Act::Zoom(id));
+        item(ui, (Sign::Search, th.soft), "Größte Dateien darin", "", !t.kids(id).is_empty(), Act::Largest(id));
     } else {
         item(ui, (Sign::Open, th.soft), "Datei öffnen", "", near, Act::Open(id));
     }
@@ -495,6 +500,7 @@ impl App {
             query: String::new(),
             hits: None,
             focus: Focus::All,
+            within: false,
             root: 0,
             map: None,
             anim: None,
@@ -646,6 +652,38 @@ impl App {
         }
         self.root = to;
         self.hover = None;
+        if self.within {
+            self.recount();
+        }
+    }
+
+    /// Die Listen zeigen nicht mehr das Richtige.
+    fn recount(&mut self) {
+        (self.hits, self.exts) = (None, None);
+    }
+
+    /// Ab hier zählt, was in den Listen steht.
+    fn base(&self, t: &Tree) -> u32 {
+        if self.within { self.root } else { t.root }
+    }
+
+    /// Zeile über den Listen, solange die Karte nur einen Ordner zeigt.
+    fn limit(&mut self, ui: &mut Ui, t: &Tree) {
+        if self.root == t.root {
+            return;
+        }
+        let th = self.th;
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+        let text = format!("Nur in „{}“", t.name(self.root));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, self.within, &text));
+        ui.painter().rect_filled(r, 0, if resp.hovered() { map::mix(th.raised, th.accent, 0.14) } else { th.raised });
+        tick(ui, &th, pos2(r.min.x + 16.0, r.center().y), if self.within { Tick::On } else { Tick::Off });
+        left(ui, r.min.x + 30.0, r.center().y, &text, font(12.0), th.text, r.width() - 40.0);
+        focus_ring(ui, &th, &resp);
+        if resp.on_hover_text("Der Ordner, den die Karte gerade zeigt").clicked() {
+            self.within = !self.within;
+            self.recount();
+        }
     }
 
     /// Genau diesen einen Eintrag auswählen.
@@ -776,6 +814,14 @@ impl App {
                 self.rows = None;
             }
             Act::Zoom(id) => self.go(id),
+            Act::Largest(id) => {
+                self.go(id);
+                self.turn(Tab::Files);
+                (self.within, self.focus) = (true, Focus::All);
+                self.sort[Tab::Files as usize] = Order::BIG;
+                self.query.clear();
+                self.recount();
+            }
             Act::Open(id) => sys::open(&path(self, id)),
             Act::Explorer(id) => sys::show(&path(self, id)),
             Act::Copy(ids) => {
@@ -904,7 +950,7 @@ impl App {
         let (t, start) = (&d.tree, Instant::now());
         let (q, focus, sort) = (self.query.trim(), self.focus, self.sort[Tab::Files as usize]);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
-        let want = Wanted::read(q, now);
+        let (want, base) = (Wanted::read(q, now), self.base(t));
         let mut all: Vec<(u64, u32)> = t
             .nodes
             .par_iter()
@@ -918,6 +964,7 @@ impl App {
                     }
                     && (q.is_empty() || want.fits(t, i as u32, n))
                     && t.dir(n.parent).is_some()
+                    && (base == t.root || t.is_under(i as u32, base))
             })
             .map(|(i, n)| {
                 let key = match sort.by {
@@ -1382,6 +1429,7 @@ impl App {
     fn files(&mut self, ui: &mut Ui, d: &Data, acts: &mut Vec<Act>) {
         let th = self.th;
         let t = &d.tree;
+        self.limit(ui, t);
         if self.hits.is_none() {
             let h = self.find(d);
             // andere Suche, anderer Filter: Was nicht mehr in der Liste steht, ist nicht mehr mit ausgewählt
@@ -1447,24 +1495,30 @@ impl App {
     fn types(&mut self, ui: &mut Ui, d: &Data, acts: &mut Vec<Act>) {
         let th = self.th;
         let t = &d.tree;
-        let all = t.weight(t.root).max(1);
+        self.limit(ui, t);
+        let base = self.base(t);
+        let all = t.weight(base).max(1);
         self.head(ui, "Endung", &[("Größe", 72.0, By::Size), ("Anteil", 116.0, By::Size), ("Dateien", 76.0, By::Files)]);
         let sort = self.sort[Tab::Types as usize];
         let order = self.exts.take().unwrap_or_else(|| {
-            let mut v = t.ext_order.clone(); // schon nach Größe
-            let x = |i: u32| &t.exts[i as usize];
-            match sort.by {
-                By::Name => v.sort_by(|&a, &b| sort.turn(x(a).name.cmp(&x(b).name))),
-                By::Files => v.sort_by(|&a, &b| sort.turn(x(a).files.cmp(&x(b).files))),
-                _ if sort.up => v.reverse(),
-                _ => {}
-            }
+            let start = Instant::now();
+            let mut v: Vec<(u32, u64, u64)> = if base == t.root {
+                t.ext_order.iter().map(|&i| (i, &t.exts[i as usize])).map(|(i, e)| (i, if t.metric == Metric::Alloc { e.alloc } else { e.size }, e.files)).collect()
+            } else {
+                (0..).zip(wiz::search::sums(t, base)).map(|(i, (size, files))| (i, size, files)).filter(|x| x.2 > 0).collect()
+            };
+            let name = |i: u32| &t.exts[i as usize].name;
+            v.sort_by(|a, b| match sort.by {
+                By::Name => sort.turn(name(a.0).cmp(name(b.0))),
+                By::Files => sort.turn(a.2.cmp(&b.2)).then(b.1.cmp(&a.1)),
+                _ => sort.turn(a.1.cmp(&b.1)),
+            });
+            wiz::prof("Endungen", start.elapsed());
             v
         });
         scroller("endungen").show_rows(ui, ROW, order.len(), |ui, range| {
-            for &i in &order[range] {
+            for &(i, v, files) in &order[range] {
                 let e = &t.exts[i as usize];
-                let v = if t.metric == Metric::Alloc { e.alloc } else { e.size };
                 let on = self.focus == Focus::Ext(i);
                 let label = if e.name.is_empty() { "ohne Endung".to_owned() } else { format!(".{}", e.name) };
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
@@ -1479,7 +1533,7 @@ impl App {
                 right(ui, r.max.x - 80.0, y, &percent(v, all), font(12.0), soft);
                 let [c, rim, back] = if on { [th.on_select, th.on_select, th.select] } else { [KINDS[k].1, th.mute, th.well] };
                 meter(ui, Rect::from_min_size(pos2(r.max.x - 180.0, y - 5.0), vec2(48.0, 11.0)), v as f32 / all as f32, c, rim, back);
-                right(ui, r.max.x - 196.0, y, &num(e.files), font(12.0), soft);
+                right(ui, r.max.x - 196.0, y, &num(files), font(12.0), soft);
                 if resp.clicked() {
                     acts.push(Act::Focus(Focus::Ext(i)));
                 }
@@ -2233,7 +2287,7 @@ mod tests {
     }
 
     impl Stage {
-        fn new(tag: &str) -> Self {
+        pub fn new(tag: &str) -> Self {
             Self::open(std::env::temp_dir().join(format!("wiz-ui-{tag}-{}", std::process::id())), |_| ())
         }
         /// Nicht unter %TEMP%, dort gilt alles als Teil eines Programms.
@@ -2506,7 +2560,42 @@ mod tests {
         s.settle();
         head(&mut s, "Name");
         let d = s.app.data.clone().unwrap();
-        assert_eq!(s.app.exts.as_ref().unwrap().iter().map(|&i| d.tree.exts[i as usize].name.as_str()).collect::<Vec<_>>(), ["mp3", "mp4", "txt"]);
+        assert_eq!(s.app.exts.as_ref().unwrap().iter().map(|x| d.tree.exts[x.0 as usize].name.as_str()).collect::<Vec<_>>(), ["mp3", "mp4", "txt"]);
+    }
+
+    /// Listen nur für den Ordner, den die Karte zeigt.
+    #[test]
+    fn groesste_dateien_in_einem_ordner() {
+        let mut s = Stage::new("darin");
+        let ctx = s.ctx.clone();
+        let names = |s: &Stage| -> Vec<String> {
+            let t = &s.app.data.as_ref().unwrap().tree;
+            s.app.hits.as_ref().unwrap().ids.iter().map(|&i| t.name(i).to_owned()).collect()
+        };
+        let dir = s.id("gross");
+        s.app.query = "txt".into();
+        s.app.act(&ctx, Act::Largest(dir));
+        s.settle();
+        assert_eq!((s.app.root, s.app.tab, s.app.query.as_str()), (dir, Tab::Files, ""));
+        assert_eq!(names(&s), ["film.mp4", "ton.mp3"]);
+        s.app.tab = Tab::Types;
+        s.step(vec![]);
+        let t = &s.app.data.as_ref().unwrap().tree;
+        let list = s.app.exts.clone().unwrap();
+        assert_eq!(list.iter().map(|x| (t.exts[x.0 as usize].name.as_str(), x.1, x.2)).collect::<Vec<_>>(), [("mp4", t.weight(s.id("film.mp4")), 1), ("mp3", t.weight(s.id("ton.mp3")), 1)]);
+        // wieder heraus: alles
+        s.app.act(&ctx, Act::Zoom(s.app.data.as_ref().unwrap().tree.root));
+        s.app.tab = Tab::Files;
+        s.settle();
+        assert!(names(&s).len() > 2);
+        // hinein, das Häkchen gilt noch
+        s.app.act(&ctx, Act::Zoom(dir));
+        s.settle();
+        assert_eq!(names(&s).len(), 2);
+        s.app.within = false;
+        s.app.recount();
+        s.step(vec![]);
+        assert!(names(&s).len() > 2);
     }
 
     #[test]

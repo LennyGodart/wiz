@@ -163,10 +163,11 @@ impl Draw<'_> {
     }
 
     /// Farbe eines Bereichs, der zu klein für Einzelheiten ist: die seiner größten Datei.
-    fn dominant(&self, mut id: u32, mut inside: bool) -> Color32 {
+    fn dominant(&self, mut id: u32, mut inside: bool) -> (Color32, bool) {
         for _ in 0..256 {
             if !self.t.is_dir(id) {
-                return self.file_color(id, self.shown(id, inside));
+                let shown = self.shown(id, inside);
+                return (self.file_color(id, shown), shown);
             }
             inside |= self.found(id);
             match self.t.kids(id).first() {
@@ -174,7 +175,7 @@ impl Draw<'_> {
                 None => break,
             }
         }
-        mix(self.th.back, KINDS[8].1, 0.5)
+        (mix(self.th.back, KINDS[8].1, 0.5), false)
     }
 
     fn node(&mut self, id: u32, r: Rect, depth: u32, inside: bool) {
@@ -196,8 +197,8 @@ impl Draw<'_> {
         let inside = inside || self.found(id);
         let total = self.t.weight(id) as f64;
         if w < 5.0 || h < 5.0 || total == 0.0 {
-            let c = self.dominant(id, inside);
-            self.cv.tile(tile, c);
+            let (c, shown) = self.dominant(id, inside);
+            if shown { self.cv.tile(tile, c) } else { self.cv.fill(tile, c) }
             return;
         }
         // Ordnerfläche: je tiefer, desto näher an der Linienfarbe
@@ -236,7 +237,7 @@ impl Draw<'_> {
             let at = items.iter().position(|i| i.1 < left).unwrap_or(items.len() - 1);
             let last = items.len() - 1;
             items[at..=last].rotate_right(1);
-            let c = mix(self.dominant(k, inside), ground, 0.35);
+            let c = mix(self.dominant(k, inside).0, ground, 0.35);
             for (k, r) in squarify(&items, inner) {
                 if k == wiz::NONE { self.cv.fill(r, c) } else { self.node(k, r, depth + 1, inside) }
             }
@@ -294,17 +295,23 @@ fn squarify(items: &[(u32, f64)], area: Rect) -> Vec<(u32, Rect)> {
     out
 }
 
-pub fn build(ctx: &egui::Context, t: &Tree, kinds: &[u8], th: Theme, key: Key, scale: f32) -> Map {
+/// Alles ist bereit zum Zeichnen; `true`: Die ganze Karte steckt in einem gefundenen Ordner.
+fn begin<'a>(t: &'a Tree, kinds: &'a [u8], th: Theme, key: &Key, scale: f32) -> (Draw<'a>, bool) {
     let [w, h] = key.px;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
     let want = Some(key.query.trim()).filter(|q| !q.is_empty()).map(|q| Wanted::read(q, now));
-    let mut d = Draw { t, kinds, th, focus: key.focus, want, scale, cv: Canvas { w, h, px: vec![th.back; w * h] }, hits: Vec::new(), labels: Vec::new() };
-    // steckt schon die ganze Karte in einem gefundenen Ordner?
+    let d = Draw { t, kinds, th, focus: key.focus, want, scale, cv: Canvas { w, h, px: vec![th.back; w * h] }, hits: Vec::new(), labels: Vec::new() };
     let (mut up, mut inside) = (key.root, false);
     while up != t.root && !inside {
         up = t.nodes[up as usize].parent;
         inside = d.found(up);
     }
+    (d, inside)
+}
+
+pub fn build(ctx: &egui::Context, t: &Tree, kinds: &[u8], th: Theme, key: Key, scale: f32) -> Map {
+    let [w, h] = key.px;
+    let (mut d, inside) = begin(t, kinds, th, &key, scale);
     d.node(key.root, Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32)), 0, inside);
     let Draw { cv, hits, labels, .. } = d;
     let img = egui::ColorImage::new([w, h], cv.px);
@@ -314,7 +321,43 @@ pub fn build(ctx: &egui::Context, t: &Tree, kinds: &[u8], th: Theme, key: Key, s
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::Stage;
     use super::*;
+
+    #[test]
+    fn suche_auf_der_karte() {
+        let s = Stage::new("kartensuche");
+        let d = s.app.data.as_ref().unwrap();
+        let t = &d.tree;
+        let files: Vec<u32> = (0..t.nodes.len() as u32).filter(|&i| t.exists(i) && !t.is_dir(i)).collect();
+        let lit = |query: &str, focus: Focus, root: u32| {
+            let key = Key { root, px: [400, 300], focus, query: query.into(), dark: true, version: 0 };
+            let (d, inside) = begin(t, &d.kinds, crate::theme::DARK, &key, 1.0);
+            let within = |i: u32| {
+                let (mut up, mut on) = (i, inside);
+                while up != t.root {
+                    up = t.nodes[up as usize].parent;
+                    on |= d.found(up);
+                }
+                on
+            };
+            let mut v: Vec<&str> = files.iter().filter(|&&i| d.shown(i, within(i))).map(|&i| t.name(i)).collect();
+            v.sort();
+            v
+        };
+        let (all, dir) = (lit("", Focus::All, t.root), s.id("gross"));
+        assert_eq!(all.len(), files.len());
+        assert_eq!(lit("film", Focus::All, t.root), ["film.mp4"]);
+        // ein gefundener Ordner leuchtet samt Inhalt, auch wenn man schon darin ist
+        let inside: Vec<&str> = lit("gross", Focus::All, t.root);
+        assert!(inside.contains(&"film.mp4") && inside.contains(&"ton.mp3") && inside.len() < all.len(), "{inside:?}");
+        assert_eq!(lit("gross", Focus::All, dir), inside);
+        // Größe gilt für die Dateien, nicht für den Ordner darum
+        let most = files.iter().copied().max_by_key(|&i| t.weight(i)).unwrap();
+        assert_eq!(lit(&format!(">{} bytes", t.weight(most)), Focus::All, t.root), [t.name(most)]);
+        let kind = d.kinds[t.nodes[s.id("ton.mp3") as usize].ext as usize];
+        assert_eq!(lit("gross", Focus::Kind(kind), t.root), ["ton.mp3"]);
+    }
 
     #[test]
     fn flaechen_stimmen_und_ueberlappen_nicht() {
