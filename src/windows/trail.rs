@@ -1,0 +1,349 @@
+//! Rescan ohne Adminrechte. Das Änderungsjournal von NTFS nennt jedem Benutzer, in welchen Ordnern
+//! sich etwas getan hat, nur ohne Namen. Nur diese Ordner werden neu gelesen, der Rest bleibt.
+use crate::disk::Overlapped;
+use crate::names::{Arena, NameWriter};
+use crate::ntfs::{u32le, u64le};
+use crate::sys;
+use crate::tree::{Node, Tree};
+use crate::walk::{self, Folder, Shared};
+use crate::{prof, Progress};
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
+use std::time::Instant;
+
+const QUERY: u32 = 0x0009_00F4;
+/// FSCTL_READ_UNPRIVILEGED_USN_JOURNAL
+const READ: u32 = 0x0009_03AB;
+/// So weit zurück wird nach Dateien gesucht, die seitdem offen sind.
+const OPEN: u64 = 64 << 20;
+
+/// Bis hierhin ist ein Ergebnis vollständig.
+#[derive(Clone, Debug, Default)]
+pub struct Trail {
+    /// `C:\`
+    disk: String,
+    journal: u64,
+    next: u64,
+    /// (Kennung bei NTFS, Knoten) aller gelesenen Ordner, nach Kennung sortiert
+    dirs: Vec<(u64, u32)>,
+    /// Offene Dateien und ihr Ordner: Weiteres Wachsen meldet Windows erst beim Schließen. None =
+    /// noch nicht nachgesehen.
+    open: Option<HashMap<u64, u64>>,
+}
+
+/// Eine Meldung: Datei, ihr Ordner, Position im Journal, ist die Datei danach geschlossen?
+struct Change {
+    id: u64,
+    parent: u64,
+    usn: u64,
+    closed: bool,
+}
+
+/// Das Laufwerk selbst öffnen dürfte nur ein Admin, sein oberster Ordner genügt aber.
+fn open(disk: &str) -> Result<File, String> {
+    OpenOptions::new().access_mode(0x80).share_mode(7).custom_flags(0x0200_0000).open(disk).map_err(|e| e.to_string())
+}
+
+fn ioctl(f: &File, code: u32, input: &[u64], out: &mut [u64]) -> Result<usize, String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(h: isize, code: u32, input: *const c_void, ilen: u32, out: *mut c_void, olen: u32, got: *mut u32, wait: *mut Overlapped) -> i32;
+    }
+    let mut got = 0;
+    let ok = unsafe { DeviceIoControl(f.as_raw_handle() as isize, code, input.as_ptr().cast(), size_of_val(input) as u32, out.as_mut_ptr().cast(), size_of_val(out) as u32, &mut got, std::ptr::null_mut()) };
+    if ok != 0 { Ok(got as usize) } else { Err(format!("Änderungsjournal: {}", std::io::Error::last_os_error())) }
+}
+
+/// (Nummer des Journals, älteste und nächste Position)
+fn query(f: &File) -> Result<[u64; 3], String> {
+    let mut o = [0u64; 10];
+    ioctl(f, QUERY, &[], &mut o)?;
+    Ok([o[0], o[1], o[2]])
+}
+
+/// Alle Meldungen ab `from` und die neue Position.
+fn changes(f: &File, journal: u64, from: u64) -> Result<(Vec<Change>, u64), String> {
+    let (mut out, mut pos, mut buf) = (Vec::new(), from, vec![0u64; 128 << 10]);
+    loop {
+        // Position, alle Gründe, nicht warten, Nummer des Journals
+        let n = ioctl(f, READ, &[pos, u32::MAX as u64, 0, 0, journal], &mut buf)?;
+        if n < 8 {
+            return Err("Änderungsjournal: leer zurück".into());
+        }
+        let b = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+        let (next, mut o) = (u64le(b, 0), 8);
+        while o + 60 <= n {
+            let l = u32le(b, o) as usize;
+            if l < 60 || o + l > n {
+                break;
+            }
+            if b[o + 4] != 2 {
+                return Err("Änderungsjournal: unbekannte Meldungen".into());
+            }
+            out.push(Change { id: u64le(b, o + 8), parent: u64le(b, o + 16), usn: u64le(b, o + 24), closed: u32le(b, o + 40) & 0x8000_0000 != 0 });
+            o += l;
+        }
+        if n == 8 || next == pos {
+            return Ok((out, next));
+        }
+        pos = next;
+    }
+}
+
+/// Kennungen, unter denen seit `since` etwas geschehen ist, und die Ordner offener Dateien.
+fn due(list: &[Change], since: u64, open: &mut HashMap<u64, u64>) -> HashSet<u64> {
+    let mut ids = HashSet::new();
+    for c in list {
+        if c.closed {
+            ids.extend(open.remove(&c.id));
+        } else {
+            open.insert(c.id, c.parent);
+        }
+        if c.usn >= since {
+            ids.extend([c.id, c.parent]); // `id` nur, falls es selbst ein Ordner ist
+        }
+    }
+    ids.extend(open.values());
+    ids
+}
+
+impl Trail {
+    /// Vor dem Lesen aufrufen. None: kein NTFS, kein Journal, oder der Ordner liegt woanders.
+    pub fn start(root: &Path) -> Option<Self> {
+        let path = root.to_str()?;
+        let disk = path.get(..3).filter(|d| d.ends_with(":\\"))?.to_owned();
+        sys::drive_info(&disk).filter(|d| d.fs == "NTFS")?;
+        let (volume, id) = sys::file_id(path)?;
+        if sys::file_id(&disk)?.0 != volume {
+            return None; // hinter einer Verknüpfung auf ein anderes Laufwerk
+        }
+        let [journal, _, next] = query(&open(&disk).ok()?).ok()?;
+        Some(Trail { disk, journal, next, dirs: vec![(id, 0)], open: None })
+    }
+
+    pub fn add(&mut self, id: u64, node: u32) {
+        self.dirs.push((id, node));
+    }
+
+    pub fn sort(&mut self) {
+        self.dirs.par_sort_unstable();
+        self.dirs.shrink_to_fit();
+    }
+
+    fn node(&self, id: u64) -> Option<u32> {
+        self.dirs.binary_search_by_key(&id, |d| d.0).ok().map(|i| self.dirs[i].1)
+    }
+
+    /// Was neu zu lesen ist, dazu die neue Position und die offenen Dateien.
+    fn pull(&self) -> Result<(HashSet<u64>, u64, HashMap<u64, u64>), String> {
+        let f = open(&self.disk)?;
+        let [journal, first, next] = query(&f)?;
+        if journal != self.journal {
+            return Err("Änderungsjournal wurde neu angelegt".into());
+        }
+        if first > self.next || self.next > next {
+            return Err("Änderungsjournal reicht nicht weit genug zurück".into());
+        }
+        // gültig sind nur Grenzen zwischen Meldungen, bei jedem Vielfachen von 4096 ist eine
+        let from = if self.open.is_some() { self.next } else { first.max(self.next.saturating_sub(OPEN) & !4095) };
+        let (list, next) = changes(&f, journal, from)?;
+        let mut open = self.open.clone().unwrap_or_default();
+        Ok((due(&list, self.next, &mut open), next, open))
+    }
+}
+
+/// `old` auf den neuesten Stand bringen. Fehler heißt: nur ein Vollscan hilft.
+pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> {
+    let trail = old.trail.as_ref().ok_or("kein Stand im Änderungsjournal")?;
+    if old.arena.crowded() {
+        return Err("Namensspeicher voll".into());
+    }
+    let (ids, next, open) = trail.pull()?;
+    let list: HashSet<u32> = ids.into_iter().filter_map(|i| trail.node(i)).filter(|&n| old.dir(n).is_some()).collect();
+    prof(&format!("  Journal: {} Ordner neu zu lesen", list.len()), t0.elapsed());
+
+    // Namen erst zur Seite schreiben, die meisten gibt es schon
+    let aside = Arena::new();
+    let all = Shared::new(&old.root_path, prog, &aside, &old.table, true);
+    let read: Vec<(u32, Folder)> = list
+        .into_par_iter()
+        .map(|d| {
+            // Umbenannt, verschoben oder neu angelegt gilt als neuer Ordner: Die Pfade darin stimmen nicht mehr
+            let same = |id: u64, name: &str| trail.node(id).is_some_and(|n| n != d && old.nodes[n as usize].parent == d && old.dir(n).is_some() && old.name(n) == name);
+            (d, walk::folder(&old.path_of(d).to_string_lossy(), &all, Some(&same)))
+        })
+        .collect();
+    prog.go_on()?;
+    prof("  Ordner gelesen", t0.elapsed());
+
+    let mut nodes = crate::mft::copy(&old.nodes);
+    let mut count = 0u64;
+    let mut free: Vec<u32> = Vec::new();
+    let mut new: Vec<(u32, Folder)> = Vec::new();
+    for (d, mut f) in read {
+        // schon mit dem Ordner darüber verschwunden, oder jetzt unlesbar: dann bleibt es, wie es war
+        if nodes[d as usize].name == 0 || f.bad {
+            continue;
+        }
+        let mut had: HashMap<&str, u32> = old.kids(d).iter().map(|&k| (old.name(k), k)).collect();
+        let fresh: HashSet<usize> = f.subs.iter().filter(|s| s.inside.is_some()).map(|s| s.at).collect();
+        for (i, n) in f.items.iter_mut().enumerate() {
+            let name = aside.get(n.name);
+            let Some(&k) = had.get(name).filter(|&&k| old.is_dir(k) == n.is_dir() && !fresh.contains(&i)) else { continue };
+            had.remove(name);
+            let was = nodes[k as usize];
+            let now = Node { parent: d, name: was.name, ..*n };
+            count += (now != was) as u64;
+            nodes[k as usize] = now;
+            n.name = 0; // erledigt
+        }
+        // übrig ist, was es nicht mehr gibt
+        let mut gone: Vec<u32> = had.into_values().collect();
+        while let Some(i) = gone.pop() {
+            nodes[i as usize] = Node::default();
+            free.push(i);
+            count += 1;
+            gone.extend_from_slice(old.kids(i));
+        }
+        new.push((d, f));
+    }
+    // erst jetzt steht fest, welche Ordner es noch gibt
+    new.retain(|(d, _)| nodes[*d as usize].name != 0);
+    let mut dirs: Vec<(u64, u32)> = trail.dirs.par_iter().copied().filter(|d| nodes[d.1 as usize].name != 0).collect();
+    let mut names = NameWriter::new(&old.arena);
+    let mut errors = old.errors;
+    while let Some((parent, f)) = new.pop() {
+        errors += f.bad as u64;
+        let mut at = vec![0u32; f.items.len()];
+        for (n, at) in f.items.iter().zip(&mut at).filter(|(n, _)| n.name != 0) {
+            let n = Node { parent, name: names.push_str(aside.get(n.name)).at, ..*n };
+            count += 1;
+            *at = free.pop().unwrap_or(nodes.len() as u32);
+            if *at as usize == nodes.len() { nodes.push(n) } else { nodes[*at as usize] = n }
+        }
+        for s in f.subs {
+            if let Some(inside) = s.inside {
+                dirs.push((s.id, at[s.at]));
+                new.push((at[s.at], inside));
+            }
+        }
+    }
+    prof("  eingearbeitet", t0.elapsed());
+
+    let mut t = Tree::new(nodes, old.arena.clone(), old.table.clone(), old.root, old.root_path.clone());
+    t.metric = old.metric;
+    t.finish();
+    let mut trail = Trail { disk: trail.disk.clone(), journal: trail.journal, next, dirs, open: Some(open) };
+    trail.sort();
+    t.trail = Some(trail);
+    t.follows = true;
+    t.errors = errors;
+    t.method = format!("Änderungen seit dem letzten Scan: {count} (ohne Adminrechte)");
+    t.secs = t0.elapsed().as_secs_f64();
+    prof("Baum fertig", t0.elapsed());
+    Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+
+    /// (Pfad, Ordner?, Größe, belegt, Änderung) von allem, was erreichbar ist
+    fn all(t: &Tree) -> Vec<(String, bool, u64, u64, u32)> {
+        let mut v: Vec<_> = (0..t.nodes.len() as u32)
+            .filter(|&i| t.exists(i) && i != t.root)
+            .map(|i| {
+                let n = &t.nodes[i as usize];
+                (t.label(i), n.is_dir(), n.size, n.alloc, if n.is_dir() { 0 } else { n.mtime })
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn wie_ein_vollscan() {
+        let top = std::env::temp_dir().join(format!("wiz-spur-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        let put = |p: &str, n: usize| {
+            let p = top.join(p);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, vec![1u8; n]).unwrap();
+        };
+        for i in 0..40 {
+            put(&format!("a/{}/tief/{i}.dat", i % 5), 1000 * i);
+            put(&format!("b/{i}.txt"), 5000);
+        }
+        put("alt/x/y/z.bin", 70_000);
+        put("weg/x/y/z.bin", 70_000);
+        let prog = Progress::default();
+        let mut t = crate::scan(top.to_str().unwrap(), &prog).unwrap();
+        assert!(t.trail.is_some(), "Laufwerk ohne Änderungsjournal?");
+        let film = t.nodes.iter().position(|n| t.arena.get(n.name) == "7.txt").unwrap();
+        let check = |t: &mut Tree, what: &str| {
+            *t = rescan(t, &prog, Instant::now()).unwrap();
+            let full = crate::scan(top.to_str().unwrap(), &prog).unwrap();
+            assert_eq!(all(t), all(&full), "{what}");
+            assert_eq!((t.alloc(t.root), t.dir(t.root).unwrap().files), (full.alloc(full.root), full.dir(full.root).unwrap().files), "{what}");
+        };
+        check(&mut t, "nichts geändert");
+        put("b/3.txt", 90_000);
+        put("b/neu/ganz/neu.txt", 1234);
+        fs::remove_file(top.join("b/4.txt")).unwrap();
+        fs::rename(top.join("b/5.txt"), top.join("a/5 umbenannt.log")).unwrap();
+        check(&mut t, "Dateien");
+        assert_eq!(t.name(film as u32), "7.txt", "die Nummern bleiben");
+        // Ordner umbenannt und danach noch etwas darin
+        fs::rename(top.join("alt"), top.join("jung")).unwrap();
+        put("jung/x/y/dazu.bin", 10_000);
+        fs::remove_dir_all(top.join("weg")).unwrap();
+        fs::rename(top.join("a/2"), top.join("b/neu/zwei")).unwrap();
+        check(&mut t, "Ordner");
+        // gleicher Name, anderer Ordner
+        fs::remove_dir_all(top.join("jung/x")).unwrap();
+        put("jung/x/ganz anders.txt", 4000);
+        fs::remove_dir_all(top.join("b/neu")).unwrap();
+        fs::write(top.join("b/neu"), "jetzt eine Datei").unwrap();
+        check(&mut t, "ersetzt");
+        let mut held = File::create(top.join("a/offen.log")).unwrap();
+        held.write_all(&[1; 100]).unwrap();
+        fs::hard_link(top.join("b/9.txt"), top.join("a/zweiter Name.txt")).unwrap();
+        check(&mut t, "offen");
+        held.write_all(&[1; 500_000]).unwrap();
+        drop(held);
+        check(&mut t, "geschlossen");
+        // nach dem Löschen in wiz selbst
+        let a = (0..t.nodes.len() as u32).find(|&i| t.exists(i) && t.name(i) == "a").unwrap();
+        fs::remove_dir_all(top.join("a")).unwrap();
+        t.remove(a);
+        put("c/d/e.txt", 1);
+        check(&mut t, "nach dem Löschen");
+        for i in 0..30 {
+            put(&format!("c/{}/{i}.txt", i % 7), i * 300);
+            if i % 3 == 0 {
+                let _ = fs::rename(top.join(format!("c/{}", i % 7)), top.join(format!("c/d/{i}")));
+            }
+            check(&mut t, "durcheinander");
+        }
+        fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[test]
+    fn offene_dateien_werden_weiter_gelesen() {
+        let c = |id, usn, closed| Change { id, parent: id + 1000, usn, closed };
+        let set = |ids: &[u64]| ids.iter().copied().collect::<HashSet<u64>>();
+        let mut open = HashMap::new();
+        // 70 alt und zu, 71 alt und noch offen, 72 neu und zu
+        assert_eq!(due(&[c(70, 1, false), c(70, 2, true), c(71, 3, false), c(72, 50, false), c(72, 51, true)], 10, &mut open), set(&[1070, 1071, 72, 1072]));
+        assert_eq!(due(&[], 60, &mut open), set(&[1071]));
+        assert_eq!(due(&[c(71, 61, true)], 60, &mut open), set(&[71, 1071]));
+        assert_eq!(due(&[], 70, &mut open), set(&[]));
+    }
+}

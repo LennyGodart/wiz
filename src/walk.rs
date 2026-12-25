@@ -6,45 +6,95 @@ use crate::Progress;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, MAIN_SEPARATOR};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Mutex;
 use std::time::Instant;
 
+/// Ein Eintrag aus der Liste eines Ordners.
+pub struct Entry<'a> {
+    pub name: &'a str,
+    pub attrs: u32,
+    pub size: u64,
+    pub alloc: u64,
+    /// Unix-Sekunden
+    pub mtime: u32,
+    /// Kennung einer Datei mit mehreren Namen, sonst 0 (nur Linux)
+    pub twin: u64,
+    /// Kennung, soweit verlangt (nur NTFS)
+    pub id: u64,
+}
+
+/// Ein Unterordner.
+pub(crate) struct Sub {
+    /// Platz in `Folder::items`
+    pub at: usize,
+    /// Kennung bei NTFS
+    pub id: u64,
+    /// None = schon bekannt und deshalb nicht noch einmal gelesen
+    pub inside: Option<Folder>,
+}
+
 /// Inhalt eines gelesenen Ordners; `Node::parent` wird erst beim Zusammensetzen gefüllt.
-struct Folder {
-    items: Vec<Node>,
-    /// (Platz in `items`, Inhalt)
-    sub: Vec<(usize, Folder)>,
+#[derive(Default)]
+pub(crate) struct Folder {
+    pub items: Vec<Node>,
+    pub subs: Vec<Sub>,
+    /// ließ sich nicht (ganz) lesen
+    pub bad: bool,
 }
 
 /// Was alle Threads gemeinsam benutzen.
-struct Shared<'a> {
+pub(crate) struct Shared<'a> {
     prog: &'a Progress,
-    errors: AtomicU64,
     arena: &'a Arena,
     table: &'a ExtTable,
+    /// Kennungen der Ordner mitlesen
+    ids: bool,
     /// Dateien mit mehreren Namen, die schon gezählt sind
     twins: Mutex<HashSet<u64>>,
     edges: sys::Edges,
 }
 
+impl<'a> Shared<'a> {
+    pub fn new(root: &Path, prog: &'a Progress, arena: &'a Arena, table: &'a ExtTable, ids: bool) -> Self {
+        Shared { prog, arena, table, ids, twins: Mutex::default(), edges: sys::Edges::new(root) }
+    }
+}
+
 pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Result<Tree, String> {
     let (arena, table) = (Arena::new(), ExtTable::default());
-    let all = Shared { prog, errors: AtomicU64::new(0), arena: &arena, table: &table, twins: Mutex::default(), edges: sys::Edges::new(root) };
+    // zuerst: was sich während des Lesens ändert, holt der nächste Scan
+    #[cfg(windows)]
+    let mut trail = crate::Trail::start(root);
+    #[cfg(not(windows))]
+    let trail: Option<crate::Trail> = None;
+    let all = Shared::new(root, prog, &arena, &table, trail.is_some());
     let rs = root.to_string_lossy().into_owned();
-    let top = folder(&rs, &all);
+    let top = folder(&rs, &all, None);
     prog.go_on()?;
-    let errors = all.errors.into_inner();
     let own = if cfg!(windows) { 0 } else { sys::file_size(&rs).map_or(0, |x| x.1) };
     let mut nodes = vec![Node { alloc: own, name: NameWriter::new(&arena).push_str(&rs).at, attrs: DIR, ..Default::default() }];
-    let mut todo = vec![(0u32, top)];
+    let (mut todo, mut errors) = (vec![(0u32, top)], 0);
     while let Some((parent, f)) = todo.pop() {
         let at = nodes.len() as u32;
+        errors += f.bad as u64;
         nodes.extend(f.items.into_iter().map(|n| Node { parent, ..n }));
-        todo.extend(f.sub.into_iter().map(|(i, s)| (at + i as u32, s)));
+        for s in f.subs {
+            let id = at + s.at as u32;
+            #[cfg(windows)]
+            if let Some(t) = &mut trail {
+                t.add(s.id, id);
+            }
+            todo.extend(s.inside.map(|f| (id, f)));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(t) = &mut trail {
+        t.sort();
     }
     let mut t = Tree::new(nodes, arena, table, 0, root.to_path_buf());
     t.finish();
+    t.trail = trail;
     t.errors = errors;
     t.method = method;
     t.secs = t0.elapsed().as_secs_f64();
@@ -55,9 +105,10 @@ fn join(path: &str, name: &str) -> String {
     if path.ends_with(MAIN_SEPARATOR) { format!("{path}{name}") } else { format!("{path}{MAIN_SEPARATOR}{name}") }
 }
 
-fn folder(path: &str, all: &Shared) -> Folder {
+/// `known`: Unterordner (Kennung, Name), die nicht noch einmal gelesen werden sollen.
+pub(crate) fn folder(path: &str, all: &Shared, known: Option<&dyn Fn(u64, &str) -> bool>) -> Folder {
     if all.prog.go_on().is_err() {
-        return Folder { items: Vec::new(), sub: Vec::new() };
+        return Folder::default();
     }
     let (arena, table) = (all.arena, all.table);
     thread_local! {
@@ -69,7 +120,8 @@ fn folder(path: &str, all: &Shared) -> Folder {
     let mut w = if spot.0 == key { NameWriter::resume(arena, spot.1, spot.2) } else { NameWriter::new(arena) };
     let mut ec = ExtCache::small(table, arena);
     let (mut items, mut dirs) = (Vec::new(), Vec::new());
-    let ok = sys::list_dir(path, |name, mut attrs, size, mut alloc, mtime, twin| {
+    let ok = sys::list_dir(path, all.ids, |e| {
+        let Entry { name, mut attrs, size, mut alloc, mtime, twin, id } = e;
         let dir = attrs & 0x10 != 0;
         let mut inside = dir;
         if dir && attrs & 0x400 != 0 {
@@ -84,24 +136,17 @@ fn folder(path: &str, all: &Shared) -> Folder {
         }
         let st = w.push_str(name);
         if inside {
-            dirs.push((items.len(), name.to_string()));
+            let read = !known.is_some_and(|k| k(id, name));
+            dirs.push((items.len(), id, read.then(|| name.to_string())));
         }
         let (size, alloc, ext) = if dir { (0, alloc, 0) } else { (size, alloc, ec.id(st)) };
         items.push(Node { size, alloc, parent: 0, name: st.at, mtime, attrs: attrs & !DIR | if dir { DIR } else { 0 }, ext, short: 0 });
     });
     let (p, e) = w.position();
     SPOT.set((key, p, e));
-    if !ok {
-        all.errors.fetch_add(1, Relaxed);
-    }
     all.prog.done.fetch_add(items.len() as u64, Relaxed);
-    let sub = dirs
-        .into_par_iter()
-        .map(|(i, name)| {
-            (i, folder(&join(path, &name), all))
-        })
-        .collect();
-    Folder { items, sub }
+    let subs = dirs.into_par_iter().map(|(at, id, name)| Sub { at, id, inside: name.map(|n| folder(&join(path, &n), all, None)) }).collect();
+    Folder { items, subs, bad: !ok }
 }
 
 #[cfg(all(test, not(windows)))]

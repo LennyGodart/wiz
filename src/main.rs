@@ -44,7 +44,7 @@ fn check(path: &str, count: usize) -> Result<(), String> {
         let p = t.path_of(d);
         let mut ours: HashMap<String, u32> = t.kids(d).iter().map(|&k| (t.name(k).to_string(), k)).collect();
         let mut found = Vec::new();
-        if !wiz::sys::list_dir(&p.to_string_lossy(), |n, a, s, al, _, _| found.push((n.to_string(), a, s, al))) {
+        if !wiz::sys::list_dir(&p.to_string_lossy(), false, |e| found.push((e.name.to_string(), e.attrs, e.size, e.alloc))) {
             locked += 1;
             continue;
         }
@@ -122,7 +122,7 @@ fn rescans(path: &str, rounds: usize) -> Result<(), String> {
         t = wiz::rescan(&t, &Progress::default())?;
         println!("Rescan {:>6.1} ms  [{}]", t.secs * 1e3, t.method);
         ms.push(t.secs * 1e3);
-        if t.mark.is_none() {
+        if !t.follows {
             return Err("Rescan ging nicht über das Änderungsjournal".into());
         }
     }
@@ -131,6 +131,20 @@ fn rescans(path: &str, rounds: usize) -> Result<(), String> {
     // gleicher Zeitpunkt auf beiden Wegen: Vollscan, dann sofort noch ein Rescan des alten Stands
     let full = scan(path, &Progress::default())?;
     let t = wiz::rescan(&t, &Progress::default())?;
+    if t.trail.is_some() {
+        // ohne Adminrechte sind die Nummern jedes Mal andere: nach Pfaden vergleichen
+        let list = |t: &wiz::Tree| -> std::collections::HashMap<String, (u64, u64)> {
+            (0..t.nodes.len() as u32).filter(|&i| t.exists(i)).map(|i| (t.label(i), (t.nodes[i as usize].size, t.nodes[i as usize].alloc))).collect()
+        };
+        let (a, b) = (list(&t), list(&full));
+        let bad: Vec<_> = a.iter().filter(|(p, x)| b.get(*p) != Some(x)).chain(b.iter().filter(|(p, _)| !a.contains_key(*p))).collect();
+        for (p, _) in bad.iter().take(12) {
+            println!("  anders: {p} | Rescan {:?} / Vollscan {:?}", a.get(*p), b.get(*p));
+        }
+        println!("Vergleich Rescan gegen Vollscan: {} Einträge, {} verschieden", b.len(), bad.len());
+        drop(held);
+        return std::fs::remove_dir_all(&dir).map_err(|e| e.to_string());
+    }
     let (mut bad, mut seen) = (0, 0);
     let empty = wiz::Node::default();
     for i in 0..full.nodes.len().max(t.nodes.len()) {

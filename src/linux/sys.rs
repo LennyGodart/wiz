@@ -1,4 +1,5 @@
 //! Alles, was wiz unter Linux vom System braucht.
+use crate::walk::Entry;
 use rustix::fs::{statvfs, StatVfs};
 use std::collections::{HashMap, HashSet};
 use std::os::fd::AsRawFd;
@@ -208,14 +209,18 @@ pub fn mounted_below(path: &Path) -> Option<String> {
 
 // ---------- Dateien ----------
 
+/// (Laufwerk, Datei): zwei Namen mit derselben Kennung sind ein und dieselbe Datei.
+pub fn file_id(path: &str) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
 /// (Größe, belegt)
 pub fn file_size(path: &str) -> Option<(u64, u64)> {
     std::fs::symlink_metadata(path).ok().map(|m| (m.size(), m.blocks() * 512))
 }
 
-/// Einen Ordner auflisten: f(Name, Art, Größe, belegt, Änderung in Unix-Sekunden, Kennung bei mehreren Namen).
-/// Art 0x10 = Ordner, 0x400 = dort fängt ein anderes Dateisystem an. Liefert false, wenn er sich nicht lesen lässt.
-pub fn list_dir(path: &str, mut f: impl FnMut(&str, u32, u64, u64, u32, u64)) -> bool {
+/// Einen Ordner auflisten. Attribut 0x10 = Ordner, 0x400 = dort fängt ein anderes Dateisystem an.
+/// Liefert false, wenn er sich nicht lesen lässt.
+pub fn list_dir(path: &str, _: bool, mut f: impl FnMut(Entry)) -> bool {
     let (Ok(me), Ok(list)) = (std::fs::metadata(path), std::fs::read_dir(path)) else { return false };
     let mut ok = true;
     for e in list {
@@ -225,13 +230,13 @@ pub fn list_dir(path: &str, mut f: impl FnMut(&str, u32, u64, u64, u32, u64)) ->
         };
         // zwischendurch gelöscht: kein Fehler
         let Ok(m) = e.metadata() else { continue };
-        let kind = match (m.is_dir(), m.dev() == me.dev()) {
+        let attrs = match (m.is_dir(), m.dev() == me.dev()) {
             (true, true) => 0x10,
             (true, false) => 0x410,
             _ => 0,
         };
         let twin = if !m.is_dir() && m.nlink() > 1 { m.ino() ^ m.dev().wrapping_mul(0x9E37_79B9_7F4A_7C15) } else { 0 };
-        f(&e.file_name().to_string_lossy(), kind, m.size(), m.blocks() * 512, m.mtime().clamp(0, u32::MAX as i64) as u32, twin);
+        f(Entry { name: &e.file_name().to_string_lossy(), attrs, size: m.size(), alloc: m.blocks() * 512, mtime: m.mtime().clamp(0, u32::MAX as i64) as u32, twin, id: 0 });
     }
     ok
 }

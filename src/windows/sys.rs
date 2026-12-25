@@ -1,6 +1,7 @@
 //! Alles, was wiz unter Windows vom System braucht. Die paar Aufrufe sind von Hand beschrieben,
 //! das spart ein großes Zusatzpaket.
 use crate::ntfs::{u32le, u64le, unix};
+use crate::walk::Entry;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -293,6 +294,13 @@ pub fn file_size(path: &str) -> Option<(u64, u64)> {
 pub fn link_count(path: &str) -> Option<u32> {
     standard_info(path).map(|x| x.2)
 }
+/// (Laufwerk, Datei): zwei Namen mit derselben Kennung sind ein und dieselbe Datei. Folgt Verknüpfungen.
+pub fn file_id(path: &str) -> Option<(u64, u64)> {
+    let h = open_existing(path, 0x80, 0)?;
+    let mut o = [0u64; 3]; // FILE_ID_INFO
+    let ok = unsafe { GetFileInformationByHandleEx(h.0, 18, o.as_mut_ptr().cast(), 24) };
+    (ok != 0).then_some((o[0], o[1]))
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct DriveInfo {
@@ -368,38 +376,37 @@ impl Edges {
     }
 }
 
-/// Einen Ordner auflisten: f(Name, Attribute, Größe, belegt, Änderung in Unix-Sekunden, 0).
-/// Attribut 0x400 steht nur bei echten Verknüpfungen, nicht bei Ordnern aus der Cloud.
-/// Liefert false, wenn er sich nicht (ganz) lesen lässt.
-pub fn list_dir(path: &str, mut f: impl FnMut(&str, u32, u64, u64, u32, u64)) -> bool {
-    const FULL_INFO: u32 = 14;
-    const FROM_START: u32 = 15;
+/// Einen Ordner auflisten. Attribut 0x400 steht nur bei echten Verknüpfungen, nicht bei Ordnern aus
+/// der Cloud. `ids`: auch die Kennungen, das kann nicht jedes Dateisystem. Liefert false, wenn er
+/// sich nicht (ganz) lesen lässt.
+pub fn list_dir(path: &str, ids: bool, mut f: impl FnMut(Entry)) -> bool {
+    // FILE_ID_EXTD_DIR_INFO oder FILE_FULL_DIR_INFO: (weiter, von vorn), Name, Art der Verknüpfung
+    let ((go_on, from_start), text, tag) = if ids { ((19, 20), 88, 68) } else { ((14, 15), 68, 64) };
     const NO_MORE_FILES: u32 = 18;
     const NOTHING_THERE: u32 = 2; // ganz leeres Laufwerk
     let Some(dir) = open_existing(path, 1, 0) else { return false };
     BATCH.with_borrow_mut(|Batch { raw, name }| {
         let len = raw.len() * 8;
-        let mut class = FROM_START;
+        let mut class = from_start;
         loop {
             if unsafe { GetFileInformationByHandleEx(dir.0, class, raw.as_mut_ptr().cast(), len as u32) } == 0 {
                 return matches!(unsafe { GetLastError() }, NO_MORE_FILES | NOTHING_THERE);
             }
-            class = FULL_INFO;
+            class = go_on;
             let mut rest = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), len) };
-            // FILE_FULL_DIR_INFO
             loop {
                 let next = u32le(rest, 0) as usize;
                 let mut attrs = u32le(rest, 56);
-                let chars = rest[68..68 + u32le(rest, 60) as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+                let chars = rest[text..text + u32le(rest, 60) as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
                 name.clear();
                 name.extend(char::decode_utf16(chars).map(|c| c.unwrap_or('\u{FFFD}')));
-                // bei Verknüpfungen steht an Stelle 64 ihre Art; dieses Bit heißt „zeigt woanders hin“
-                if attrs & 0x400 != 0 && u32le(rest, 64) & 0x2000_0000 == 0 {
+                // dieses Bit heißt „zeigt woanders hin“
+                if attrs & 0x400 != 0 && u32le(rest, tag) & 0x2000_0000 == 0 {
                     attrs &= !0x400;
                 }
-                let used = if attrs & 0x10 != 0 { 0 } else { u64le(rest, 48) };
                 if name != "." && name != ".." {
-                    f(name, attrs, u64le(rest, 40), used, unix(u64le(rest, 24)), 0);
+                    let alloc = if attrs & 0x10 != 0 { 0 } else { u64le(rest, 48) };
+                    f(Entry { name, attrs, size: u64le(rest, 40), alloc, mtime: unix(u64le(rest, 24)), twin: 0, id: if ids { u64le(rest, 72) } else { 0 } });
                 }
                 if next == 0 {
                     break;
@@ -417,8 +424,22 @@ mod tests {
     #[test]
     fn ordner_wie_die_standardbibliothek() {
         let dir = std::env::var("SystemRoot").unwrap() + r"\System32";
-        let mut ours = Vec::new();
-        assert!(list_dir(&dir, |n, a, s, _, _, _| ours.push((n.to_owned(), a & 0x10 != 0, if a & 0x10 != 0 { 0 } else { s }))));
+        let look = |ids| {
+            let mut all = Vec::new();
+            let mut same = true;
+            assert!(list_dir(&dir, ids, |e| {
+                let sub = e.attrs & 0x10 != 0;
+                if ids && sub && all.len() % 50 == 0 {
+                    same &= file_id(&format!(r"{dir}\{}", e.name)).is_none_or(|x| x.1 == e.id);
+                }
+                all.push((e.name.to_owned(), sub, if sub { 0 } else { e.size }));
+            }));
+            assert!(same, "falsche Kennung");
+            all.sort();
+            all
+        };
+        let ours = look(false);
+        assert!(ours == look(true));
         let mut want: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -427,9 +448,9 @@ mod tests {
                 (e.file_name().to_string_lossy().into_owned(), m.is_dir(), if m.is_dir() { 0 } else { m.len() })
             })
             .collect();
-        (ours.sort(), want.sort());
+        want.sort();
         assert!(ours.len() > 1000 && ours == want);
-        assert!(!list_dir(r"C:\gibt es nicht", |_, _, _, _, _, _| ()));
+        assert!(!list_dir(r"C:\gibt es nicht", false, |_| ()));
     }
 
     #[test]

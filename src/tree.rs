@@ -86,6 +86,10 @@ pub struct Tree {
     pub table: Arc<ExtTable>,
     /// Stand im Änderungsjournal; None = der nächste Scan muss alles lesen
     pub mark: Option<crate::Mark>,
+    /// dasselbe für Ergebnisse, die Ordner für Ordner entstanden sind
+    pub trail: Option<crate::Trail>,
+    /// Die Nummern der Knoten sind dieselben wie im Ergebnis davor.
+    pub follows: bool,
     /// Knoten, die Ordner sein könnten, aufsteigend und ohne Doppelte. Keiner darf fehlen; leer = unbekannt.
     pub known: Vec<u32>,
     /// nur bei Servern: echte (Dateien, Ordner) je Knoten, denn Kleinkram kommt dort zusammengefasst an
@@ -161,6 +165,8 @@ impl Tree {
             arena: arena.into(),
             table: table.into(),
             mark: None,
+            trail: None,
+            follows: false,
             known: vec![],
             counts: None,
             root,

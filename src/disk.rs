@@ -7,7 +7,7 @@ type Handle = isize;
 
 #[repr(C)]
 #[derive(Default)]
-struct Overlapped {
+pub(crate) struct Overlapped {
     internal: usize,
     internal_high: usize,
     offset: u32,

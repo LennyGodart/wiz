@@ -439,6 +439,7 @@ pub fn rescan(letter: char, old: &Tree, t0: Instant) -> Result<Tree, String> {
     t.metric = old.metric;
     t.finish();
     t.mark = Some(mark);
+    t.follows = true;
     t.method = format!("Änderungen seit dem letzten Scan: {count}");
     t.secs = t0.elapsed().as_secs_f64();
     prof("Baum fertig", t0.elapsed());
@@ -446,7 +447,7 @@ pub fn rescan(letter: char, old: &Tree, t0: Instant) -> Result<Tree, String> {
 }
 
 /// Kopie mit allen Threads, mit etwas Luft für neue Dateien.
-fn copy(from: &[Node]) -> Vec<Node> {
+pub(crate) fn copy(from: &[Node]) -> Vec<Node> {
     use rayon::prelude::*;
     const CH: usize = 1 << 15;
     let mut out: Vec<Node> = Vec::with_capacity(from.len() + CH);

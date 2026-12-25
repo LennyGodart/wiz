@@ -18,18 +18,24 @@ pub mod search;
 #[cfg_attr(windows, path = "windows/sys.rs")]
 #[cfg_attr(not(windows), path = "linux/sys.rs")]
 pub mod sys;
+#[cfg(windows)]
+#[path = "windows/trail.rs"]
+pub mod trail;
 pub mod tree;
 pub mod update;
 pub mod walk;
 
 #[cfg(windows)]
-pub use live::Mark;
+pub use {live::Mark, trail::Trail};
 pub use tree::{Metric, Node, Tree, NONE};
 
 /// Nur NTFS führt ein Änderungsjournal, sonst liest jeder Scan alles neu.
 #[cfg(not(windows))]
 #[derive(Clone, Debug, Default)]
 pub struct Mark;
+#[cfg(not(windows))]
+#[derive(Clone, Debug, Default)]
+pub struct Trail;
 
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -82,14 +88,23 @@ pub fn is_image(path: &str) -> bool {
     cfg!(windows) && path.to_lowercase().ends_with(".bin") && Path::new(path).is_file()
 }
 
-/// Auf den neuesten Stand bringen. NTFS mit Adminrechten: nur die Änderungen holen, Bruchteil einer
-/// Sekunde. Geht das nicht, wird alles neu gelesen.
+/// Auf den neuesten Stand bringen. NTFS: nur die Änderungen holen, Bruchteil einer Sekunde, auch
+/// ohne Adminrechte. Geht das nicht, wird alles neu gelesen.
 pub fn rescan(old: &Tree, prog: &Progress) -> Result<Tree, String> {
     let root = old.root_path.to_string_lossy();
     #[cfg(windows)]
     if let (Some(_), Some(letter)) = (&old.mark, drive_letter(&old.root_path)) {
         let start = Instant::now();
         match mft::rescan(letter, old, start) {
+            Err(why) => prof(&format!("Vollscan nötig: {why}"), start.elapsed()),
+            fresh => return fresh,
+        }
+    }
+    #[cfg(windows)]
+    if old.trail.is_some() {
+        let start = Instant::now();
+        match trail::rescan(old, prog, start) {
+            Err(why) if prog.stop.load(Ordering::Relaxed) => return Err(why),
             Err(why) => prof(&format!("Vollscan nötig: {why}"), start.elapsed()),
             fresh => return fresh,
         }
