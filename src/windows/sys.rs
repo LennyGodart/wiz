@@ -286,6 +286,14 @@ pub fn close_users(path: &str, agreed: &[User]) -> Result<(), String> {
     .unwrap_or_else(|| Err("Windows konnte die Programme nicht ermitteln".into()))
 }
 
+/// Ein Programm ohne Konsolenfenster starten. Mit Fenster wartet es, bis Windows eins aufgemacht hat, je nach
+/// Terminal-App sekundenlang.
+pub fn quiet(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut c = std::process::Command::new(exe);
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+    c
+}
+
 /// Läuft über den Explorer, damit nichts unsere Adminrechte erbt.
 fn explorer(args: &str) {
     use std::os::windows::process::CommandExt;
@@ -728,7 +736,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let text: Vec<u8> = (0..60_000u32).flat_map(|i| format!("Zeile {}\r\n", i % 977).into_bytes()).collect();
         std::fs::write(d.join("text.txt"), &text).unwrap();
-        let done = std::process::Command::new("compact").args(["/C", "/EXE:XPRESS4K"]).arg(d.join("text.txt")).output();
+        let done = quiet("compact").args(["/C", "/EXE:XPRESS4K"]).arg(d.join("text.txt")).output();
         let look = || {
             let mut all = Vec::new();
             list_dir(&d.to_string_lossy(), false, |e| all.push((e.name.to_owned(), e.size, e.alloc)));

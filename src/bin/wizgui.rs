@@ -3459,15 +3459,18 @@ mod tests {
 
     /// Zur Ruhe kommen, die Änderungen holen, mit einem frischen Scan vergleichen.
     fn same_as_fresh(s: &mut Stage) {
-        for _ in 0..3000 {
+        let open = |a: &App| [("Scan", a.run.is_some()), ("Löschen", a.moving()), ("Rückfrage", a.ask.is_some()), ("Packen", a.pack.asking()), ("Hindernis", a.stuck.is_some()), ("Hilfe", a.help)].into_iter().filter(|x| x.1).map(|x| x.0).collect::<Vec<_>>();
+        s.step(vec![Event::ModifiersChanged(Modifiers::NONE)]); // Strg+Esc schließt nichts
+        for n in 0.. {
             s.key(K::Escape);
-            if s.app.run.is_none() && !s.app.moving() && s.app.ask.is_none() && !s.app.pack.asking() && s.app.stuck.is_none() && !s.app.help {
+            let left = open(&s.app);
+            if left.is_empty() {
                 break;
             }
+            assert!(n < 1000, "geht mit Esc nicht zu: {left:?}, {:?}", s.app.note);
             std::thread::sleep(Duration::from_millis(10));
         }
         s.settle();
-        s.step(vec![Event::ModifiersChanged(Modifiers::NONE)]);
         let path = s.dir.display().to_string();
         s.app.act(&s.ctx.clone(), Act::Scan(path.clone()));
         assert!(s.app.run.is_some(), "F5 geht nicht mehr: {:?}", s.app.note);

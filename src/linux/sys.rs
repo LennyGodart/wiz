@@ -310,6 +310,11 @@ pub fn memory() -> u64 {
     0
 }
 
+/// Nur unter Windows geht sonst ein Konsolenfenster auf.
+pub fn quiet(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    std::process::Command::new(exe)
+}
+
 /// Unter Linux passt der Desktop das Fenster selbst ein.
 pub fn work_area() -> Option<[f32; 4]> {
     None

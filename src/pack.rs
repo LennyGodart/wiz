@@ -259,7 +259,7 @@ mod tests {
             std::fs::write(d.join(n), &text).unwrap();
         }
         std::fs::hard_link(d.join("eins.txt"), d.join("zwei.txt")).unwrap();
-        assert!(std::process::Command::new("compact").args(["/c", "/q"]).arg(d.join("alt.txt")).output().unwrap().status.success());
+        assert!(crate::sys::quiet("compact").args(["/c", "/q"]).arg(d.join("alt.txt")).output().unwrap().status.success());
         let look = || {
             let t = crate::scan(&d.to_string_lossy(), &Progress::default()).unwrap();
             let mut s = Stock::new(&t, t.root);

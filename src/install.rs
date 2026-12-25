@@ -50,7 +50,7 @@ pub fn install(msi: &Path, version: &str, admin: bool) -> Result<(), String> {
     let exe = home().map(|h| h.join("wiz.exe")).filter(|e| e.is_file()).ok_or("wiz.exe fehlt neben wizgui.exe")?;
     let args = format!("--update-install \"{}\" {version} {}", msi.display(), std::process::id());
     if admin {
-        Command::new(&exe).raw_arg(&args).creation_flags(0x0800_0000).spawn().map_err(|e| format!("wiz.exe ließ sich nicht starten: {e}"))?;
+        crate::sys::quiet(&exe).raw_arg(&args).spawn().map_err(|e| format!("wiz.exe ließ sich nicht starten: {e}"))?;
         return Ok(());
     }
     let (verb, exe, args) = (wide("runas".as_ref()), wide(exe.as_os_str()), wide(args.as_ref()));

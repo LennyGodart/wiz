@@ -480,7 +480,7 @@ mod tests {
             fs::write(gone.join(format!("{i}.dat")), "1").unwrap();
         }
         let link = |at: &Path| {
-            let o = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(&keep).output().unwrap();
+            let o = sys::quiet("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(&keep).output().unwrap();
             assert!(o.status.success());
         };
         link(&gone.join("verweis"));
@@ -566,7 +566,7 @@ mod tests {
         let f = d.join("film.mkv");
         fs::write(&f, "1").unwrap();
         let cmd = format!("$f=[IO.File]::Open('{}','Open','Read','Read'); Start-Sleep 60", f.display());
-        let mut child = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &cmd]).spawn().unwrap();
+        let mut child = sys::quiet("powershell").args(["-NoProfile", "-Command", &cmd]).spawn().unwrap();
         let path = f.display().to_string();
         // Windows PowerShell kann auf einem ausgelasteten Rechner lange zum Starten brauchen
         let users = (0..400).find_map(|_| {

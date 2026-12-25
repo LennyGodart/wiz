@@ -176,7 +176,7 @@ mod tests {
         fs::write(d.join("fotos/1.jpg"), "1").unwrap();
         let link = d.join("speicher");
         #[cfg(windows)]
-        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(d.join("fotos")).output().unwrap().status.success());
+        assert!(crate::sys::quiet("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(d.join("fotos")).output().unwrap().status.success());
         #[cfg(not(windows))]
         std::os::unix::fs::symlink(d.join("fotos"), &link).unwrap();
         let t = sweep(&link.display().to_string(), true, None, &Job::default()).unwrap_err();

@@ -181,11 +181,8 @@ impl Settings {
 fn curl() -> std::process::Command {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         let dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let mut c = std::process::Command::new(format!(r"{dir}\System32\curl.exe"));
-        c.creation_flags(0x0800_0000); // ohne Konsolenfenster
-        c
+        crate::sys::quiet(format!(r"{dir}\System32\curl.exe"))
     }
     #[cfg(not(windows))]
     std::process::Command::new("curl")

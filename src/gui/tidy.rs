@@ -1050,7 +1050,7 @@ mod tests {
                 std::fs::write(d.join(top).join("Übung/text.txt"), "a".repeat(5000)).unwrap();
                 // wie es andere Programme packen: verkleinert, einmal mit dem Ordner darin und einmal ohne
                 let (dir, what) = if top == "eins" { (d.to_owned(), top) } else { (d.join(top), "*") };
-                assert!(std::process::Command::new("tar").args(["-a", "-c", "-f"]).arg(d.join(format!("{top}.zip"))).arg("-C").arg(dir).arg(what).status().unwrap().success());
+                assert!(wiz::sys::quiet("tar").args(["-a", "-c", "-f"]).arg(d.join(format!("{top}.zip"))).arg("-C").arg(dir).arg(what).status().unwrap().success());
             }
         });
         s.app.tab = Tab::Tidy;
@@ -1137,7 +1137,7 @@ mod tests {
         {
             // in Pfaden mit / sieht mklink Schalter
             let path = |p: &str| s.dir.join(p).display().to_string().replace('/', "\\");
-            assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J", &path(from), &path(to)]).output().unwrap().status.success());
+            assert!(wiz::sys::quiet("cmd").args(["/c", "mklink", "/J", &path(from), &path(to)]).output().unwrap().status.success());
         }
         #[cfg(not(windows))]
         std::os::unix::fs::symlink(s.dir.join(to), s.dir.join(from)).unwrap();

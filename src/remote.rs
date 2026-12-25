@@ -43,10 +43,7 @@ fn shellport(args: &[&str], prog: &Progress) -> Result<Answer, String> {
     if !exe.is_file() {
         return Err("Für Server wird Shellport gebraucht, es ist nicht installiert".into());
     }
-    let mut cmd = Command::new(exe);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // kein Konsolenfenster
-    run(cmd.args(args), prog).map_err(|e| format!("Shellport: {e}"))
+    run(crate::sys::quiet(exe).args(args), prog).map_err(|e| format!("Shellport: {e}"))
 }
 
 fn run(cmd: &mut Command, prog: &Progress) -> Result<Answer, String> {
@@ -474,7 +471,7 @@ mod tests {
     fn stoppen_beendet_das_hilfsprogramm() {
         let prog = Progress::default();
         prog.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (t0, mut cmd) = (Instant::now(), if cfg!(windows) { Command::new("ping") } else { Command::new("sleep") });
+        let (t0, mut cmd) = (Instant::now(), crate::sys::quiet(if cfg!(windows) { "ping" } else { "sleep" }));
         assert!(run(cmd.args(if cfg!(windows) { &["-n", "20", "127.0.0.1"][..] } else { &["20"] }), &prog).is_err());
         assert!(t0.elapsed().as_secs() < 10);
     }
