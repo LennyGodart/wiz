@@ -339,6 +339,19 @@ pub fn protected(path: &str) -> bool {
     p == env("USERPROFILE") || p.strip_prefix(&disk).and_then(|r| r.strip_prefix('\\')).is_some_and(|r| base.contains(&r) || below(r))
 }
 
+/// Ist das einer der Grundordner, nur unter einem anderen Namen, etwa über ein Laufwerk von `subst`? Das zu fragen
+/// kostet einen Zugriff, darum erst direkt vor dem Löschen. Eine Verknüpfung dorthin ist keiner.
+pub fn vital(path: &str) -> bool {
+    static IDS: std::sync::OnceLock<Vec<(u64, u64)>> = std::sync::OnceLock::new();
+    let ids = IDS.get_or_init(|| {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let disk = env("SystemDrive");
+        let base = ["Windows", "Users", "Program Files", "Program Files (x86)", "ProgramData", r"Windows\System32", r"Windows\SysWOW64"];
+        base.iter().map(|b| format!(r"{disk}\{b}")).chain([env("USERPROFILE")]).filter_map(|p| file_id(&p)).collect()
+    });
+    open_existing(path, 0x80, 0x0020_0000).and_then(|h| id_of(&h)).is_some_and(|id| ids.contains(&id))
+}
+
 /// Läuft wiz mit vollen Adminrechten? (TokenElevation)
 pub fn is_admin() -> bool {
     let (mut token, mut full, mut got) = (0isize, 0u32, 0u32);
@@ -457,7 +470,9 @@ pub fn link_count(path: &str) -> Option<u32> {
 }
 /// (Laufwerk, Datei): zwei Namen mit derselben Kennung sind ein und dieselbe Datei. Folgt Verknüpfungen.
 pub fn file_id(path: &str) -> Option<(u64, u64)> {
-    let h = open_existing(path, 0x80, 0)?;
+    id_of(&open_existing(path, 0x80, 0)?)
+}
+fn id_of(h: &Handle) -> Option<(u64, u64)> {
     let mut o = [0u64; 3]; // FILE_ID_INFO
     let ok = unsafe { GetFileInformationByHandleEx(h.0, 18, o.as_mut_ptr().cast(), 24) };
     (ok != 0).then_some((o[0], o[1]))
@@ -692,6 +707,9 @@ mod tests {
             }
         }
         assert!(!protected(r"\\pc\daten$\Windows") && !protected(r"\\pc\daten\Windows"));
+        // derselbe Ordner unter einem Namen, den kein Textvergleich kennt
+        assert!(vital(&format!(r"\\?\GLOBALROOT\DosDevices\{disk}\Windows")) && vital(&std::env::var("USERPROFILE").unwrap()));
+        assert!(!vital(&format!(r"{disk}\Windows\Temp")) && !vital("gibt es nicht"));
         for p in ["Windows\\Temp", "Windows\\WinSxS2", "Windows\\System32\\LogFiles\\x.etl", "Daten\\pagefile.sys", "Users\\jemand"] {
             assert!(!protected(&format!("{disk}\\{p}")), "{p}");
         }

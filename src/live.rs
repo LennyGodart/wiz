@@ -31,7 +31,7 @@ fn query(d: &Device) -> Result<State, String> {
 
 /// Eine Meldung: Datei, ihr Ordner, Position im Journal, ist die Datei danach geschlossen?
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Change {
+pub(crate) struct Change {
     id: u32,
     parent: u32,
     usn: u64,
@@ -220,7 +220,7 @@ impl Mark {
     }
 
     /// Alles, was jetzt geholt werden muss, aufsteigend und ohne Doppelte.
-    fn due(&mut self, list: &[Change], since: u64) -> Vec<u32> {
+    pub(crate) fn due(&mut self, list: &[Change], since: u64) -> Vec<u32> {
         let mut ids = due(list, since, &mut self.open);
         if !self.gone.is_empty() {
             ids.append(&mut self.gone);

@@ -525,6 +525,22 @@ mod tests {
             assert!(t.known.windows(2).all(|w| w[0] < w[1]) && t.mark.is_some());
         }
         assert!(t.dir(ROOT).unwrap().files > 50);
+
+        // Ein Ordner kommt in den Papierkorb: Windows meldet nur ihn, sein Inhalt muss trotzdem wieder da sein
+        let dir = t.known.iter().copied().filter(|&i| i != ROOT && t.dir(i).is_some()).max_by_key(|&i| t.dir(i).unwrap().files).unwrap();
+        assert!(t.dir(dir).unwrap().files > 1);
+        t.remove(dir);
+        let bin = disk.iter().find(|(&i, d)| d.2 && i != dir && t.exists(i)).map_or(ROOT, |d| *d.0);
+        disk.insert(dir, (bin, "$RWIZ".into(), true, 0));
+        let ids = t.mark.as_mut().unwrap().due(&[], 0);
+        let ups: Vec<(u32, Node)> = {
+            let (mut w, mut c) = (NameWriter::new(&t.arena), ExtCache::new(&t.table, &t.arena));
+            ids.iter().filter(|&&i| i != ROOT && disk.contains_key(&i)).map(|&id| (id, node(id, &disk, &mut w, &mut c))).collect()
+        };
+        apply(&mut t, News { count: ups.len(), ups, mark: Default::default(), t0: Instant::now() });
+        let want = fresh(&disk);
+        assert_eq!(show(&t), show(&want));
+        assert_eq!(exts(&t), exts(&want));
     }
 
     /// Eine MFT als Bytes. `attrs` je Eintrag: fertige Attribute, nach Typ sortiert.

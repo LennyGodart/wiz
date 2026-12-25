@@ -132,6 +132,10 @@ fn garbled(path: &str) -> Trouble {
     Trouble { path: path.into(), why: "der Name enthält ungültige Zeichen, zusammen mit dem Ordner darüber geht es".into(), left: 1, ..Default::default() }
 }
 
+fn vital(path: &str) -> Trouble {
+    Trouble { path: path.into(), why: "das ist ein Grundordner von Windows oder das eigene Benutzerprofil".into(), left: 1, ..Default::default() }
+}
+
 /// Ein Durchgang. `true` neben dem Grund heißt: Warten könnte helfen.
 fn round(path: &str, keep: bool, job: &Job) -> Result<(), (Trouble, bool)> {
     let halt = || (Trouble { path: path.into(), why: "abgebrochen".into(), stopped: true, ..Default::default() }, false);
@@ -149,6 +153,9 @@ fn round(path: &str, keep: bool, job: &Job) -> Result<(), (Trouble, bool)> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err((Trouble { path: path.into(), why: words(&e), left: 1, ..Default::default() }, false)),
     };
+    if m.is_dir() && sys::vital(path) {
+        return Err((vital(path), false));
+    }
     let run = Run { job, left: AtomicU64::new(0), bad: Mutex::new(Vec::new()) };
     if crate::pooled(|| run.any(&p, &m, keep)) {
         return Ok(());
@@ -198,6 +205,9 @@ pub fn to_bin(path: &str, size: u64) -> Result<(), Trouble> {
     }
     if path.contains('\u{FFFD}') && (fs::symlink_metadata(&p).is_err() || crate::twofold(path)) {
         return Err(garbled(path));
+    }
+    if sys::vital(path) {
+        return Err(vital(path));
     }
     sys::recycle(path, size).map_err(|why| Trouble { stopped: why.is_empty(), ..trouble(&why) })?;
     if fs::symlink_metadata(&p).is_ok() { Err(trouble("Windows hat es liegen lassen")) } else { Ok(()) }
