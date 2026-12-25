@@ -228,7 +228,7 @@ pub fn scan(path: &str, prog: &Progress) -> Result<Tree, String> {
         return match remote::find(path)? {
             Some(server) => remote::scan(&server, prog),
             None if folder.has_root() && folder.parent().is_none() => Err(format!("{} ist nicht da oder nicht verbunden", folder.display())),
-            None => Err(format!("Kein Ordner: {}", folder.display())),
+            None => Err(format!("Diesen Ordner gibt es nicht: {}", folder.display())),
         };
     }
     let folder = std::path::absolute(folder).map_err(|e| e.to_string())?;

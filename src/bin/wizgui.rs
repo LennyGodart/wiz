@@ -3353,8 +3353,8 @@ fn main() -> std::process::ExitCode {
 
 /// `wizgui C:\Program Files`: Wer die Anführungszeichen vergisst, meint trotzdem einen Ordner.
 fn joined(mut parts: Vec<String>) -> Option<String> {
-    let whole = parts.join(" ");
-    if parts.len() > 1 && std::path::Path::new(&whole).exists() {
+    let (whole, there) = (parts.join(" "), |p: &str| std::path::Path::new(p).exists());
+    if parts.len() > 1 && (there(&whole) || !there(&parts[0])) {
         return Some(whole);
     }
     (!parts.is_empty()).then(|| parts.swap_remove(0))
