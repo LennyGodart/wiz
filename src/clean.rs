@@ -59,7 +59,8 @@ const PLACES: &[Places] = &[
         how: How::Delete,
         age: 7,
         ext: &[],
-        at: &["Users/*/AppData/Local/Temp/*", "Windows/Temp/*"],
+        // WinGet sammelt darin die Installer aller Programme, einer davon ist fast immer frisch
+        at: &["Users/*/AppData/Local/Temp/*", "Users/*/AppData/Local/Temp/WinGet/*", "Windows/Temp/*"],
     },
     Places {
         name: CACHE.0,
@@ -494,6 +495,9 @@ mod tests {
             (44, 3, "ü", 0, 0), (45, 44, "installer.exe", 7 << 20, stale), (46, 3, "neu-updater", 0, 0), (47, 46, "installer.exe", 7 << 20, fresh),
         ]);
         let left = build(r"C:\Users\ich", &left);
+        let mut inside = list.clone();
+        inside.extend([(40, 4, "WinGet", 0, 0), (41, 40, "Alt.1.0", 0, stale), (42, 41, "a.exe", 7 << 20, stale), (43, 40, "Neu.2.0", 0, 0), (44, 43, "b.exe", 7 << 20, fresh)]);
+        assert_eq!(names(&build(r"C:\Users\ich", &inside))[0], ("Temporäre Dateien", vec!["alt.tmp".to_owned(), "Alt.1.0".to_owned()]));
         let group = find(&left, NOW).into_iter().find(|g| g.name == "Liegen gebliebene Updates").unwrap();
         assert_eq!(group.ids, [41]);
         // Nur zum Teil gelesen: Was in dem Ordner noch fehlt, ist vielleicht von heute
