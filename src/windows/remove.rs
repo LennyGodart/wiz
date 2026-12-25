@@ -134,6 +134,10 @@ impl Run<'_> {
     }
 }
 
+fn garbled(path: &str) -> Trouble {
+    Trouble { path: path.into(), why: "der Name enthält ungültige Zeichen, zusammen mit dem Ordner darüber geht es".into(), left: 1, ..Default::default() }
+}
+
 /// Ein Durchgang. `true` neben dem Grund heißt: Warten könnte helfen.
 fn round(path: &str, keep: bool, job: &Job) -> Result<(), (Trouble, bool)> {
     let halt = || (Trouble { path: path.into(), why: "abgebrochen".into(), stopped: true, ..Default::default() }, false);
@@ -143,6 +147,8 @@ fn round(path: &str, keep: bool, job: &Job) -> Result<(), (Trouble, bool)> {
     let p = raw(path);
     let m = match fs::symlink_metadata(&p) {
         Ok(m) => m,
+        // im Baum stehen nur lesbare Namen, der echte sieht dann anders aus
+        Err(e) if e.kind() == io::ErrorKind::NotFound && path.contains('\u{FFFD}') => return Err((garbled(path), false)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err((Trouble { path: path.into(), why: words(&e), left: 1, ..Default::default() }, false)),
     };
@@ -192,6 +198,9 @@ pub fn to_bin(path: &str, size: u64) -> Result<(), Trouble> {
                 _ => break,
             }
         }
+    }
+    if path.contains('\u{FFFD}') && fs::symlink_metadata(&p).is_err() {
+        return Err(garbled(path));
     }
     sys::recycle(path, size).map_err(|why| Trouble { stopped: why.is_empty(), ..trouble(&why) })?;
     if fs::symlink_metadata(&p).is_ok() { Err(trouble("Windows hat es liegen lassen")) } else { Ok(()) }
@@ -317,6 +326,25 @@ mod tests {
     }
 
     /// Über das Netz und für Riesen gibt es keinen Papierkorb. Dann muss alles bleiben, wo es ist.
+    /// Namen mit halben Zeichen (ungültiges UTF-16) zeigt der Baum mit „\u{FFFD}“.
+    #[test]
+    fn unlesbare_namen() {
+        use std::os::windows::ffi::OsStringExt;
+        let d = place("kaputt");
+        let real = d.join(std::ffi::OsString::from_wide(&[b'a' as u16, 0xD800, b'b' as u16]));
+        fs::write(&real, "x").unwrap();
+        let t = crate::scan(d.to_str().unwrap(), &Default::default()).unwrap();
+        let shown = t.label(t.kids(0)[0]);
+        assert!(shown.ends_with("a\u{FFFD}b"), "{shown}");
+        for r in [forever(&shown, &Job::default()), to_bin(&shown, 1)] {
+            assert!(r.is_err_and(|t| t.why.contains("ungültige Zeichen") && t.left == 1));
+        }
+        assert!(real.exists());
+        // zusammen mit dem Ordner geht es
+        assert_eq!(forever(d.to_str().unwrap(), &Job::default()), Ok(()));
+        assert!(!d.exists());
+    }
+
     #[test]
     fn nie_endgueltig_statt_papierkorb() {
         let d = place("netz");

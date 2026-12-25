@@ -485,7 +485,7 @@ mod tests {
             t.finish();
             t
         };
-        const NOW: u32 = 2_000_000_000;
+        const NOW: u32 = 1_700_000_000; // was in der Zukunft liegt, zählt für Ordner nicht
         let (fresh, stale) = (NOW - DAY, NOW - 40 * DAY);
         let home = [
             (2, 1, "AppData", 0, 0), (3, 2, "Local", 0, 0), (4, 3, "temp", 0, 0), (5, 4, "alt.tmp", 9 << 20, stale), (6, 4, "neu.tmp", 9 << 20, fresh),

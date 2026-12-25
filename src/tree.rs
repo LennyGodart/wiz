@@ -504,6 +504,8 @@ impl Tree {
         // 3. Jede Datei auf ihren Ordner buchen, Endungen und größte Dateien gleich mit
         let acc: Vec<Acc> = (0..nd).into_par_iter().with_min_len(4096).map(|_| Acc::default()).collect();
         let names = self.table.names();
+        // Manche Dateien tragen ein Datum in ferner Zukunft. Für die Ordner darüber zählt es nicht.
+        let late = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(u32::MAX, |d| d.as_secs() as u32 + 86_400);
         struct Part {
             ext: Vec<(u64, u64, u64)>,
             big: Vec<(u64, u32)>,
@@ -562,7 +564,7 @@ impl Tree {
                     s = s.wrapping_add(x.size);
                     a = a.wrapping_add(x.alloc);
                     f += 1;
-                    m = m.max(x.mtime);
+                    m = if x.mtime > late { m } else { m.max(x.mtime) };
                     if let Some(e) = p.ext.get_mut(x.ext() as usize) {
                         e.0 = e.0.wrapping_add(x.size);
                         e.1 = e.1.wrapping_add(x.alloc);
@@ -594,7 +596,8 @@ impl Tree {
         }
         (0..nd as u32).into_par_iter().with_min_len(1024).filter(|&d| fate[d as usize].load(Relaxed) == GOOD && acc[d as usize].subs.load(Relaxed) == 0).for_each(|mut d| loop {
             let (a, own) = (&acc[d as usize], &nodes[dir_ids[d as usize] as usize]);
-            let (alloc, mtime) = (a.alloc.fetch_add(own.alloc, Relaxed) + own.alloc, a.mtime.fetch_max(own.mtime, Relaxed).max(own.mtime));
+            let when = if own.mtime > late { 0 } else { own.mtime };
+            let (alloc, mtime) = (a.alloc.fetch_add(own.alloc, Relaxed) + own.alloc, a.mtime.fetch_max(when, Relaxed).max(when));
             if dir_ids[d as usize] == root {
                 break;
             }
@@ -833,6 +836,12 @@ mod tests {
             (31, 30, "kreis2", true, 0),
             (32, 30, "kreis.bin", false, 9999),
         ]);
+        // ein Datum in ferner Zukunft reicht nicht nach oben
+        t.nodes[13].mtime = u32::MAX;
+        t.finish();
+        assert_eq!((t.mtime(13), t.mtime(10)), (u32::MAX, 12));
+        t.nodes[13].mtime = 13;
+        t.finish();
         let r = *t.dir(5).unwrap();
         assert_eq!((r.size, r.alloc, r.files, r.folders, r.mtime), (603, 1206, 3, 2, 14));
         assert_eq!(t.kids(5), &[10, 14]);
