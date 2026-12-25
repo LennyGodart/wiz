@@ -1,6 +1,7 @@
 //! Die Karte: jede Datei ein Grundstück, Fläche = Platzbedarf, Ordner liegen ineinander.
 use crate::theme::{age_of, bytes, now, Theme, AGES, KINDS};
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect};
+use rayon::prelude::*;
 use wiz::clean::{origin, title};
 use wiz::search::Wanted;
 use wiz::Tree;
@@ -60,54 +61,69 @@ impl Map {
     }
 }
 
-struct Canvas {
-    w: usize,
-    h: usize,
-    px: Vec<Color32>,
+/// Eine gefüllte Fläche, in Pixeln der Karte.
+#[derive(Clone, Copy)]
+struct Tile {
+    x: [usize; 2],
+    y: [usize; 2],
+    c: Color32,
+    /// mit Licht von oben links: helle und dunkle Kante, dazwischen ein leichter Verlauf
+    raised: bool,
 }
 
-impl Canvas {
-    fn fill(&mut self, r: Rect, c: Color32) {
+impl Tile {
+    fn new(r: Rect, [w, h]: [usize; 2], c: Color32, raised: bool) -> Self {
         let clamp = |v: f32, m: usize| (v.round().max(0.0) as usize).min(m);
-        let (x0, x1) = (clamp(r.min.x, self.w), clamp(r.max.x, self.w));
-        let (y0, y1) = (clamp(r.min.y, self.h), clamp(r.max.y, self.h));
+        let (x0, x1, y0, y1) = (clamp(r.min.x, w), clamp(r.max.x, w), clamp(r.min.y, h), clamp(r.max.y, h));
+        let raised = raised && x1 >= x0 + 4 && y1 >= y0 + 4;
         // auch schmale Streifen bekommen mindestens ein Pixel
-        let (x1, y1) = (x1.max((x0 + 1).min(self.w)), y1.max((y0 + 1).min(self.h)));
-        for y in y0..y1 {
-            self.px[y * self.w + x0..y * self.w + x1].fill(c);
-        }
+        Tile { x: [x0, x1.max((x0 + 1).min(w))], y: [y0, y1.max((y0 + 1).min(h))], c, raised }
     }
 
-    /// Kachel mit Licht von oben links: helle und dunkle Kante, dazwischen ein leichter Verlauf.
-    fn tile(&mut self, r: Rect, c: Color32) {
-        self.fill(r, c);
-        let clamp = |v: f32, m: usize| (v.round().max(0.0) as usize).min(m);
-        let (x0, x1, y0, y1) = (clamp(r.min.x, self.w), clamp(r.max.x, self.w), clamp(r.min.y, self.h), clamp(r.max.y, self.h));
-        let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-        if w < 4 || h < 4 {
+    /// Den Teil malen, der in diese Zeilen fällt; `first`: Nummer der obersten.
+    fn paint(&self, px: &mut [Color32], width: usize, first: usize) {
+        let Tile { x: [x0, x1], y: [y0, y1], c, raised } = *self;
+        let rows = y0.max(first)..y1.min(first + px.len() / width);
+        if rows.is_empty() || x0 == x1 {
             return;
         }
+        let at = |y: usize| (y - first) * width + x0..(y - first) * width + x1;
+        if !raised {
+            rows.for_each(|y| px[at(y)].fill(c));
+            return;
+        }
+        let (w, h) = (x1 - x0, y1 - y0);
         let (hi, lo) = (mix(c, Color32::WHITE, 0.34), mix(c, Color32::BLACK, 0.40));
-        if w > 12 && h > 12 {
-            let ramp: [Color32; 64] = std::array::from_fn(|i| {
-                let t = i as f32 / 63.0;
-                if t < 0.5 { mix(c, Color32::WHITE, (0.5 - t) * 0.22) } else { mix(c, Color32::BLACK, (t - 0.5) * 0.30) }
-            });
-            let (fx, fy) = (32 * 1024 / w, 32 * 1024 / h);
-            for y in 0..h {
-                let row = &mut self.px[(y0 + y) * self.w + x0..][..w];
-                for (x, p) in row.iter_mut().enumerate() {
-                    *p = ramp[((x * fx + y * fy) >> 10).min(63)];
-                }
+        let ramp: Option<[Color32; 64]> = (w > 12 && h > 12).then(|| std::array::from_fn(|i| {
+            let t = i as f32 / 63.0;
+            if t < 0.5 { mix(c, Color32::WHITE, (0.5 - t) * 0.22) } else { mix(c, Color32::BLACK, (t - 0.5) * 0.30) }
+        }));
+        let (fx, fy) = (32 * 1024 / w, 32 * 1024 / h);
+        for y in rows {
+            let row = &mut px[at(y)];
+            if y == y1 - 1 {
+                row.fill(lo);
+                continue;
             }
+            if y == y0 {
+                row.fill(hi);
+            } else if let Some(ramp) = &ramp {
+                let down = (y - y0) * fy;
+                row.iter_mut().enumerate().for_each(|(x, p)| *p = ramp[((x * fx + down) >> 10).min(63)]);
+            } else {
+                row.fill(c);
+            }
+            (row[0], row[w - 1]) = (hi, lo);
         }
-        for y in y0..y1 {
-            self.px[y * self.w + x0] = hi;
-            self.px[y * self.w + x1 - 1] = lo;
-        }
-        self.px[y0 * self.w + x0..y0 * self.w + x1 - 1].fill(hi);
-        self.px[(y1 - 1) * self.w + x0..(y1 - 1) * self.w + x1].fill(lo);
     }
+}
+
+/// Alle Flächen der Reihe nach malen, jeder Thread seinen Streifen.
+fn paint(tiles: &[Tile], [w, h]: [usize; 2], back: Color32) -> Vec<Color32> {
+    let mut px = vec![back; w * h];
+    let rows = h.div_ceil(rayon::current_num_threads() * 2).max(16);
+    px.par_chunks_mut((w * rows).max(1)).enumerate().for_each(|(i, px)| tiles.iter().for_each(|t| t.paint(px, w, i * rows)));
+    px
 }
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -131,12 +147,17 @@ struct Draw<'a> {
     now: u32,
     want: Option<Wanted>,
     scale: f32,
-    cv: Canvas,
+    px: [usize; 2],
+    tiles: Vec<Tile>,
     hits: Vec<(Rect, u32)>,
     labels: Vec<Label>,
 }
 
 impl Draw<'_> {
+    fn fill(&mut self, r: Rect, c: Color32, raised: bool) {
+        self.tiles.push(Tile::new(r, self.px, c, raised));
+    }
+
     fn kind(&self, id: u32) -> u8 {
         self.kinds.get(self.t.nodes[id as usize].ext() as usize).copied().unwrap_or(crate::theme::OTHER)
     }
@@ -195,7 +216,7 @@ impl Draw<'_> {
             let shown = self.shown(id, inside);
             let c = self.file_color(id, shown);
             // was Filter oder Suche ausblenden, bleibt flach
-            if shown { self.cv.tile(tile, c) } else { self.cv.fill(tile, c) }
+            self.fill(tile, c, shown);
             if w > 64.0 * s && h > 20.0 * s {
                 self.labels.push(Label { area: tile, name: title(self.t, id, origin).into(), size: bytes(self.t.weight(id)), dir: false, ink: ink_on(c) });
             }
@@ -205,12 +226,12 @@ impl Draw<'_> {
         let total = self.t.weight(id) as f64;
         if w < 5.0 || h < 5.0 || total == 0.0 {
             let (c, shown) = self.dominant(id, inside);
-            if shown { self.cv.tile(tile, c) } else { self.cv.fill(tile, c) }
+            self.fill(tile, c, shown);
             return;
         }
         // Ordnerfläche: je tiefer, desto näher an der Linienfarbe
         let ground = mix(self.th.back, self.th.line, (0.35 + depth as f32 * 0.18).min(1.0));
-        self.cv.fill(tile, ground);
+        self.fill(tile, ground, false);
         let head = w > 72.0 * s && h > 52.0 * s;
         if head && depth > 0 {
             self.labels.push(Label {
@@ -246,7 +267,7 @@ impl Draw<'_> {
             items[at..=last].rotate_right(1);
             let c = mix(self.dominant(k, inside).0, ground, 0.35);
             for (k, r) in squarify(&items, inner) {
-                if k == wiz::NONE { self.cv.fill(r, c) } else { self.node(k, r, depth + 1, inside) }
+                if k == wiz::NONE { self.fill(r, c, false) } else { self.node(k, r, depth + 1, inside) }
             }
             return;
         }
@@ -304,10 +325,9 @@ fn squarify(items: &[(u32, f64)], area: Rect) -> Vec<(u32, Rect)> {
 
 /// Alles ist bereit zum Zeichnen; `true`: Die ganze Karte steckt in einem gefundenen Ordner.
 fn begin<'a>(t: &'a Tree, kinds: &'a [u8], th: Theme, key: &Key, scale: f32) -> (Draw<'a>, bool) {
-    let [w, h] = key.px;
     let now = now();
     let want = Some(key.query.trim()).filter(|q| !q.is_empty()).map(|q| Wanted::read(q, now));
-    let d = Draw { t, kinds, th, focus: key.focus, aged: key.aged, now, want, scale, cv: Canvas { w, h, px: vec![th.back; w * h] }, hits: Vec::new(), labels: Vec::new() };
+    let d = Draw { t, kinds, th, focus: key.focus, aged: key.aged, now, want, scale, px: key.px, tiles: Vec::new(), hits: Vec::new(), labels: Vec::new() };
     let (mut up, mut inside) = (key.root, false);
     while up != t.root && !inside {
         up = t.nodes[up as usize].parent;
@@ -327,9 +347,10 @@ pub fn build(ctx: &egui::Context, t: &Tree, kinds: &[u8], th: Theme, key: Key, s
         wiz::prof("Karte: sortiert", start.elapsed());
     }
     d.node(key.root, Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32)), 0, inside);
-    let Draw { cv, hits, labels, .. } = d;
+    let Draw { tiles, hits, labels, .. } = d;
     wiz::prof(&format!("Karte: {} Flächen", hits.len()), start.elapsed());
-    let img = egui::ColorImage::new([w, h], cv.px);
+    let img = egui::ColorImage::new([w, h], paint(&tiles, [w, h], th.back));
+    wiz::prof("Karte: gemalt", start.elapsed());
     let tex = ctx.load_texture("karte", img, egui::TextureOptions::LINEAR);
     wiz::prof("Karte fertig", start.elapsed());
     Map { key, tex, hits, labels }
@@ -373,6 +394,38 @@ mod tests {
         assert_eq!(lit(&format!(">{} bytes", t.weight(most)), Focus::All, t.root), [t.name(most)]);
         let kind = d.kinds[t.nodes[s.id("ton.mp3") as usize].ext() as usize];
         assert_eq!(lit("gross", Focus::Kind(kind), t.root), ["ton.mp3"]);
+    }
+
+    #[test]
+    fn streifen_ergeben_dasselbe_bild() {
+        let (w, h, c) = (90usize, 200usize, Color32::from_rgb(200, 80, 60));
+        let at = |x: f32, y: f32, x1: f32, y1: f32| Rect::from_min_max(pos2(x, y), pos2(x1, y1));
+        let tiles: Vec<Tile> = [
+            (at(0.0, 0.0, 90.0, 200.0), false),
+            (at(5.0, 3.0, 80.0, 150.0), true),
+            (at(10.0, 14.0, 20.0, 17.9), true),
+            (at(30.0, 40.0, 35.0, 90.0), true),
+            (at(88.0, 199.0, 95.0, 300.0), true),
+            (at(50.0, 160.2, 50.1, 160.3), false),
+        ]
+        .into_iter()
+        .map(|(r, raised)| Tile::new(r, [w, h], c, raised))
+        .collect();
+        let mut whole = vec![Color32::BLACK; w * h];
+        tiles.iter().for_each(|t| t.paint(&mut whole, w, 0));
+        assert!(paint(&tiles, [w, h], Color32::BLACK) == whole);
+        for rows in [1, 7, 16, 199] {
+            let mut px = vec![Color32::BLACK; w * h];
+            px.chunks_mut(w * rows).enumerate().for_each(|(i, px)| tiles.iter().for_each(|t| t.paint(px, w, i * rows)));
+            assert!(px == whole, "{rows}");
+        }
+        // Kanten: oben und links hell, unten und rechts dunkel
+        let px = |x: usize, y: usize| whole[y * w + x];
+        let (hi, lo) = (mix(c, Color32::WHITE, 0.34), mix(c, Color32::BLACK, 0.40));
+        assert_eq!([px(5, 3), px(78, 3), px(5, 148)], [hi; 3]);
+        assert_eq!([px(79, 3), px(79, 149), px(5, 149)], [lo; 3]);
+        assert_eq!((px(89, 199), px(50, 160)), (c, c)); // zu schmal für Kanten, aber da
+        assert_eq!(paint(&[], [0, 0], c), []);
     }
 
     #[test]

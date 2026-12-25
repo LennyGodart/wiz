@@ -814,7 +814,9 @@ impl App {
         self.open.insert(t.root);
         self.ask = None;
         self.anim = None;
-        self.input = d.path.clone();
+        if !quiet {
+            self.input = d.path.clone(); // sonst wäre weg, was jemand gerade tippt
+        }
         if let Some(new) = &d.drive {
             if let Some(x) = self.drives.iter_mut().find(|x| x.root == new.root) {
                 *x = new.clone();
@@ -3047,6 +3049,7 @@ mod tests {
         look(&mut s, true);
         assert!(s.app.quiet.is_none(), "war gar nicht weg");
         s.app.pick(Some(stay));
+        s.app.input = "D:\\halb getippt".into();
         std::fs::remove_file(s.dir.join("gross/weg.zip")).unwrap();
         look(&mut s, false);
         look(&mut s, true);
@@ -3057,7 +3060,8 @@ mod tests {
         wait(&mut s);
         let t = &s.app.data.as_ref().unwrap().tree;
         assert!(!t.exists(gone) && t.exists(stay) && s.app.version == version + 1);
-        assert_eq!((s.app.sel, secs(&s)), (Some(stay), took));
+        assert_eq!((s.app.sel, secs(&s), s.app.input.as_str()), (Some(stay), took, "D:\\halb getippt"));
+        s.app.input = s.app.data.as_ref().unwrap().path.clone();
         let before = s.app.before;
         assert!(before.is_some());
         // Kleinkram ändert die Anzeige „weniger als vorher“ nicht
