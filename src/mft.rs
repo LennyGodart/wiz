@@ -5,7 +5,7 @@
 //! Änderungsjournal, was Windows noch nicht auf die Platte geschrieben hat (`live`).
 use crate::disk::{Buf, Device, Event, Lane};
 use crate::live::{self, Live};
-use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
+use crate::names::{Arena, ExtCache, ExtTable, NameWriter, Seen};
 use crate::nodes::Nodes;
 use crate::ntfs::{self, u32le, u64le, Geometry};
 use crate::tree::{Node, Ptr, Tree, DIR};
@@ -246,13 +246,13 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
 
     let mut nodes = Nodes::empty(lay.records);
     let out = Ptr(nodes.as_mut_ptr());
-    let next = AtomicUsize::new(0);
+    let (next, twins) = (AtomicUsize::new(0), Seen::default());
     let rests = Mutex::new(Vec::<Rest>::new());
     let known = Mutex::new(Vec::<(u32, Vec<u32>)>::new()); // Ordner je Auftrag
     let fail = Mutex::new(None::<String>);
     let work = || -> Result<(), String> {
         let mut lane = Lane::new(&v.dev, depth, chunk as usize)?;
-        let (mut w, mut ec) = (NameWriter::new(arena), ExtCache::new(table, arena));
+        let (mut w, mut ec) = (NameWriter::new(arena).sharing(&twins), ExtCache::new(table, arena));
         let (mut rest, mut seen) = (Vec::new(), Vec::new());
         loop {
             while lane.has_room() {

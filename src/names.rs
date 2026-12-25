@@ -1,6 +1,6 @@
 //! Speicher für Millionen Dateinamen und die Tabelle der Endungen.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
 /// Adressraum reservieren und erst bei Bedarf mit Speicher füllen.
@@ -48,7 +48,8 @@ unsafe impl Send for Arena {}
 unsafe impl Sync for Arena {}
 
 const CAP: usize = 0xFFF0_0000;
-const BLOCK: usize = 1 << 20;
+/// Klein, denn am Ende bleibt von jedem Thread ein angefangener Block übrig.
+const BLOCK: usize = 128 << 10;
 
 impl Default for Arena {
     fn default() -> Self {
@@ -87,17 +88,22 @@ impl Arena {
 
     /// Name an einer Position; unsinnige Positionen liefern einen Platzhalter statt eines Absturzes.
     pub fn get(&self, at: u32) -> &str {
+        self.raw(at).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("?")
+    }
+
+    #[inline]
+    fn raw(&self, at: u32) -> Option<&[u8]> {
         // nur genau diesen Namen anfassen: nebenan darf ein anderer Thread gerade schreiben
         let (at, end) = (at as usize, self.next.load(Relaxed));
         if at + 2 > end {
-            return "?";
+            return None;
         }
         let h = unsafe { std::slice::from_raw_parts(self.base.add(at), 2) };
         let len = u16::from_le_bytes([h[0], h[1]]) as usize;
         if at + 2 + len > end {
-            return "?";
+            return None;
         }
-        std::str::from_utf8(unsafe { std::slice::from_raw_parts(self.base.add(at + 2), len) }).unwrap_or("?")
+        Some(unsafe { std::slice::from_raw_parts(self.base.add(at + 2), len) })
     }
 }
 
@@ -115,9 +121,37 @@ pub struct Stored {
     pub ext_len: usize,
 }
 
+/// Wo ein Name schon steht. Zwei von drei Dateien heißen wie eine andere (`index.js`, `package.json`),
+/// die brauchen keinen eigenen Platz. Was nicht in die Tabelle passt, steht eben doppelt da.
+/// Eine Tabelle gilt für genau eine Arena.
+pub struct Seen(Box<[AtomicU32]>);
+
+impl Default for Seen {
+    fn default() -> Self {
+        Seen((0..1 << 18).map(|_| AtomicU32::new(0)).collect())
+    }
+}
+
+impl Seen {
+    #[inline]
+    fn slot(&self, name: &[u8]) -> &AtomicU32 {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut h = name.len() as u64;
+        let mut add = |w: u64| {
+            h = (h ^ w).wrapping_mul(K);
+            h ^= h >> 32;
+        };
+        let mut words = name.chunks_exact(8);
+        words.by_ref().for_each(|w| add(u64::from_le_bytes(w.try_into().unwrap())));
+        add(words.remainder().iter().fold(0, |x, &b| x << 8 | b as u64));
+        &self.0[h as usize & (self.0.len() - 1)]
+    }
+}
+
 /// Schreibkopf eines Threads in der Arena.
 pub struct NameWriter<'a> {
     arena: &'a Arena,
+    seen: Option<&'a Seen>,
     pos: usize,
     end: usize,
 }
@@ -126,12 +160,17 @@ impl<'a> NameWriter<'a> {
     const ROOM: usize = 800; // 255 UTF-16-Zeichen sind höchstens 765 Byte
 
     pub fn new(arena: &'a Arena) -> Self {
-        NameWriter { arena, pos: 0, end: 0 }
+        NameWriter { arena, seen: None, pos: 0, end: 0 }
+    }
+
+    /// Gleiche Namen nur einmal ablegen.
+    pub fn sharing(self, seen: &'a Seen) -> Self {
+        NameWriter { seen: Some(seen), ..self }
     }
 
     /// An einer Stelle weiterschreiben, die vorher `position` geliefert hat.
     pub fn resume(arena: &'a Arena, pos: usize, end: usize) -> Self {
-        NameWriter { arena, pos, end }
+        NameWriter { arena, seen: None, pos, end }
     }
     pub fn position(&self) -> (usize, usize) {
         (self.pos, self.end)
@@ -152,6 +191,14 @@ impl<'a> NameWriter<'a> {
         room[..2].copy_from_slice(&(len as u16).to_le_bytes());
         let (ext, ext_len) = ext_hash(&room[2..2 + len]);
         let at = self.pos as u32;
+        if let Some(slot) = self.seen.map(|s| s.slot(&room[2..2 + len])) {
+            // Acquire und Release: Was hier steht, hat der andere Thread vorher fertig geschrieben
+            let old = slot.load(Acquire);
+            if old != 0 && self.arena.raw(old) == Some(&room[2..2 + len]) {
+                return Stored { at: old, ext, ext_len };
+            }
+            slot.store(at, Release);
+        }
         self.pos += 2 + len;
         Stored { at, ext, ext_len }
     }
@@ -281,13 +328,8 @@ impl<'a> ExtCache<'a> {
         let mut g = self.table.inner.lock().unwrap();
         let (map, names) = &mut *g;
         *map.entry(s.ext).or_insert_with(|| {
-            // die eigenen, gerade geschriebenen Bytes; `get` würde auch fremde Blöcke umfassen
-            let end = unsafe {
-                let l = self.arena.slice_mut(s.at as usize, 2);
-                s.at as usize + 2 + u16::from_le_bytes([l[0], l[1]]) as usize
-            };
-            let t = unsafe { self.arena.slice_mut(end - s.ext_len, s.ext_len) };
-            names.push(String::from_utf8_lossy(t).to_ascii_lowercase());
+            let name = self.arena.raw(s.at).unwrap_or_default();
+            names.push(String::from_utf8_lossy(&name[name.len() - s.ext_len.min(name.len())..]).to_ascii_lowercase());
             names.len() as u32 - 1
         })
     }
@@ -314,6 +356,34 @@ mod tests {
         // aus gespeicherten Namen wieder aufgebaut: gleiche Nummern
         let t2 = ExtTable::from_names(t.names());
         assert_eq!(ExtCache::new(&t2, &a).id(w.push_str("neu.PDF")), 2);
+    }
+
+    /// Viele Threads legen dieselben Namen ab: Jeder liest danach seinen, und das meiste steht nur einmal da.
+    #[test]
+    fn gleiche_namen_teilen_sich_den_platz() {
+        let (a, seen) = (Arena::new(), Seen::default());
+        let name = |i: usize| match i % 4 {
+            0 => "index.js".to_string(),
+            1 => format!("Datei {}.txt", i % 300),
+            2 => format!("größer {} 🎁.Pdf", i % 7),
+            _ => format!("{:08x}", i.wrapping_mul(0x9E37_79B9)),
+        };
+        let stored: Vec<Vec<(usize, u32)>> = std::thread::scope(|s| {
+            let work = |t: usize| {
+                let (a, seen) = (&a, &seen);
+                move || {
+                    let mut w = NameWriter::new(a).sharing(seen);
+                    (0..20_000).map(|i| (i + t * 7, w.push_str(&name(i + t * 7)).at)).collect()
+                }
+            };
+            let all: Vec<_> = (0..8).map(|t| s.spawn(work(t))).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(stored.iter().flatten().all(|&(i, at)| a.get(at) == name(i)));
+        let mut places: Vec<u32> = stored.iter().flatten().filter(|x| x.0 % 4 != 3).map(|x| x.1).collect();
+        places.sort();
+        places.dedup();
+        assert!(places.len() < 3000, "{} Plätze für 232 Namen", places.len());
     }
 
     #[test]

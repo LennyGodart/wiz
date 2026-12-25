@@ -1,5 +1,5 @@
 //! Ordner für Ordner lesen: ohne Adminrechte, für einzelne Ordner, Netzlaufwerke, exFAT.
-use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
+use crate::names::{Arena, ExtCache, ExtTable, NameWriter, Seen};
 use crate::nodes::Store;
 use crate::tree::{Node, Tree, DIR};
 use crate::sys::{self, Edge};
@@ -30,6 +30,7 @@ pub(crate) struct Shared<'a> {
     prog: &'a Progress,
     arena: &'a Arena,
     table: &'a ExtTable,
+    seen: Seen,
     pub store: Store,
     /// (Kennung, Platz) der gelesenen Unterordner, wenn verlangt
     pub dirs: Option<Mutex<Vec<(u64, u32)>>>,
@@ -43,7 +44,7 @@ pub(crate) struct Shared<'a> {
 impl<'a> Shared<'a> {
     /// `ids`: Kennungen der Ordner mitlesen
     pub fn new(root: &Path, prog: &'a Progress, arena: &'a Arena, table: &'a ExtTable, ids: bool) -> Self {
-        Shared { prog, arena, table, store: Store::new(), dirs: ids.then(Mutex::default), errors: AtomicU64::new(0), twins: Mutex::default(), edges: sys::Edges::new(root) }
+        Shared { prog, arena, table, seen: Seen::default(), store: Store::new(), dirs: ids.then(Mutex::default), errors: AtomicU64::new(0), twins: Mutex::default(), edges: sys::Edges::new(root) }
     }
 }
 
@@ -103,7 +104,8 @@ pub(crate) fn folder(path: &str, parent: u32, all: &Shared, known: Option<&dyn F
     }
     let key = arena.id;
     let spot = SPOT.get();
-    let mut w = if spot.0 == key { NameWriter::resume(arena, spot.1, spot.2) } else { NameWriter::new(arena) };
+    let w = if spot.0 == key { NameWriter::resume(arena, spot.1, spot.2) } else { NameWriter::new(arena) };
+    let mut w = w.sharing(&all.seen);
     let mut ec = ExtCache::small(table, arena);
     let mut dirs = Vec::new();
     let (block, room) = ITEMS.with_borrow_mut(|items| {

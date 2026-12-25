@@ -1,7 +1,7 @@
 //! Linux-Server ansehen, über ein Plugin für Shellport: das kennt die Server, meldet sich an, fragt
 //! um Erlaubnis und behält das Passwort für sich. Auf dem Server läuft nur `shellport/scan.sh`, das
 //! liest und nichts verändert; installiert wird dort nichts.
-use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
+use crate::names::{Arena, ExtCache, ExtTable, NameWriter, Seen};
 use crate::tree::{Node, Tree, DIR};
 use crate::Progress;
 use serde_json::{json, Value};
@@ -225,7 +225,8 @@ fn build(text: &str, root: &str) -> Option<Tree> {
     const GONE: u32 = u32::MAX;
     const ELSEWHERE: u32 = 0x400;
     let (arena, table) = (Arena::new(), ExtTable::default());
-    let (mut w, mut ec) = (NameWriter::new(&arena), ExtCache::new(&table, &arena));
+    let twins = Seen::default();
+    let (mut w, mut ec) = (NameWriter::new(&arena).sharing(&twins), ExtCache::new(&table, &arena));
     let mut nodes: Vec<Node> = Vec::new();
     // je Eintrag: Dateien und Ordner darin, erst nur die eigenen
     let mut counts: Vec<(u32, u32)> = Vec::new();
