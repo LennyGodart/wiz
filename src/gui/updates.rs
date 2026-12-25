@@ -342,9 +342,20 @@ mod tests {
         format!("file:///{}", p.display().to_string().replace('\\', "/").trim_start_matches('/'))
     }
 
-    /// Ein Installer mit falscher Unterschrift wird nicht genommen, der Grund steht im Fenster.
+    fn wait(u: &mut Updater, ctx: &egui::Context) {
+        for _ in 0..3000 {
+            u.poll(ctx);
+            if !matches!(u.state, Some(State::Loading { .. })) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Ein Installer mit falscher Unterschrift wird nicht genommen, der Grund steht im Fenster. Abbrechen führt zurück
+    /// zum Angebot. Beides in einem Test, weil es denselben Ordner benutzt.
     #[test]
-    fn falsche_unterschrift_wird_abgelehnt() {
+    fn falsch_unterschrieben_oder_abgebrochen() {
         let dir = std::env::temp_dir().join(format!("wiz-upd-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (msi, sig) = (dir.join("a.msi"), dir.join("a.msi.sig"));
@@ -353,19 +364,23 @@ mod tests {
         let r = Release { version: "9.9.9".into(), notes: String::new(), msi: Some((url(&msi), 20)), sig: Some(url(&sig)) };
         let (ctx, mut u) = (egui::Context::default(), Updater::idle());
         u.load(&ctx, r);
-        for _ in 0..3000 {
-            u.poll(&ctx);
-            if !matches!(u.state, Some(State::Loading { .. })) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait(&mut u, &ctx);
         match &u.state {
             Some(State::Failed(_, why)) => assert!(why.contains("Unterschrift"), "{why}"),
             _ => panic!("muss abgelehnt werden"),
         }
         assert!(!folder().exists(), "der falsche Installer liegt noch da");
         let _ = std::fs::remove_dir_all(&dir);
+
+        // ein Server, der nie antwortet
+        let quiet = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow = format!("http://{}/a", quiet.local_addr().unwrap());
+        u.load(&ctx, Release { version: "9.9.9".into(), notes: String::new(), msi: Some((slow.clone(), 20)), sig: Some(slow) });
+        let _held = quiet.accept().unwrap();
+        let Some(State::Loading { stop, .. }) = &u.state else { panic!("lädt nicht") };
+        stop.store(true, Relaxed);
+        wait(&mut u, &ctx);
+        assert!(has_offer(&u) && !folder().exists());
     }
 
     #[test]
