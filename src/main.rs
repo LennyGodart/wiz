@@ -48,7 +48,7 @@ fn tidy(path: &str, most: usize) -> Result<String, String> {
         }
     }
     if groups.len() > 1 {
-        let _ = writeln!(out, "{:>10}  zusammen", human(groups.iter().map(|g| g.sum).sum()));
+        let _ = writeln!(out, "{:>10}  davon kann meistens weg", human(wiz::clean::total(&groups)));
     }
     let games = wiz::games::list(&t, t.root, wiz::games::LEAST, most);
     if !games.is_empty() {

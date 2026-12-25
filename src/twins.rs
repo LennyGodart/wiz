@@ -178,7 +178,7 @@ impl Search {
     /// Alles unter `below`. Programme und Windows bleiben außen vor, dort sind Kopien Absicht.
     pub fn new(t: &Tree, below: u32, now: u32) -> Self {
         // was sich schon als Ganzes aufräumen lässt, muss hier nicht noch einmal auftauchen
-        let junk: HashSet<u32> = clean::find(t, now).into_iter().flat_map(|g| g.ids).filter(|&i| t.is_dir(i)).collect();
+        let junk: HashSet<u32> = clean::find(t, now).into_iter().filter(|g| g.how != clean::How::Pick).flat_map(|g| g.ids).filter(|&i| t.is_dir(i)).collect();
         let mut all: Vec<(u64, u32)> = t
             .nodes
             .par_iter()

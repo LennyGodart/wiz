@@ -354,7 +354,7 @@ impl Tidy {
     /// Ankreuzen, was zu dieser Zeile gehört. Von gleichen Dateien bleibt immer eine frei.
     fn mark(&mut self, l: Line, on: bool) {
         let ids: Vec<u32> = match l {
-            Line::Group(g) => self.groups.as_ref().map_or(vec![], |all| all[g].ids.clone()),
+            Line::Group(g) => self.groups.as_ref().map_or(vec![], |all| if all[g].how == How::Pick { vec![] } else { all[g].ids.clone() }),
             Line::Item(_, id) | Line::Copy(id, _) => vec![id],
             // nicht alle auf einmal: Kopien in Projekten und Spielen sind oft Absicht. Und in welchem Ordner
             // sie bleiben sollen, weiß nur, wer ankreuzt
@@ -479,7 +479,7 @@ impl App {
         match l {
             Line::Group(i) => {
                 let g = &y.groups.as_ref().unwrap()[i];
-                let tick = (g.how != How::Windows).then(|| y.state(g.ids.iter().copied(), 0));
+                let tick = (!matches!(g.how, How::Windows | How::Pick)).then(|| y.state(g.ids.iter().copied(), 0));
                 View { key: key.with(g.name), level: 0.0, name: g.name.into(), below: g.hint.into(), size: Some(g.sum), side: entries(g.ids.len()), tick, fold: Some(Fold::Group(g.name)), id: None }
             }
             Line::Item(g, id) => {
@@ -586,7 +586,7 @@ impl App {
         if let Some(d) = self.data.clone() {
             self.tidy.taste(d, ui.ctx());
         }
-        let sum: u64 = self.tidy.groups.iter().flatten().filter(|g| g.how != How::Windows).map(|g| g.sum).sum();
+        let sum = clean::total(self.tidy.groups.iter().flatten());
         let head = Rect::from_min_size(all.min, vec2(all.width(), 22.0));
         ui.painter().rect_filled(head, 0, th.raised);
         ui.painter().rect_filled(Rect::from_min_max(pos2(head.min.x, head.max.y - 1.0), head.max), 0, th.edge);

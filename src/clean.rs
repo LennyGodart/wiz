@@ -15,6 +15,8 @@ pub enum How {
     Empty,
     /// geschützt, das kann nur die Speicherbereinigung von Windows
     Windows,
+    /// wie jede andere Datei, aber nur einzeln: Darunter ist auch Eigenes
+    Pick,
 }
 
 pub struct Group {
@@ -156,7 +158,7 @@ const PLACES: &[Places] = &[
         how: How::Delete,
         age: 30,
         ext: &["exe", "msi", "msix", "msixbundle", "appx"],
-        at: &["Users/*/Downloads/*"],
+        at: &["Users/*/Downloads/*", "Downloads/*"],
     },
     Places {
         name: "Ausgepackte Grafiktreiber",
@@ -310,6 +312,16 @@ const PROJECTS: [(&str, &str); 3] = [
     ("Zwischenspeicher von Steam", "Steam lädt ihn von selbst wieder herunter"),
 ];
 
+/// Kommt zuletzt: Was schon in einer anderen Gruppe steht, fehlt hier.
+const OLD: Places = Places {
+    name: "Alte Downloads",
+    hint: "Seit einem Monat nicht verändert. Einzeln durchsehen, hier liegt auch Eigenes",
+    how: How::Pick,
+    age: 30,
+    ext: &[],
+    at: if cfg!(windows) { &["Users/*/Downloads/*", "Downloads/*"] } else { &["home/*/Downloads/*", "root/Downloads/*"] },
+};
+
 /// Liegt darin etwas mit einem Datum in der Zukunft? Wie alt es wirklich ist, weiß dann niemand.
 fn ahead(t: &Tree, i: u32, now: u32) -> bool {
     let mut open = vec![i];
@@ -329,9 +341,9 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
     }
     let mut groups: Vec<Group> = Vec::new();
     let mut taken: HashSet<u32> = HashSet::new();
+    // in einem Ordner, der nicht ganz gelesen ist, kann auch etwas von heute liegen
+    let old = |p: &Places, i: u32| p.age == 0 || !t.partly(i) && t.mtime(i) > 0 && t.mtime(i) < now.saturating_sub(p.age * DAY) && !ahead(t, i, now);
     for p in PLACES {
-        // in einem Ordner, der nicht ganz gelesen ist, kann auch etwas von heute liegen
-        let old = |i: &u32| p.age == 0 || !t.partly(*i) && t.mtime(*i) > 0 && t.mtime(*i) < now.saturating_sub(p.age * DAY) && !ahead(t, *i, now);
         // Nur der eigene Papierkorb. Unter Windows sind `$I…` darin bloß die Notizen zu `$R…`
         let bin = p.name == BIN.0;
         let own = |i: &u32| std::env::var_os("HOME").is_some_and(|h| std::path::Path::new(&t.label(*i)).starts_with(h));
@@ -339,7 +351,7 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
         let login = |i: &u32| cfg!(not(windows)) && p.name == CACHE.0 && t.name(*i) == "huggingface";
         let mine = |i: &u32| !bin || if cfg!(windows) { t.name(t.nodes[*i as usize].parent) == sys::sid() && t.name(*i).starts_with("$R") } else { own(i) };
         let kind = |i: &u32| p.ext.is_empty() || !t.is_dir(*i) && p.ext.iter().any(|e| t.exts.get(t.nodes[*i as usize].ext() as usize).is_some_and(|x| x.name == *e));
-        let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(i) && kind(i) && mine(i) && !login(i) && taken.insert(*i)).collect();
+        let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(p, *i) && kind(i) && mine(i) && !login(i) && taken.insert(*i)).collect();
         groups.push(Group { name: p.name, hint: p.hint, how: p.how, ids, sum: 0 });
     }
     const BROWSER: usize = PROJECTS.len();
@@ -367,9 +379,17 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
         g.ids.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
         g.sum = g.ids.iter().map(|&i| t.alloc(i)).sum();
     }
+    let mut ids: Vec<u32> = OLD.at.iter().flat_map(|at| locate(t, at)).filter(|&i| t.alloc(i) >= LEAST && old(&OLD, i) && !taken.contains(&i)).collect();
+    ids.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
+    groups.push(Group { name: OLD.name, hint: OLD.hint, how: OLD.how, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids });
     groups.retain(|g| g.sum >= LEAST);
-    groups.sort_by_key(|g| std::cmp::Reverse(g.sum));
+    groups.sort_by_key(|g| (g.how == How::Pick, std::cmp::Reverse(g.sum)));
     groups
+}
+
+/// Was zusammen meistens weg kann.
+pub fn total<'a>(groups: impl IntoIterator<Item = &'a Group>) -> u64 {
+    groups.into_iter().filter(|g| !matches!(g.how, How::Windows | How::Pick)).map(|g| g.sum).sum()
 }
 
 /// Die kleine Datei, in der Windows zu einem Stück im Papierkorb den alten Ort vermerkt.
@@ -507,7 +527,7 @@ mod tests {
             (10, 1, "Downloads", 0, 0), (11, 10, "Setup.EXE", 5 << 20, stale), (12, 10, "Foto.jpg", 5 << 20, stale), (13, 10, "neu.msi", 5 << 20, fresh),
         ];
         let names = |t: &Tree| find(t, NOW).iter().map(|g| (g.name, g.ids.iter().map(|&i| t.name(i).to_owned()).collect::<Vec<_>>())).collect::<Vec<_>>();
-        let want = [("Temporäre Dateien", vec!["alt.tmp".to_owned()]), ("Alte Installationsdateien", vec!["Setup.EXE".to_owned()])];
+        let want = [("Temporäre Dateien", vec!["alt.tmp".to_owned()]), ("Alte Installationsdateien", vec!["Setup.EXE".to_owned()]), (OLD.name, vec!["Foto.jpg".to_owned()])];
         let mut list = vec![(1, 1, "x", 0, 0)];
         list.extend(home);
         assert_eq!(names(&build(r"C:\Users\ich", &list)), want);
@@ -547,7 +567,15 @@ mod tests {
         ]);
         let web = names(&build(r"C:\Users\ich", &web));
         assert_eq!(web.iter().find(|g| g.0 == CACHE.0).unwrap().1, ["Cache", "Code Cache"]);
-        assert_eq!(web.len(), 3);
+        assert_eq!(web.len(), 4);
+        // Alte Downloads: zuletzt, auch wenn sie die größten sind, und was darin noch in anderen Gruppen steht, bleibt dort
+        let mut big = list.clone();
+        big.extend([(14, 10, "Video", 0, 0), (15, 14, "a.mp4", 90 << 20, stale), (16, 10, "Projekt", 0, 0), (17, 16, "package.json", 1, stale), (18, 16, "yarn.lock", 1, stale), (19, 16, "node_modules", 0, 0), (20, 19, "x", 4 << 20, stale), (21, 10, "frisch", 0, 0), (22, 21, "y", 5 << 20, fresh)]);
+        let big = build(r"C:\Users\ich", &big);
+        let got = names(&big);
+        assert_eq!(got.last().unwrap(), &(OLD.name, vec!["Video".to_owned(), "Foto.jpg".to_owned(), "Projekt".to_owned()]));
+        assert!(got.contains(&("Bibliotheken in Projekten", vec!["node_modules".to_owned()])));
+        assert_eq!(total(&find(&big, NOW)), (9 + 5 + 4) << 20);
         // ganzes Laufwerk: derselbe Fund, eine Ebene über den Benutzern
         let mut all = vec![(1, 1, "C:", 0, 0), (40, 1, "Users", 0, 0), (41, 40, "ich", 0, 0)];
         all.extend(home.map(|(i, p, n, s, m)| (i, if p == 1 { 41 } else { p }, n, s, m)));
