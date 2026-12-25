@@ -107,7 +107,9 @@ fn seek(path: &str, text: &str, most: usize) -> Result<String, String> {
             continue;
         }
         want.dirs = dirs;
+        let start = std::time::Instant::now();
         let found = wiz::search::find(&t, t.root, &want, most);
+        wiz::prof("Gesucht", start.elapsed());
         // eine Null nur, wenn es gar nichts gibt
         if found.count == 0 && (dirs || !out.is_empty()) {
             continue;

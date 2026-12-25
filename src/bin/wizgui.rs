@@ -3553,7 +3553,7 @@ mod tests {
             K::F5, K::Delete, K::Enter, K::Enter, K::Escape, K::Backspace, K::ArrowUp, K::ArrowDown, K::ArrowLeft, K::ArrowRight, K::Home, K::End, K::PageDown, K::PageUp, K::Tab, K::F1, K::Space,
             K::A, K::F, K::Num1, K::Num2, K::Num3, K::Num4,
         ];
-        const WORDS: [&str; 14] = ["*.mp4", ">1 MB", "a", "!", "\"", "<", ">", "|", " ", "ß", "*", "7 Tage", "!gross", "\\"];
+        const WORDS: [&str; 17] = ["/", "C:", "gross\\", "*.mp4", ">1 MB", "a", "!", "\"", "<", ">", "|", " ", "ß", "*", "7 Tage", "!gross", "\\"];
         const NAMES: [&str; 10] = ["film.mp4", "Übung", "a", "a.txt", "node_modules", "package.json", "package-lock.json", "Cache", "x y.zip", "日本.iso"];
         let mut size = vec2(1440.0, 900.0);
         // Scans, gelöscht, Rückfragen, Aufräumen, in Ordner hinein, Filter, Suche, von selbst aktuell, gepackt

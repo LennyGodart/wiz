@@ -423,6 +423,9 @@ mod tests {
         assert!(files("wiz-finden*\\film").is_empty() && files("a\\film") == ["film.mkv"]);
         assert!(files("film.mkv\\").is_empty() && files("cache\\film").is_empty() && files("b\\cache\\cache\\").is_empty());
         assert!(!Wanted::read("cache\\", 0).dirs && Wanted::read("a\\cache", 0).dirs);
+        for i in (0..t.nodes.len() as u32).filter(|&i| i != t.root && t.exists(i)) {
+            assert!(Wanted::read(&t.label(i), 0).fits(&t, i), "{} findet sich selbst", t.label(i));
+        }
         // ein ganzer Pfad, wie ihn der Explorer kopiert
         let p = |below: &str| top.join(below).display().to_string();
         let hits = |text: &str| look(t.root, &Wanted::read(text, 0), 9).0;
