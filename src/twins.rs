@@ -187,14 +187,15 @@ impl Search {
             .map(|(i, n)| (n.size, i as u32))
             .collect();
         all.par_sort_unstable();
-        let one = |i: u32| One { id: i, mtime: t.mtime(i), path: t.label(i) };
+        // `x.` hält Windows beim Lesen für `x`, dann vergliche wiz eine Datei mit sich selbst
+        let one = |i: u32| Some(One { id: i, mtime: t.mtime(i), path: t.label(i) }).filter(|o| !sys::odd(&o.path));
         let mine = |i: u32| !clean::foreign(t, i, &junk) && t.is_under(i, below);
         let packed: Vec<usize> = (0..).zip(&t.exts).filter(|x| matches!(&*x.1.name, "zip" | "rar")).map(|x| x.0).collect();
-        let mut archives: Vec<(u64, One)> = all.iter().filter(|x| packed.contains(&(t.nodes[x.1 as usize].ext() as usize)) && mine(x.1)).map(|x| (x.0, one(x.1))).collect();
+        let mut archives: Vec<(u64, One)> = all.iter().filter(|x| packed.contains(&(t.nodes[x.1 as usize].ext() as usize)) && mine(x.1)).filter_map(|x| Some((x.0, one(x.1)?))).collect();
         let several: Vec<&[(u64, u32)]> = all.chunk_by(|a, b| a.0 == b.0).filter(|g| g.len() > 1).collect();
         let mut groups: Vec<(u64, Vec<One>)> = several
             .into_par_iter()
-            .map(|g| (g[0].0, g.iter().filter(|x| mine(x.1)).map(|x| one(x.1)).collect::<Vec<_>>()))
+            .map(|g| (g[0].0, g.iter().filter(|x| mine(x.1)).filter_map(|x| one(x.1)).collect::<Vec<_>>()))
             .filter(|g| g.1.len() > 1)
             .collect();
         if t.is_remote() {
@@ -405,6 +406,27 @@ fn equal(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Ve
 mod tests {
     use super::*;
     use std::fs;
+
+    /// `x.` und `x` sind für Windows sonst dieselbe Datei: Dann verglichen wir eine mit sich selbst.
+    #[cfg(windows)]
+    #[test]
+    fn punkt_am_ende() {
+        let top = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/punkt-{}", std::process::id()));
+        let raw = |p: &str| std::path::PathBuf::from(format!(r"\\?\{}\{p}", top.display().to_string().replace('/', "\\")));
+        let _ = fs::remove_dir_all(raw(""));
+        for (dir, name, b) in [("", "x", 1u8), ("", "x.", 2), ("a", "y", 3), ("a.", "y", 4), ("", "gleich", 5), ("", "auch", 5)] {
+            fs::create_dir_all(raw(dir)).unwrap();
+            let p = raw(&format!("{dir}\\{name}").trim_start_matches('\\'));
+            fs::write(&p, vec![b; 1_200_000]).unwrap();
+            fs::File::options().write(true).open(&p).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)).unwrap();
+        }
+        let t = crate::scan(&top.display().to_string().replace('/', "\\"), &Progress::default()).unwrap();
+        let found = Search::new(&t, t.root, 0).run(&Progress::default()).unwrap();
+        let mut got: Vec<Vec<&str>> = found.sets.iter().map(|s| s.files.iter().map(|f| t.name(f.id)).collect()).collect();
+        got.iter_mut().for_each(|g| g.sort());
+        assert_eq!(got, [["auch", "gleich"]]);
+        fs::remove_dir_all(raw("")).unwrap();
+    }
 
     /// Zwei Fassungen desselben Ordners stehen einmal da, nicht einmal je Datei.
     #[test]

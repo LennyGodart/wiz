@@ -728,6 +728,10 @@ impl Tree {
             }
         }
         let half = self.partly(id);
+        #[cfg(windows)]
+        if let Some(t) = &mut self.trail {
+            t.gone(&all);
+        }
         for i in all {
             self.missing -= self.unread(i) as u64;
             self.nodes[i as usize] = Node::default();

@@ -215,7 +215,8 @@ fn zip(mut file: impl Read + Seek, size: u64) -> Option<Vec<Entry>> {
         }
         all.push(Entry::new(&name, size, crc)?);
     }
-    Some(all)
+    // Bleibt etwas übrig, war die Anzahl falsch. In alten ZIPs läuft sie bei 65.536 über
+    (i == dir.len()).then_some(all)
 }
 
 /// RAR ab Version 5: Vor jeder Datei steht ein Kopf mit Name, Größe und Prüfsumme, dahinter die gepackten Daten.
@@ -485,6 +486,16 @@ mod tests {
         // in der Liste bleibt nur, was es im neuen Baum noch gibt
         assert!(fresh.iter().all(|z| z.here(&t)) && !all.iter().any(|z| z.top.contains("mac") && z.here(&t)));
         fs::remove_dir_all(&top).unwrap();
+    }
+
+    /// Bei über 65.535 Dateien läuft die Anzahl in alten ZIPs über und nennt nur noch den Rest.
+    #[test]
+    fn mehr_darin_als_gezaehlt() {
+        let mut b = pack(&[("a", b"1"), ("b", b"2")], 0x800, false);
+        assert_eq!(names(b.clone()).map(|n| n.len()), Some(2));
+        let end = b.len() - 3 - 22; // dahinter der Kommentar
+        (b[end + 8], b[end + 10]) = (1, 1);
+        assert_eq!(names(b), None);
     }
 
     #[test]

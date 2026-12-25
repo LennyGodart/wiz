@@ -477,6 +477,7 @@ struct Deleting {
 struct Gone {
     paths: Vec<String>,
     since: SystemTime,
+    until: SystemTime,
     name: String,
 }
 
@@ -916,7 +917,7 @@ impl App {
             let b = self.bin.take().unwrap();
             match res {
                 Some(res) => {
-                    let gone = Gone { paths: b.wish.list.iter().map(|x| x.path.clone()).collect(), since: b.since, name: b.wish.name.clone() };
+                    let gone = Gone { paths: b.wish.list.iter().map(|x| x.path.clone()).collect(), since: b.since, until: SystemTime::now(), name: b.wish.name.clone() };
                     let done = b.job.done.load(Relaxed);
                     let undo = !b.wish.forever && res.gone > 0;
                     self.removed(b.wish, res, done);
@@ -1395,7 +1396,7 @@ impl App {
                     return;
                 }
                 let Some(g) = self.gone.pop() else { return self.say("In diesem Fenster kam noch nichts in den Papierkorb", false) };
-                self.put_back(ctx, g.name.clone(), g.paths[0].clone(), Some(g.clone()), move || remove::undo(&g.paths, g.since));
+                self.put_back(ctx, g.name.clone(), g.paths[0].clone(), Some(g.clone()), move || remove::undo(&g.paths, g.since, g.until));
             }
             Act::Restore(ids) => {
                 let Some(d) = self.data.clone().filter(|_| !self.moving()) else { return };
@@ -4241,7 +4242,7 @@ mod tests {
             std::fs::rename(s.dir.join(p), bin.join(format!("$R{id}"))).unwrap();
             std::fs::write(bin.join(format!("$I{id}")), note(&at(&s, p))).unwrap();
             let paths = vec![at(&s, p)];
-            s.app.gone.push(Gone { paths, since, name: id.into() });
+            s.app.gone.push(Gone { paths, since, until: SystemTime::now(), name: id.into() });
         }
         s.app.reload();
         s.settle();
@@ -4265,7 +4266,7 @@ mod tests {
         std::fs::write(bin.join("$RNEU.mp3"), "alt").unwrap();
         std::fs::write(bin.join("$INEU.mp3"), note(&at(&s, "gross/ton.mp3"))).unwrap();
         let paths = vec![at(&s, "gross/ton.mp3")];
-        s.app.gone.push(Gone { paths, since, name: "ton.mp3".into() });
+        s.app.gone.push(Gone { paths, since, until: SystemTime::now(), name: "ton.mp3".into() });
         for left in [1, 0] {
             s.app.reload();
             assert!(s.app.run.is_some());
@@ -4596,7 +4597,7 @@ mod tests {
         let there = |n: &str| s.dir.join(n).exists();
         assert!(there("a") != there("b") && !there("c") && !there("d") && there("e"));
         let gone: Vec<String> = ["a", "b", "c", "d"].into_iter().filter(|n| !there(n)).map(path).collect();
-        assert_eq!(remove::undo(&gone, since), (3, None));
+        assert_eq!(remove::undo(&gone, since, SystemTime::now()), (3, None));
     }
 
     /// Stick abgezogen oder NAS aus: Nichts ist gelöscht, auch wenn es niemand mehr findet.

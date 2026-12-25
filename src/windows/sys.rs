@@ -376,9 +376,18 @@ fn open_shared(path: &str, access: u32, share: u32, flags: u32) -> Option<Handle
     let h = unsafe { CreateFileW(long(path).as_ptr(), access, share, null(), 3, 0x0200_0000 | flags, 0) };
     (h != -1).then_some(Handle(h))
 }
-/// So darf der Pfad auch länger als 260 Zeichen sein.
+/// So darf der Pfad auch länger als 260 Zeichen sein, und Namen wie „nul“ sind nichts Besonderes.
+pub fn exact(path: &str) -> String {
+    if path.starts_with(r"\\?\") || path.starts_with(r"\\.\") {
+        path.to_owned()
+    } else if let Some(unc) = path.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{unc}")
+    } else {
+        format!(r"\\?\{path}")
+    }
+}
 fn long(path: &str) -> Vec<u16> {
-    wide(&if path.starts_with(r"\\") { path.to_owned() } else { format!(r"\\?\{path}") })
+    wide(&exact(path))
 }
 
 /// FILE_STANDARD_INFO: belegt, Größe, Anzahl Hardlinks.
@@ -625,6 +634,14 @@ pub fn list_dir(path: &str, ids: bool, mut f: impl FnMut(Entry)) -> (bool, u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lange_pfade_auch_im_netz() {
+        let is = |p: &str| String::from_utf16(&long(p)).unwrap();
+        for (p, want) in [(r"C:\a", "\\\\?\\C:\\a\0"), (r"\\server\frei\a", "\\\\?\\UNC\\server\\frei\\a\0"), (r"\\?\C:\a", "\\\\?\\C:\\a\0"), (r"\\.\C:", "\\\\.\\C:\0")] {
+            assert_eq!(is(p), want);
+        }
+    }
 
     #[test]
     fn ordner_wie_die_standardbibliothek() {

@@ -21,13 +21,7 @@ struct Run<'a> {
 
 /// Pfad ohne Längenbegrenzung und ohne Sonderbehandlung von Namen wie „nul“.
 fn raw(path: &str) -> PathBuf {
-    if path.starts_with(r"\\?\") {
-        path.into()
-    } else if let Some(unc) = path.strip_prefix(r"\\") {
-        format!(r"\\?\UNC\{unc}").into()
-    } else {
-        format!(r"\\?\{path}").into()
-    }
+    sys::exact(path).into()
 }
 
 fn plain(p: &Path) -> String {
@@ -309,7 +303,7 @@ mod tests {
         fs::write(d.join("voll.txt"), "bleibt").unwrap();
         fs::write(d.join("da.txt"), "nie weg gewesen").unwrap();
         let at = |p: &str| d.join(p).display().to_string();
-        let undo = |list: &[&str], since| super::super::undo(&list.iter().map(|p| at(p)).collect::<Vec<_>>(), since);
+        let undo = |list: &[&str], since| super::super::undo(&list.iter().map(|p| at(p)).collect::<Vec<_>>(), since, since + Duration::from_secs(5));
         // vor langer Zeit gelöscht: das meint niemand mit „rückgängig“
         assert_eq!(undo(&["ordner"], since + Duration::from_secs(60)), (0, Some("liegt nicht mehr im Papierkorb".into())));
         assert_eq!(undo(&["Mit\\Datei.txt", "ordner", "da.txt"], since), (2, None));
@@ -321,6 +315,15 @@ mod tests {
         assert!(n == 0 && why.is_some_and(|w| w.contains("schon etwas")));
         assert_eq!(fs::read_to_string(d.join("voll.txt")).unwrap(), "bleibt");
         assert!(bin.join("$RVoll.txt").exists() && bin.join("$IVoll.txt").exists() && bin.join("$RFremd.txt").exists());
+        // später im Explorer noch einmal eine Datei mit diesem Namen gelöscht: die ist nicht gemeint
+        let late = |id: &str, secs| fs::File::options().write(true).open(bin.join(id)).unwrap().set_modified(since + Duration::from_secs(secs)).unwrap();
+        for (id, secs) in [("Damals.txt", 1), ("Danach.txt", 60)] {
+            fs::write(bin.join(format!("$R{id}")), id).unwrap();
+            note(&bin.join(format!("$I{id}")), &d.join("zweimal.txt"));
+            late(&format!("$I{id}"), secs);
+        }
+        assert_eq!(undo(&["zweimal.txt"], since), (1, None));
+        assert_eq!(fs::read_to_string(d.join("zweimal.txt")).unwrap(), "Damals.txt");
         // aus dem Menü: genau dieses Stück
         assert_eq!(restore(&bin.join("$IAlt.txt"), &at("alt.txt")), Ok(()));
         assert_eq!(fs::read_to_string(d.join("alt.txt")).unwrap(), "alt");
@@ -414,10 +417,10 @@ mod tests {
             assert!(!Path::new(p).exists());
         }
         let t = std::time::Instant::now();
-        assert_eq!(super::super::undo(&paths, since), (3, None));
+        assert_eq!(super::super::undo(&paths, since, std::time::SystemTime::now()), (3, None));
         println!("zurückgeholt in {:?}", t.elapsed());
         assert_eq!(["Ordner mit ü/unter/a.txt", "datei ß.txt", "ohne"].map(|p| fs::read_to_string(d.join(p)).unwrap()), ["a", "b", "c"]);
-        assert!(super::super::undo(&paths[..1], since).1.is_none(), "nichts mehr zu tun");
+        assert!(super::super::undo(&paths[..1], since, std::time::SystemTime::now()).1.is_none(), "nichts mehr zu tun");
         // sehr langer Pfad
         let deep = format!(r"{}\{}", d.display(), vec!["lang".repeat(20); 4].join(r"\"));
         fs::create_dir_all(raw(&deep)).unwrap();
@@ -425,7 +428,7 @@ mod tests {
         fs::write(raw(&long), "tief").unwrap();
         assert_eq!(to_bin(&long, 4), Ok(()));
         assert!(!raw(&long).exists());
-        assert_eq!(super::super::undo(std::slice::from_ref(&long), since), (1, None));
+        assert_eq!(super::super::undo(std::slice::from_ref(&long), since, std::time::SystemTime::now()), (1, None));
         assert_eq!(fs::read_to_string(raw(&long)).unwrap(), "tief");
         fs::remove_dir_all(raw(&d.display().to_string())).unwrap();
     }
@@ -450,7 +453,7 @@ mod tests {
         assert_eq!((gone.iter().filter(|&&g| g).count(), lost, stopped), (30, 0, false));
         assert!(gone[..30].iter().all(|&g| g) && paths[..30].iter().all(|p| !Path::new(p).exists()));
         assert_eq!(fs::read_dir(&d).unwrap().count(), 3);
-        assert_eq!(super::super::undo(&paths[..30], since), (30, None));
+        assert_eq!(super::super::undo(&paths[..30], since, std::time::SystemTime::now()), (30, None));
         assert!(paths[..30].iter().all(|p| fs::read_to_string(p).unwrap() == "a"));
         drop(hold);
         assert_eq!(forever(&at("punkt."), &Job::default()), Ok(()));

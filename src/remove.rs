@@ -77,22 +77,23 @@ pub fn sweep(path: &str, inside: bool, note: Option<&str>, job: &Job) -> Result<
     note.map_or(Ok(()), |n| once(n, false, &Job::default()))
 }
 
-/// In diesem Papierkorb seit `since` dazugekommen: alter Ort und die Notiz dazu, je Ort die neueste.
-fn lately(bin: &Path, since: SystemTime) -> HashMap<String, PathBuf> {
+/// In diesem Papierkorb von `since` bis `until` dazugekommen: alter Ort und die Notiz dazu, je Ort die neueste.
+fn lately(bin: &Path, since: SystemTime, until: SystemTime) -> HashMap<String, PathBuf> {
     // manche Dateisysteme runden Zeiten auf zwei Sekunden
-    let since = since - Duration::from_secs(2);
-    let mut notes: Vec<_> = os::notes(bin).into_iter().filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok().filter(|&t| t >= since)?, p))).collect();
+    let round = Duration::from_secs(2);
+    let time = since - round..=until + round;
+    let mut notes: Vec<_> = os::notes(bin).into_iter().filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok().filter(|t| time.contains(t))?, p))).collect();
     notes.sort();
     notes.into_iter().filter_map(|(_, p)| Some((os::key(&p)?, p))).collect()
 }
 
-/// Rückgängig: `paths` lagen bis eben an ihrem Platz und kamen seit `since` in den Papierkorb. Liefert,
-/// wie viele zurück sind und was beim ersten anderen im Weg war.
-pub fn undo(paths: &[String], since: SystemTime) -> (usize, Option<String>) {
+/// Rückgängig: `paths` kamen von `since` bis `until` in den Papierkorb. Was später mit demselben Namen
+/// dazukam, ist etwas anderes. Liefert, wie viele zurück sind und was beim ersten anderen im Weg war.
+pub fn undo(paths: &[String], since: SystemTime, until: SystemTime) -> (usize, Option<String>) {
     let (mut seen, mut back, mut bad) = (HashMap::new(), 0, None);
     for p in paths {
         let res = os::bin_of(p).and_then(|(bin, key)| {
-            let notes = seen.entry(bin.clone()).or_insert_with(|| lately(&bin, since));
+            let notes = seen.entry(bin.clone()).or_insert_with(|| lately(&bin, since, until));
             match notes.remove(&key) {
                 Some(note) => restore(&note, p).map(|()| 1),
                 // kam gar nicht erst weg

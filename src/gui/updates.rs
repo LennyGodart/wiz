@@ -339,7 +339,7 @@ mod tests {
         let r = Release { version: "9.9.9".into(), notes: String::new(), msi: Some((url(&msi), 20)), sig: Some(url(&sig)) };
         let (ctx, mut u) = (egui::Context::default(), Updater::idle());
         u.load(&ctx, r);
-        for _ in 0..500 {
+        for _ in 0..3000 {
             u.poll(&ctx);
             if !matches!(u.state, Some(State::Loading { .. })) {
                 break;

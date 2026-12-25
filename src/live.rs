@@ -123,8 +123,8 @@ fn record<'b>(d: &Device, ev: &Event, id: u64, buf: &'b mut [u8]) -> Result<Opti
     Ok(Some(&buf[12..12 + l]))
 }
 
-/// Datei komplett neu zusammensetzen, samt Fortsetzungs-Einträgen.
-fn fetch(d: &Device, ev: &Event, v: &Volume, id: u32, w: &mut NameWriter, ec: &mut ExtCache) -> Result<Node, String> {
+/// Datei komplett neu zusammensetzen, samt Fortsetzungs-Einträgen. `was`: wo ihr Name bisher steht.
+fn fetch(d: &Device, ev: &Event, v: &Volume, (id, was): (u32, u32), w: &mut NameWriter, ec: &mut ExtCache) -> Result<Node, String> {
     let mut buf = vec![0u8; v.geo.record + 64];
     let Some(rec) = record(d, ev, id as u64, &mut buf)? else { return Ok(Node::default()) };
     let Some(p) = ntfs::parse(rec).filter(|p| p.base == 0) else { return Ok(Node::default()) };
@@ -158,6 +158,7 @@ fn fetch(d: &Device, ev: &Event, v: &Volume, id: u32, w: &mut NameWriter, ec: &m
         }
     }
     let Some((parent, st)) = name else { return Ok(Node::default()) };
+    let st = w.keep(st, was);
     Ok(Node {
         size: if p.is_dir { 0 } else { size.unwrap_or(0) },
         alloc: if id == crate::mft::BAD { 0 } else { alloc },
@@ -168,13 +169,13 @@ fn fetch(d: &Device, ev: &Event, v: &Volume, id: u32, w: &mut NameWriter, ec: &m
     })
 }
 
-fn fetch_all(d: &Device, v: &Volume, ids: &[u32], arena: &Arena, table: &ExtTable) -> Result<Vec<(u32, Node)>, String> {
+fn fetch_all(d: &Device, v: &Volume, ids: &[u32], old: &[Node], arena: &Arena, table: &ExtTable) -> Result<Vec<(u32, Node)>, String> {
     let step = ids.len().div_ceil(rayon::current_num_threads()).max(256);
     ids.par_chunks(step)
         .flat_map_iter(|c| {
             let (mut w, mut ec) = (NameWriter::new(arena), ExtCache::new(table, arena));
             let ev = Event::new().expect("Event");
-            c.iter().map(|&i| Ok((i, fetch(d, &ev, v, i, &mut w, &mut ec)?))).collect::<Vec<_>>()
+            c.iter().map(|&i| Ok((i, fetch(d, &ev, v, (i, old.get(i as usize).map_or(0, |n| n.name)), &mut w, &mut ec)?))).collect::<Vec<_>>()
         })
         .collect()
 }
@@ -248,11 +249,11 @@ impl Live {
         Ok(Live { dev, since: 0, mark: mark.clone() })
     }
 
-    /// Alles seit dem letzten Aufruf, frisch aus dem Speicher von Windows.
-    pub fn pull(&mut self, v: &Volume, arena: &Arena, table: &ExtTable) -> Result<Vec<(u32, Node)>, String> {
+    /// Alles seit dem letzten Aufruf, frisch aus dem Speicher von Windows. `old`: was schon bekannt ist.
+    pub fn pull(&mut self, v: &Volume, old: &[Node], arena: &Arena, table: &ExtTable) -> Result<Vec<(u32, Node)>, String> {
         let (list, next) = changes(&self.dev, self.mark.journal, self.mark.next)?;
         let ids = due(&list, self.since, &mut self.mark.open);
-        let ups = fetch_all(&self.dev, v, &ids, arena, table)?;
+        let ups = fetch_all(&self.dev, v, &ids, old, arena, table)?;
         (self.mark.next, self.since) = (next, 0);
         Ok(ups)
     }

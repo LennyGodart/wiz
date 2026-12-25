@@ -190,6 +190,18 @@ impl<'a> NameWriter<'a> {
         at
     }
 
+    /// Steht an `old` schon derselbe Name? Dann braucht `new`, eben erst abgelegt, keinen eigenen Platz.
+    pub fn keep(&mut self, new: Stored, old: u32) -> Stored {
+        let Some(name) = self.arena.raw(new.at).filter(|_| old != 0 && old != new.at) else { return new };
+        if self.arena.raw(old) != Some(name) {
+            return new;
+        }
+        if new.at as usize + 2 + name.len() == self.pos {
+            self.pos = new.at as usize;
+        }
+        Stored { at: old, ..new }
+    }
+
     #[inline]
     fn room(&mut self) -> &'a mut [u8] {
         if self.pos + Self::ROOM > self.end {
@@ -412,6 +424,29 @@ mod tests {
         places.sort();
         places.dedup();
         assert!(places.len() < 3000, "{} Plätze für 232 Namen", places.len());
+    }
+
+    /// Bei jedem F5 mit Adminrechten kommen viele Namen noch einmal, die sich nicht geändert haben.
+    #[test]
+    fn unveraenderte_namen_kosten_nichts() {
+        let a = Arena::new();
+        let utf = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let mut w = NameWriter::new(&a);
+        let old: Vec<u32> = ["a.txt", "Übung.mp4", "ordner"].map(|n| w.push_utf16(&utf(n)).at).into();
+        let pos = w.pos;
+        for _ in 0..1000 {
+            for (n, &at) in ["a.txt", "Übung.mp4", "ordner"].iter().zip(&old) {
+                let s = w.push_utf16(&utf(n));
+                assert_eq!(w.keep(s, at).at, at);
+            }
+        }
+        assert_eq!(w.pos, pos);
+        // umbenannt oder ganz neu: eigener Platz, der alte Name bleibt
+        for before in [old[0], 0] {
+            let s = w.push_utf16(&utf("b.txt"));
+            let s = w.keep(s, before);
+            assert!(a.get(s.at) == "b.txt" && a.get(old[0]) == "a.txt" && w.pos > s.at as usize);
+        }
     }
 
     #[test]

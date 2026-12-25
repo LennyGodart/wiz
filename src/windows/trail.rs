@@ -42,6 +42,8 @@ pub struct Trail {
     open: Option<HashMap<u64, u64>>,
     /// frei gewordene Knoten für das nächste Mal
     free: Vec<u32>,
+    /// In wiz selbst gelöscht: auch frei, stehen aber vielleicht noch in `dirs`
+    gone: Vec<u32>,
 }
 
 /// Eine Meldung: Datei, ihr Ordner, Position im Journal, ist die Datei danach geschlossen?
@@ -126,7 +128,7 @@ impl Trail {
             return None; // hinter einer Verknüpfung auf ein anderes Laufwerk
         }
         let [journal, _, next] = query(&open(&disk).ok()?).ok()?;
-        Some(Trail { disk, journal, next, top: id, again: vec![], shut: HashSet::new(), dirs: vec![(id, 0)], open: None, free: vec![] })
+        Some(Trail { disk, journal, next, top: id, again: vec![], shut: HashSet::new(), dirs: vec![(id, 0)], open: None, free: vec![], gone: vec![] })
     }
 
     /// Die übrigen gelesenen Ordner: (Kennung, Knoten), und welche davon sich nicht lesen ließen
@@ -136,6 +138,11 @@ impl Trail {
         dirs.par_sort_unstable();
         dirs.shrink_to_fit();
         self.dirs = dirs;
+    }
+
+    /// Diese Knoten gibt es nicht mehr.
+    pub fn gone(&mut self, ids: &[u32]) {
+        self.gone.extend(ids);
     }
 
     fn node(&self, id: u64) -> Option<u32> {
@@ -170,8 +177,6 @@ pub struct News {
     names: Arena,
     /// (Kennung, Platz in `items`) der neuen Ordner
     fresh: Vec<(u64, u32)>,
-    /// Knoten in `Trail::dirs`, die in wiz selbst gelöscht wurden
-    holes: Vec<u32>,
     /// neue Ordner, die sich nicht lesen ließen
     shut: Vec<u64>,
     /// gilt für ein Ergebnis mit diesem Stand
@@ -208,8 +213,6 @@ pub fn look(old: &Tree, prog: &Progress, t0: Instant) -> Result<News, String> {
     prog.go_on()?;
     prof("  Ordner gelesen", t0.elapsed());
 
-    // Zurückgeholt bekommt so ein Ordner eine neue Nummer, zu seiner Kennung darf es dann nur die geben
-    let holes = trail.dirs.par_iter().map(|d| d.1).filter(|&d| old.nodes[d as usize].name == 0).collect();
     let Shared { store, dirs, shut, dates, .. } = all;
     let (fresh, shut) = (dirs.unwrap().into_inner().unwrap(), shut.into_inner().unwrap());
     // Ein Ordner, der noch da ist und sich nicht mehr lesen lässt, bleibt stehen, wie er war. Ist etwas
@@ -233,12 +236,12 @@ pub fn look(old: &Tree, prog: &Progress, t0: Instant) -> Result<News, String> {
     dates.into_inner().unwrap().iter().for_each(|d| items[d.0 as usize].mtime = d.1);
     shut.iter().for_each(|s| items[s.1 as usize].tag |= LOCKED);
     let shut = shut.into_iter().map(|s| s.0).collect();
-    Ok(News { read, items, names, fresh, holes, shut, from: trail.next, next, open, t0 })
+    Ok(News { read, items, names, fresh, shut, from: trail.next, next, open, t0 })
 }
 
 /// Eintragen und Summen neu rechnen. Der Baum wird dabei selbst geändert: Eine Kopie bräuchte bei
 /// Millionen Dateien kurz das Doppelte an Speicher.
-pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, shut, from, next, open, t0 }: News) {
+pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, shut, from, next, open, t0 }: News) {
     let mut trail = t.trail.take().filter(|t| t.next == from).expect("Änderungen zu einem anderen Stand");
     let mut known = std::mem::take(&mut t.known);
     let had = known.len();
@@ -248,7 +251,9 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, shut,
     let mut free = std::mem::take(&mut trail.free);
     // ein Bit je Knoten: Ordner, die es nicht mehr gibt
     let mut lost = vec![0u64; nodes.len() / 64 + 1];
-    holes.iter().for_each(|&i| lost[i as usize / 64] |= 1 << (i % 64));
+    // Aus dem Papierkorb geholt bekommt so ein Ordner eine neue Nummer, zu seiner Kennung darf es dann nur die geben
+    let mine = std::mem::take(&mut trail.gone);
+    mine.iter().for_each(|&i| lost[i as usize / 64] |= 1 << (i % 64));
     let new: HashSet<u32> = fresh.iter().map(|f| f.1).collect();
     // Wohin jeder gelesene Eintrag kommt: noch offen, nirgendwohin, sonst sein Knoten
     const OFF: u32 = NONE - 1;
@@ -318,14 +323,17 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, shut,
     if lost.iter().any(|&l| l != 0) {
         trail.dirs.retain(|d| lost[d.1 as usize / 64] >> (d.1 % 64) & 1 == 0);
     }
+    free.extend(mine);
     // neu und gleich gesperrt: Vielleicht nur kurz, beim nächsten Mal noch einmal versuchen
     trail.again = shut.clone();
     trail.shut.extend(shut);
     // inzwischen gesperrt: Was von früher bekannt ist, bleibt stehen
     for (id, d) in missed {
-        if nodes[d as usize].name != 0 && d != root {
-            nodes[d as usize].tag |= LOCKED;
-            trail.shut.insert(id);
+        if nodes[d as usize].name != 0 {
+            if d != root {
+                nodes[d as usize].tag |= LOCKED;
+                trail.shut.insert(id);
+            }
             trail.again.push(id);
         }
     }
@@ -422,6 +430,53 @@ mod tests {
             assert_eq!(t.dir(t.root).unwrap().files, 1);
         }
         assert!(t.nodes.len() < 70, "{} Einträge", t.nodes.len());
+        fs::remove_dir_all(&top).unwrap();
+    }
+
+    /// Auch was in wiz selbst gelöscht wurde, macht Platz für Neues.
+    #[test]
+    fn waechst_nicht_beim_loeschen_in_wiz() {
+        let top = std::env::temp_dir().join(format!("wiz-weg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(&top).unwrap();
+        fs::write(top.join("bleibt"), "x").unwrap();
+        let prog = Progress::default();
+        let mut t = crate::scan(top.to_str().unwrap(), &prog).unwrap();
+        for i in 0..20 {
+            fs::create_dir_all(top.join("bau/tief")).unwrap();
+            (0..50).for_each(|k| fs::write(top.join(format!("bau/tief/{i} {k}.o")), "x").unwrap());
+            rescan(&mut t, &prog);
+            assert_eq!(t.dir(t.root).unwrap().files, 51);
+            // hier schaut wiz schon wieder nach, während noch gelöscht wird
+            let news = (i % 2 == 0).then(|| look(&t, &prog, Instant::now()).unwrap());
+            fs::remove_dir_all(top.join("bau")).unwrap();
+            t.remove(t.find(&top.join("bau").display().to_string()).unwrap());
+            if let Some(news) = news {
+                apply(&mut t, news);
+            }
+            assert_eq!((t.dir(t.root).unwrap().files, t.dir(t.root).unwrap().folders), (1, 0));
+        }
+        rescan(&mut t, &prog);
+        assert_eq!(all(&t), all(&crate::scan(top.to_str().unwrap(), &prog).unwrap()));
+        assert!(t.nodes.len() < 130, "{} Einträge", t.nodes.len());
+        fs::remove_dir_all(&top).unwrap();
+    }
+
+    /// Hält jemand den gescannten Ordner selbst kurz fest, holt das nächste F5 die Änderung nach.
+    #[test]
+    fn oberster_ordner_kurz_gesperrt() {
+        let top = std::env::temp_dir().join(format!("wiz-oben-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(top.join("unter")).unwrap();
+        let prog = Progress::default();
+        let mut t = crate::scan(top.to_str().unwrap(), &prog).unwrap();
+        rescan(&mut t, &prog);
+        fs::write(top.join("neu"), "x").unwrap();
+        let hold = OpenOptions::new().access_mode(1).share_mode(0).custom_flags(0x0200_0000).open(&top).unwrap();
+        rescan(&mut t, &prog);
+        drop(hold);
+        rescan(&mut t, &prog);
+        assert_eq!(t.dir(t.root).unwrap().files, 1);
         fs::remove_dir_all(&top).unwrap();
     }
 

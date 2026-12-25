@@ -152,7 +152,7 @@ const PLACES: &[Places] = &[
     },
     Places {
         name: "Alte Installationsdateien",
-        hint: "In den Downloads, älter als einen Monat. Sie kommen nicht von selbst zurück",
+        hint: "Kurz durchsehen, auch Programme ohne Installation liegen hier. Älter als einen Monat",
         how: How::Delete,
         age: 30,
         ext: &["exe", "msi", "msix", "msixbundle", "appx"],
@@ -332,11 +332,12 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
     for p in PLACES {
         // in einem Ordner, der nicht ganz gelesen ist, kann auch etwas von heute liegen
         let old = |i: &u32| p.age == 0 || !t.partly(*i) && t.mtime(*i) > 0 && t.mtime(*i) < now.saturating_sub(p.age * DAY) && !ahead(t, *i, now);
-        // im Papierkorb hat jeder Benutzer seinen eigenen Ordner, und `$I…` sind nur die Notizen zu `$R…`
-        let bin = cfg!(windows) && p.name == BIN.0;
+        // Nur der eigene Papierkorb. Unter Windows sind `$I…` darin bloß die Notizen zu `$R…`
+        let bin = p.name == BIN.0;
+        let own = |i: &u32| std::env::var_os("HOME").is_some_and(|h| std::path::Path::new(&t.label(*i)).starts_with(h));
         // neben den Modellen von Hugging Face liegt die Anmeldung
         let login = |i: &u32| cfg!(not(windows)) && p.name == CACHE.0 && t.name(*i) == "huggingface";
-        let mine = |i: &u32| !bin || t.name(t.nodes[*i as usize].parent) == sys::sid() && t.name(*i).starts_with("$R");
+        let mine = |i: &u32| !bin || if cfg!(windows) { t.name(t.nodes[*i as usize].parent) == sys::sid() && t.name(*i).starts_with("$R") } else { own(i) };
         let kind = |i: &u32| p.ext.is_empty() || !t.is_dir(*i) && p.ext.iter().any(|e| t.exts.get(t.nodes[*i as usize].ext() as usize).is_some_and(|x| x.name == *e));
         let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(i) && kind(i) && mine(i) && !login(i) && taken.insert(*i)).collect();
         groups.push(Group { name: p.name, hint: p.hint, how: p.how, ids, sum: 0 });

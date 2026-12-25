@@ -402,7 +402,7 @@ mod tests {
             assert!(!f.exists());
         }
         // rückgängig holt das zuletzt Gelöschte und überschreibt nichts
-        let undo = || super::super::undo(&[f.to_str().unwrap().to_owned()], since);
+        let undo = || super::super::undo(&[f.to_str().unwrap().to_owned()], since, std::time::SystemTime::now());
         assert_eq!(undo(), (1, None));
         assert_eq!(fs::read_to_string(&f).unwrap(), "zwei");
         let (n, why) = undo();

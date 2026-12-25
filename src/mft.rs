@@ -355,7 +355,7 @@ pub fn scan(letter: char, root_path: &Path, prog: &Progress, t0: Instant) -> Res
             prof("  Journal offen", t0.elapsed());
             rx.into_iter().next();
             let v = opened.get().ok_or("Laufwerk nicht offen")?;
-            let ups = live.pull(v, &arena, &table)?;
+            let ups = live.pull(v, &[], &arena, &table)?;
             prof(&format!("  Journal: {} Einträge aktuell geholt", ups.len()), t0.elapsed());
             Ok::<_, String>((live, ups))
         });
@@ -374,7 +374,7 @@ pub fn scan(letter: char, root_path: &Path, prog: &Progress, t0: Instant) -> Res
     let (mut note, mut mark) = ("", None);
     match fresh.and_then(|(mut live, ups)| {
         live::apply(&mut nodes, &mut known, ups);
-        let ups = live.pull(v, &arena, &table)?; // was sich während des Lesens geändert hat
+        let ups = live.pull(v, &nodes, &arena, &table)?; // was sich während des Lesens geändert hat
         Ok((live, ups))
     }) {
         Ok((live, ups)) => {
@@ -417,7 +417,7 @@ pub fn look(letter: char, old: &Tree, t0: Instant) -> Result<News, String> {
         return Err("Namensspeicher voll".into());
     }
     let mut live = Live::resume(letter, mark)?;
-    let ups = live.pull(&Volume::open(letter)?, &old.arena, &old.table)?;
+    let ups = live.pull(&Volume::open(letter)?, &old.nodes, &old.arena, &old.table)?;
     prof(&format!("  Journal: {} Einträge aktuell geholt", ups.len()), t0.elapsed());
     let count = ups.iter().filter(|(i, n)| old.nodes.get(*i as usize).copied().unwrap_or_default().differs(n, &old.arena)).count();
     Ok(News { ups, mark: live.mark, count, t0 })
