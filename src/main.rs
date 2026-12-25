@@ -36,6 +36,37 @@ fn tidy(path: &str, most: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Dasselbe wie das Suchfeld im Fenster.
+fn seek(path: &str, text: &str, most: usize) -> Result<(), String> {
+    let t = scan(path, &Progress::default())?;
+    let mut want = wiz::search::Wanted::read(text, now());
+    // mit Namen geht es auch um Ordner, die zuerst
+    for dirs in [true, false] {
+        if dirs && !want.dirs {
+            continue;
+        }
+        want.dirs = dirs;
+        let found = wiz::search::find(&t, t.root, &want, most);
+        if dirs && found.count == 0 {
+            continue;
+        }
+        let what = match (dirs, found.count) {
+            (true, 1) => "Ordner",
+            (true, _) => "Ordnern",
+            (false, 1) => "Datei",
+            (false, _) => "Dateien",
+        };
+        println!("{:>10}  in {} {what}", human(found.sum), found.count);
+        for &i in &found.ids {
+            println!("{:>22}  {}", human(t.weight(i)), wiz::clean::origin(&t, i).map_or_else(|| t.label(i), |o| o.0 + " (im Papierkorb)"));
+        }
+        if found.count > found.ids.len() {
+            println!("{:>22}  … {} weitere, mehr mit -k", "", found.count - found.ids.len());
+        }
+    }
+    Ok(())
+}
+
 /// Dateien mit gleichem Inhalt, gelöscht wird nichts.
 fn twins(path: &str, most: usize) -> Result<(), String> {
     let t = scan(path, &Progress::default())?;
@@ -224,6 +255,7 @@ const HELP: &str = "wiz [PFAD | SERVER:/PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDN
   --endungen N Endungen nach Platzbedarf
   --aufraeumen  zeigen, was sich meistens löschen lässt
   --doppelte   Dateien mit gleichem Inhalt suchen (ab 1 MB)
+  --suche \"TEXT\"  wie im Suchfeld: Name, Größe, Alter, zum Beispiel \"*.mp4 >1 GB\" oder \"node_modules\"
   --pruefen N N zufällige Ordner mit Windows vergleichen
   --rescan N  N Rescans messen und mit einem Vollscan vergleichen (legt kurz Testdateien an)
   --mft-probe C:  nachrechnen, ob sich die Dateiliste des Laufwerks frisch ablegen lässt
@@ -236,6 +268,7 @@ const HELP: &str = "wiz [PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖ
   --endungen N Endungen nach Platzbedarf
   --aufraeumen  zeigen, was sich meistens löschen lässt
   --doppelte   Dateien mit gleichem Inhalt suchen (ab 1 MB)
+  --suche \"TEXT\"  wie im Suchfeld: Name, Größe, Alter, zum Beispiel \"*.mp4 >1 GB\" oder \"node_modules\"
   --mcp       MCP-Server über stdin/stdout";
 
 // Dateiliste und Änderungsjournal gibt es nur bei NTFS unter Windows
@@ -258,6 +291,7 @@ fn main() {
     let (mut depth, mut k, mut nfiles, mut rounds, mut probes, mut exts) = (2usize, 15usize, 20usize, 0usize, 0usize, 0usize);
     let (mut again, mut moving) = (0usize, None);
     let mut special: Option<fn(&str, usize) -> Result<(), String>> = None;
+    let mut wanted = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut num = |flag: &str| -> usize {
@@ -278,6 +312,13 @@ fn main() {
             "--mft-probe" => moving = Some(true),
             "--aufraeumen" => special = Some(tidy),
             "--doppelte" => special = Some(twins),
+            "--suche" => {
+                wanted = args.next().filter(|w| !w.trim().is_empty());
+                if wanted.is_none() {
+                    eprintln!("--suche braucht einen Text, zum Beispiel --suche \"*.mp4 >1 GB\"");
+                    std::process::exit(2);
+                }
+            }
             "--mcp" => return mcp::serve(),
             // nur für das Auto-Update, siehe src/install.rs
             #[cfg(windows)]
@@ -319,7 +360,7 @@ fn main() {
             _ => path = a,
         }
     }
-    let res = if let Some(f) = special { f(&path, k) } else if let Some(dry) = moving { relocate(&path, dry) } else if again > 0 { rescans(&path, again) } else if probes > 0 { check(&path, probes) } else if rounds > 0 { bench(&path, rounds) } else { run(&path, depth, k, nfiles, exts).map(|t| print!("{t}")) };
+    let res = if let Some(w) = wanted { seek(&path, &w, k) } else if let Some(f) = special { f(&path, k) } else if let Some(dry) = moving { relocate(&path, dry) } else if again > 0 { rescans(&path, again) } else if probes > 0 { check(&path, probes) } else if rounds > 0 { bench(&path, rounds) } else { run(&path, depth, k, nfiles, exts).map(|t| print!("{t}")) };
     if let Err(e) = res {
         eprintln!("{e}");
         std::process::exit(1);

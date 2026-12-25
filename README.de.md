@@ -146,6 +146,7 @@ Eine Messung gilt 15 Minuten für weitere Fragen, die Antworten kommen dann sofo
 ```
 wiz C: -d 2 -k 15 -f 20     Baum bis Ebene 2, je 15 Einträge, 20 größte Dateien
 wiz C: --endungen 30        Endungen nach Platzbedarf
+wiz C: --suche "*.mp4 >1 GB"   wie im Suchfeld: Name, Größe, Alter
 wiz C: --aufraeumen         was meistens weg kann, nach Gruppen (löscht nichts)
 wiz C: --doppelte           gleiche Dateien ab 1 MB (löscht nichts)
 wiz C: --bench 5            fünf volle Scans hintereinander

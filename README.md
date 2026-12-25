@@ -146,6 +146,7 @@ A scan serves further questions for 15 minutes, those answers come at once. On W
 ```
 wiz C: -d 2 -k 15 -f 20     tree down to level 2, 15 entries each, 20 biggest files
 wiz C: --endungen 30        extensions by space
+wiz C: --suche "*.mp4 >1 GB"   like the search field: name, size, age
 wiz C: --aufraeumen         what usually can go, in groups (deletes nothing)
 wiz C: --doppelte           identical files of 1 MB and more (deletes nothing)
 wiz C: --bench 5            five full scans in a row
