@@ -39,7 +39,9 @@ impl Wanted {
         let mut rest = &text[first..];
         while let Some(sign) = rest.chars().next() {
             let end = rest[1..].find(['<', '>']).map_or(rest.len(), |i| i + 1);
+            // `>=1 GB` meint dasselbe
             let part = rest[1..end].trim_start();
+            let part = part.strip_prefix('=').unwrap_or(part).trim_start();
             rest = &rest[end..];
             let (number, tail) = part.split_at(cut(part, |c| c.is_ascii_digit() || c == '.' || c == ','));
             let word = tail.trim_start();
@@ -344,7 +346,7 @@ mod tests {
         for s in ["*.mp4", "film", "a b"] {
             assert_eq!(read(s), (true, all.1, all.2, all.3, all.4));
         }
-        for s in [">1gb", "> 1 GB", ">1g", ">1024", ">1024 mb", "  >1,0 Gb "] {
+        for s in [">1gb", "> 1 GB", ">1g", ">1024", ">1024 mb", "  >1,0 Gb ", ">=1 GB", ">= 1gb"] {
             assert_eq!(read(s), (false, 1024 * mb, u64::MAX, 0, u32::MAX), "{s}");
         }
         assert_eq!(read(">1,5 mb <2gb"), (false, 3 * mb / 2, 2048 * mb, 0, u32::MAX));

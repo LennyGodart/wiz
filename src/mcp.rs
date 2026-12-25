@@ -73,8 +73,14 @@ impl Seen {
     }
 }
 
-/// Die Anfrage, an der gerade gearbeitet wird, und wie man sie anhält.
-type Current = Arc<Mutex<Option<(Value, Arc<Progress>)>>>;
+#[derive(Default)]
+struct Work {
+    /// die Anfrage, an der gerade gearbeitet wird, und wie man sie anhält
+    now: Option<(Value, Arc<Progress>)>,
+    /// abgebrochen, bevor sie an der Reihe waren
+    dropped: Vec<Value>,
+}
+type Current = Arc<Mutex<Work>>;
 
 #[derive(Default)]
 struct Server {
@@ -295,7 +301,7 @@ impl Server {
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools": tools()})),
             "tools/call" => {
-                let (args, prog) = (&params["arguments"], self.current.lock().unwrap().as_ref().map(|c| c.1.clone()).unwrap_or_default());
+                let (args, prog) = (&params["arguments"], self.current.lock().unwrap().now.as_ref().map(|c| c.1.clone()).unwrap_or_default());
                 let done = match params["name"].as_str().unwrap_or_default() {
                     "scan_disk" => self.measure(args, &prog),
                     "find_files" => self.find(args, &prog),
@@ -322,9 +328,16 @@ impl Server {
         let (id, done) = match serde_json::from_str::<Value>(text) {
             Ok(ask) => {
                 let (id, prog) = (ask.get("id")?.clone(), Arc::new(Progress::default()));
-                *self.current.lock().unwrap() = Some((id.clone(), prog.clone()));
+                {
+                    let mut work = self.current.lock().unwrap();
+                    if let Some(i) = work.dropped.iter().position(|x| *x == id) {
+                        work.dropped.remove(i);
+                        return None;
+                    }
+                    work.now = Some((id.clone(), prog.clone()));
+                }
                 let done = self.answer(ask["method"].as_str().unwrap_or_default(), &ask["params"]);
-                *self.current.lock().unwrap() = None;
+                self.current.lock().unwrap().now = None;
                 if prog.stop.load(Relaxed) {
                     return None; // abgebrochen, darauf wartet niemand mehr
                 }
@@ -383,18 +396,36 @@ fn tools() -> Value {
     ])
 }
 
-/// Bricht diese Zeile die laufende Anfrage ab? Wird schon beim Lesen geprüft, denn bis der Scan
-/// fertig ist, kommt sonst nichts dran.
-fn cancel(line: &str, current: &Current) {
-    if !line.contains("notifications/cancelled") {
-        return;
+/// Was nicht warten darf, bis der laufende Scan fertig ist, wird schon beim Lesen erledigt: Abbrechen und die
+/// Frage, ob wiz noch lebt. Heraus kommt die Antwort darauf.
+fn at_once(line: &str, current: &Current) -> Option<Value> {
+    if !line.contains("notifications/cancelled") && !line.contains("\"ping\"") {
+        return None;
     }
-    let Ok(ask) = serde_json::from_str::<Value>(line) else { return };
-    if ask["method"] == "notifications/cancelled" {
-        if let Some((_, prog)) = current.lock().unwrap().as_ref().filter(|c| c.0 == ask["params"]["requestId"]) {
-            prog.stop.store(true, Relaxed);
+    let ask = serde_json::from_str::<Value>(line).ok()?;
+    if ask["method"] == "ping" {
+        return Some(json!({"jsonrpc": "2.0", "id": ask.get("id")?, "result": {}}));
+    }
+    let id = &ask["params"]["requestId"];
+    if ask["method"] == "notifications/cancelled" && !id.is_null() {
+        let mut work = current.lock().unwrap();
+        match &work.now {
+            Some((now, prog)) if now == id => prog.stop.store(true, Relaxed),
+            _ => {
+                // manche kommen zu spät, die Antwort ist schon draußen: Davon darf sich nicht beliebig viel ansammeln
+                if work.dropped.len() >= 100 {
+                    work.dropped.remove(0);
+                }
+                work.dropped.push(id.clone());
+            }
         }
     }
+    None
+}
+
+fn send(reply: &Value) -> bool {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{reply}").and_then(|()| out.flush()).is_ok()
 }
 
 /// Zeile für Zeile. Was kein gültiger Text ist, beendet nichts, sondern wird als kaputte Anfrage beantwortet.
@@ -404,13 +435,15 @@ fn lines(from: impl BufRead) -> impl Iterator<Item = String> {
 
 /// Läuft, bis die Eingabe endet.
 pub fn serve() {
-    let (mut server, mut out) = (Server::default(), std::io::stdout().lock());
-    let (tx, rx) = channel();
+    let (mut server, (tx, rx)) = (Server::default(), channel());
     let current = server.current.clone();
     std::thread::spawn(move || {
         for line in lines(std::io::stdin().lock()) {
-            cancel(&line, &current);
-            if tx.send(line).is_err() {
+            let go = match at_once(&line, &current) {
+                Some(reply) => send(&reply),
+                None => tx.send(line).is_ok(),
+            };
+            if !go {
                 return;
             }
         }
@@ -420,10 +453,8 @@ pub fn serve() {
         let line = if server.seen.is_empty() { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout(Duration::from_secs(30)) };
         match line {
             Ok(line) => {
-                if let Some(reply) = server.line(&line) {
-                    if writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
-                        return; // niemand hört mehr zu
-                    }
+                if server.line(&line).is_some_and(|reply| !send(&reply)) {
+                    return; // niemand hört mehr zu
                 }
             }
             Err(RecvTimeoutError::Timeout) => server.forget(),
@@ -520,11 +551,21 @@ mod tests {
     fn laufwerke_und_abbrechen() {
         let (text, bad) = call(&mut Server::default(), "list_drives", json!({}));
         assert!(!bad && text.contains("frei von"), "{text}");
-        let current: Current = Arc::new(Mutex::new(Some((json!(7), Arc::default()))));
-        let stopped = || current.lock().unwrap().as_ref().unwrap().1.stop.load(Relaxed);
-        cancel(r#"{"method":"notifications/cancelled","params":{"requestId":6}}"#, &current);
-        assert!(!stopped());
-        cancel(r#"{"method":"notifications/cancelled","params":{"requestId":7}}"#, &current);
-        assert!(stopped());
+        let mut s = Server::default();
+        let current = s.current.clone();
+        current.lock().unwrap().now = Some((json!(7), Arc::default()));
+        let stopped = || current.lock().unwrap().now.as_ref().unwrap().1.stop.load(Relaxed);
+        let cancel = |id: Value| at_once(&json!({"method": "notifications/cancelled", "params": {"requestId": id}}).to_string(), &current);
+        // 6 wartet noch: läuft gar nicht erst an, 8 schon
+        assert!(cancel(json!(6)).is_none() && cancel(Value::Null).is_none() && !stopped());
+        assert!(cancel(json!(7)).is_none() && stopped());
+        let list = |id: u32| json!({"id": id, "method": "tools/list"}).to_string();
+        assert!(s.line(&list(6)).is_none() && s.line(&list(8)).is_some());
+        assert!(current.lock().unwrap().dropped.is_empty());
+        (0..500).for_each(|i| _ = cancel(json!(i)));
+        assert_eq!(current.lock().unwrap().dropped.len(), 100);
+        // die Frage, ob wiz noch lebt, wartet auf keinen Scan
+        assert_eq!(at_once(r#"{"id":"p","method":"ping"}"#, &current).unwrap()["id"], "p");
+        assert!(at_once(&list(9), &current).is_none() && at_once(r#"{"method":"ping"}"#, &current).is_none());
     }
 }

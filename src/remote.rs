@@ -39,11 +39,12 @@ struct Answer {
 
 /// Shellport als Hilfsprogramm starten. „Stoppen“ beendet es und damit die Verbindung.
 fn shellport(args: &[&str], prog: &Progress) -> Result<Answer, String> {
-    let exe = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(r"Programs\Shellport\Shellport.exe");
-    if !exe.is_file() {
-        return Err("Für Server wird Shellport gebraucht, es ist nicht installiert".into());
-    }
+    let exe = program().ok_or("Für Server wird Shellport gebraucht, es ist nicht installiert")?;
     run(crate::sys::quiet(exe).args(args), prog).map_err(|e| format!("Shellport: {e}"))
+}
+
+fn program() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Programs\Shellport\Shellport.exe")).filter(|exe| exe.is_file())
 }
 
 fn run(cmd: &mut Command, prog: &Progress) -> Result<Answer, String> {
@@ -102,7 +103,8 @@ pub fn find(text: &str) -> Result<Option<Target>, String> {
     if cfg!(not(windows)) || text.contains('\\') || text.is_empty() || text.as_bytes().get(1) == Some(&b':') {
         return Ok(None);
     }
-    if !likely(text) {
+    // Ohne Shellport ist ein einzelnes Wort eher ein vertippter Ordner
+    if !likely(text) || !text.contains(":/") && program().is_none() {
         return Ok(None);
     }
     ready()?;
@@ -138,13 +140,16 @@ fn hosts() -> Result<Vec<String>, String> {
 
 fn pick(text: &str, hosts: &[String]) -> Option<Target> {
     let low = text.to_lowercase();
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric());
+    // Der Name muss für sich stehen: „nas.txt“, „mein-nas“ und „backup/nas“ meinen keinen Server
+    fn part(mut c: impl Iterator<Item = char>) -> bool {
+        c.next().is_some_and(|x| x.is_alphanumeric() || "._-".contains(x) && c.next().is_some_and(char::is_alphanumeric))
+    }
     // längster Name zuerst: „NUT Server 2“ vor „NUT Server“
     let (end, host) = hosts
         .iter()
         .filter_map(|h| {
             let n = h.to_lowercase();
-            let at = low.match_indices(&n).map(|m| m.0).find(|&a| !word(low[..a].chars().next_back()) && !word(low[a + n.len()..].chars().next()))?;
+            let at = low.match_indices(&n).map(|m| m.0).find(|&a| !low[..a].ends_with('/') && !part(low[..a].chars().rev()) && !part(low[a + n.len()..].chars()))?;
             Some((at + n.len(), h))
         })
         .max_by_key(|(_, h)| h.len())?;
@@ -183,7 +188,7 @@ fn manifest(wiz: Option<&str>, gui: Option<&str>) -> Value {
     json!({
         "id": "wiz",
         "name": "wiz (Speicherplatz)",
-        "version": "1.0", // nur erhöhen, wenn sich Skript oder Felder ändern: Shellport hat eine Kopie
+        "version": "1.1", // nur erhöhen, wenn sich Skript oder Felder ändern: Shellport hat eine Kopie
         "description": "Zeigt, was auf dem Server Platz braucht. Liest nur Namen und Größen.",
         "actions": [scan],
     })
@@ -353,7 +358,7 @@ fn build(text: &str, root: &str) -> Option<Tree> {
 
 /// Warum es nicht ging, in einem Satz.
 fn refused(host: &str, a: &Answer) -> String {
-    let why = a.err.trim();
+    let (why, said) = (a.err.trim(), unpack(&a.out));
     let has = |s: &str| why.contains(s);
     if has("there is no plugin") || has("is not set up") {
         return match write_plugin() {
@@ -362,7 +367,9 @@ fn refused(host: &str, a: &Answer) -> String {
         };
     }
     let text = match a.code {
-        0 if !a.out.is_empty() => "das Plugin in Shellport passt nicht zu diesem wiz. Dort entfernen und neu hinzufügen",
+        _ if said.lines().any(|l| l == "x") => "dort wurde die Messung abgebrochen, vielleicht reichte der Arbeitsspeicher nicht",
+        // auch wer nichts zu sagen hat, packt das ein
+        0 if !said.is_empty() || !a.out.is_empty() && !a.out.starts_with(&[0x1F, 0x8B]) => "das Plugin in Shellport passt nicht zu diesem wiz. Dort entfernen und neu hinzufügen",
         3 if has("declined") => "nicht freigegeben",
         4 => "antwortet nicht",
         5 if has("nobody answered") => "keine Freigabe, Shellport wartet 2 Minuten auf dein Ja",
@@ -439,7 +446,12 @@ mod tests {
         assert_eq!(p("zeig /var vom nut server 2").as_deref(), Some("NUT Server 2:/var"));
         assert_eq!(p("nut server:/").as_deref(), Some("NUT Server:/"));
         assert_eq!(p("gateway max").as_deref(), Some("Gateway MAX:/"));
-        assert_eq!(p("Ananas"), None);
+        assert_eq!(p("was liegt auf dem nas?").as_deref(), Some("NAS:/"));
+        assert_eq!(p("nas/volume1").as_deref(), Some("NAS:/volume1"));
+        assert_eq!(p("was liegt in /backup/nas auf dem gateway max.").as_deref(), Some("Gateway MAX:/backup/nas"));
+        for text in ["Ananas", "nas.txt", "mein-nas", "nas_alt", "backup/nas", "/volume1/nas"] {
+            assert_eq!(p(text), None, "{text}");
+        }
         assert_eq!(p("unbekannt:/x"), None);
         assert_eq!(find(r"C:\nas").unwrap(), None);
         assert_eq!(find("c:/nas").unwrap(), None);
@@ -466,6 +478,19 @@ mod tests {
         assert_eq!(a(4, "x"), "NAS: antwortet nicht");
         assert!(a(5, "Time ran out: nobody answered").contains("dein Ja") && a(5, "Time ran out: the plugin").contains("30 Minuten"));
         assert_eq!(a(1, "find: '/x': No such file or directory"), "NAS: dort liegt kein solcher Ordner");
+        // auch wenn nichts herauskam, meldet das Skript 0 und schickt ein leeres Paket
+        let b = |out: &[u8], err: &str| refused("NAS", &Answer { code: 0, out: out.into(), err: err.into() });
+        let zip = |text: &str| {
+            let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut z, text.as_bytes()).unwrap();
+            z.finish().unwrap()
+        };
+        assert_eq!(b(&zip(""), "find: '/x': No such file or directory"), "NAS: dort liegt kein solcher Ordner");
+        assert_eq!(b(&zip(""), ""), "NAS: dort liegt kein solcher Ordner");
+        assert!(b(&zip(""), "find: unrecognized: -printf").contains("abgespecktes Linux"));
+        assert!(b(&zip("etwas anderes\n"), "").contains("passt nicht") && b(b"etwas anderes", "").contains("passt nicht"));
+        let half = zip("b\nr 1 0 1:1 8 0 0 0 5 /srv\nx\n");
+        assert!(read(&half, "", &Target { host: "NAS".into(), path: "/srv".into() }).is_none() && b(&half, "Killed").contains("abgebrochen"));
     }
 
     #[test]
@@ -486,6 +511,12 @@ mod tests {
         std::fs::write(d.join("a/eins"), vec![1u8; 100_000]).unwrap();
         std::fs::write(d.join("a/b c/zwei\nZeilen $(id) ü"), vec![1u8; 50_000]).unwrap();
         std::fs::hard_link(d.join("a/eins"), d.join("a/b c/nochmal")).unwrap();
+        // ein Weg über eine Verknüpfung zählt, wohin sie führt
+        let link = std::env::temp_dir().join(format!("wiz-link-{}", std::process::id()));
+        std::os::unix::fs::symlink(&d, &link).unwrap();
+        let whole = |p: &str| read(&run(Command::new("sh").args(["-c", SCRIPT, "shellport", p]), &Progress::default()).unwrap().out, "", &Target { host: "x".into(), path: p.into() }).unwrap();
+        assert_eq!(whole(link.to_str().unwrap()).alloc(0), whole(d.to_str().unwrap()).alloc(0));
+        std::fs::remove_file(link).unwrap();
         for p in [d.to_str().unwrap(), "/usr/share", "/usr"] {
             let a = run(Command::new("sh").args(["-c", SCRIPT, "shellport", p]), &Progress::default()).unwrap();
             let t = read(&a.out, &a.err, &Target { host: "Test".into(), path: p.into() }).unwrap();

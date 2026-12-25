@@ -416,7 +416,10 @@ fn main() {
             "--shellport-plugin" => {
                 match wiz::remote::write_plugin() {
                     Ok(dir) => println!("{}", dir.display()),
-                    Err(why) => eprintln!("{why}"),
+                    Err(why) => {
+                        eprintln!("{why}");
+                        std::process::exit(1);
+                    }
                 }
                 return;
             }

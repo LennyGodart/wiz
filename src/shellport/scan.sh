@@ -1,10 +1,13 @@
-# wiz-scan 2
+# wiz-scan 3
 # Misst, was in einem Ordner Platz braucht: $1 = Ordner.
 # Liest nur Namen, Größen und Daten. Schreibt und ändert nichts.
 # Erst kommen die oberen Ebenen dran, dann alle Ordner darunter, viele gleichzeitig.
 # Der Server zählt nur je Ordner zusammen, den Rest rechnet wiz am PC.
 export LC_ALL=C
 top=$1
+# Führt der Weg über eine Verknüpfung, dann dorthin: find ginge ihr nicht nach
+real=$(cd "$top" 2>/dev/null && pwd -P)
+[ -d "$real" ] && top=$real
 
 # Was find auslässt. Gefragt wird nur bei Ordnern, bei jeder Datei wäre es zehnmal so langsam.
 # Netzlaufwerke, Kernel und Arbeitsspeicher liegen nicht auf den Platten dieses
@@ -43,6 +46,7 @@ export tail_="-type d \\( $skip \\) -prune -o $disks"
 #   f P Platz Größe Zeit /Name               einzelne Datei, schon im Ordner mitgezählt
 #   h P Kennung Platz Größe Zeit /Name       Datei mit mehreren Namen, nicht mitgezählt
 #   m P Zeit /Name                           anderes Laufwerk
+#   x                                        hier fehlt etwas, der Server hat einen Arbeiter beendet
 export sum='
 BEGIN { n = 0; k = 0; held = 0; min = 0; most = ENVIRON["most"] + 0 }
 {
@@ -86,10 +90,10 @@ jobs=$(($(nproc 2>/dev/null || echo 2) * 2))
 [ $jobs -gt 16 ] && jobs=16
 {
   if [ "$many" -gt 0 ]; then export depth="-maxdepth $deep"; else export depth=; fi
-  most=200000 sh -c "$work" sh "$top"
+  most=200000 sh -c "$work" sh "$top" || echo x
   if [ "$many" -gt 0 ]; then
     each=$((many / (jobs * 12) + 1))
     export depth= most=$((400000 / (many / each + 1) + 200))
-    list | xargs -0 -n $each -P $jobs sh -c "{ $work; } | $turn" sh
+    list | xargs -0 -n $each -P $jobs sh -c "{ $work || echo x; } | $turn" sh || echo x
   fi
 } | gzip -4
