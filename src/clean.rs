@@ -219,6 +219,11 @@ const PLACES: &[Places] = &[
     Places { name: DUMPS.0, hint: DUMPS.1, how: How::Delete, age: 0, ext: &[], at: &["var/crash/*", "var/lib/systemd/coredump/*"] },
 ];
 
+/// Stehen unter Linux in `~/.cache`, entstehen aber nicht alle von selbst neu: die Anmeldung bei Hugging Face, was
+/// rclone noch nicht hochgeladen hat, der lokale Verlauf von JetBrains und Android Studio, Unterhaltungen mit
+/// LM Studio, Umgebungen von Poetry und die Browser von Playwright.
+const NOT_JUST_CACHE: [&str; 7] = ["huggingface", "rclone", "JetBrains", "Google", "lm-studio", "pypoetry", "ms-playwright"];
+
 fn same(a: &str, b: &str) -> bool {
     if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
 }
@@ -257,12 +262,13 @@ const FOREIGN: [&str; 22] = [
 /// Gehört das zu einem Programm oder zu Windows? Auch alles in versteckten Ordnern wie `.vscode` und
 /// in den Ordnern `also`.
 pub fn foreign(t: &Tree, mut i: u32, also: &HashSet<u32>) -> bool {
-    if t.root_path.components().any(|c| c.as_os_str().to_str().is_some_and(|n| FOREIGN.iter().any(|f| same(f, n)))) {
+    let program = |n: &str| FOREIGN.iter().any(|f| same(f, n)) || cfg!(not(windows)) && matches!(n, "usr" | "opt" | "snap");
+    // auch wenn jemand gleich dort scannt
+    if t.root_path.components().any(|c| matches!(c, Component::Normal(n) if n.to_str().is_some_and(|n| program(n) || n.starts_with('.')))) {
         return true;
     }
     while i != t.root {
-        let name = t.name(i);
-        if FOREIGN.iter().any(|f| same(f, name)) || cfg!(not(windows)) && matches!(name, "usr" | "opt" | "snap") {
+        if program(t.name(i)) {
             return true;
         }
         i = t.nodes[i as usize].parent;
@@ -388,11 +394,10 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
         // Nur der eigene Papierkorb. Unter Windows sind `$I…` darin bloß die Notizen zu `$R…`
         let bin = p.name == BIN.0;
         let own = |i: &u32| std::env::var_os("HOME").is_some_and(|h| std::path::Path::new(&t.label(*i)).starts_with(h));
-        // neben den Modellen von Hugging Face liegt die Anmeldung
-        let login = |i: &u32| cfg!(not(windows)) && p.name == CACHE.0 && t.name(*i) == "huggingface";
+        let own_things = |i: &u32| cfg!(not(windows)) && p.name == CACHE.0 && NOT_JUST_CACHE.contains(&t.name(*i));
         let mine = |i: &u32| !bin || if cfg!(windows) { t.name(t.nodes[*i as usize].parent) == sys::sid() && t.name(*i).starts_with("$R") } else { own(i) };
         let kind = |i: &u32| p.ext.is_empty() || !t.is_dir(*i) && p.ext.iter().any(|e| t.exts.get(t.nodes[*i as usize].ext() as usize).is_some_and(|x| x.name == *e));
-        let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(p, *i) && kind(i) && mine(i) && !login(i) && taken.insert(*i)).collect();
+        let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(p, *i) && kind(i) && mine(i) && !own_things(i) && taken.insert(*i)).collect();
         groups.push(Group { name: p.name, hint: p.hint, how: p.how, ids, sum: 0, age: p.age });
     }
     const BROWSER: usize = PROJECTS.len();
@@ -527,6 +532,9 @@ mod tests {
             put(p, n);
         }
         let t = crate::scan(top.to_str().unwrap(), &crate::Progress::default()).unwrap();
+        // wer gleich in einem Programmordner scannt, bekommt dessen Teile auch nicht angeboten
+        let inner = crate::scan(top.join(".vscode").to_str().unwrap(), &crate::Progress::default()).unwrap();
+        assert!(inner.dir(inner.root).unwrap().files == 3 && find(&inner, u32::MAX).is_empty());
         fs::remove_dir_all(&top).unwrap();
         let got: Vec<(&str, Vec<String>)> = find(&t, u32::MAX).iter().map(|g| (g.name, g.ids.iter().map(|&i| t.label(i)[t.label(t.root).len() + 1..].replace('\\', "/")).collect())).collect();
         assert_eq!(got, [("Bauergebnisse in Projekten", vec!["rust/target".into(), "web/.next".into()]), ("Bibliotheken in Projekten", vec!["web/node_modules".into()])]);

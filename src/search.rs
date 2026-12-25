@@ -43,15 +43,20 @@ impl Wanted {
             rest = &rest[end..];
             let (number, tail) = part.split_at(cut(part, |c| c.is_ascii_digit() || c == '.' || c == ','));
             let word = tail.trim_start();
-            let (unit, after) = word.split_at(cut(word, |c| !c.is_whitespace()));
+            let (unit, after) = word.split_at(cut(word, char::is_alphabetic));
+            // `>1 GB*.mp4` geht ohne Leerzeichen, `>100 film.mp4` meint aber den Namen
+            let whole = after.is_empty() || after.starts_with(|c: char| c.is_whitespace() || "*?|!".contains(c));
             let unit = unit.to_lowercase();
+            // GiB schreibt, wer es genau nimmt. Gemeint ist dasselbe
+            let unit = if let ["k" | "m" | "g" | "t", "b"] = unit.split('i').collect::<Vec<_>>()[..] { unit.replace('i', "") } else { unit };
             const DAY: f64 = 86_400.0;
-            const UNITS: [(&str, f64, bool); 9] = [
+            const UNITS: [(&str, f64, bool); 13] = [
                 ("bytes", 1.0, false), ("kb", 1024.0, false), ("mb", 1048576.0, false), ("gb", 1073741824.0, false), ("tb", 1099511627776.0, false),
                 ("tagen", DAY, true), ("wochen", 7.0 * DAY, true), ("monaten", 30.44 * DAY, true), ("jahren", 365.25 * DAY, true),
+                ("days", DAY, true), ("weeks", 7.0 * DAY, true), ("months", 30.44 * DAY, true), ("years", 365.25 * DAY, true),
             ];
             // auch halb getippt: „g“, „jahr“
-            let known = UNITS.iter().find(|u| !unit.is_empty() && u.0.starts_with(&unit));
+            let known = UNITS.iter().find(|u| whole && !unit.is_empty() && u.0.starts_with(&unit));
             let after = if known.is_some() { after } else { tail };
             if !after.trim().is_empty() {
                 name = format!("{name} {}", after.trim()).trim().into();
@@ -72,11 +77,11 @@ impl Wanted {
     /// Den Namen und alles nach einem `!` lesen. Mit Leerzeichen: `!"Program Files"`.
     pub fn name(&mut self, text: &str) {
         let mut name = text.trim().to_owned();
-        while let Some(at) = name.match_indices('!').map(|m| m.0).find(|&i| i == 0 || name[..i].ends_with(char::is_whitespace)) {
+        while let Some(at) = name.match_indices('!').map(|m| m.0).find(|&i| i == 0 || name[..i].ends_with(|c: char| c.is_whitespace() || c == '|')) {
             let tail = &name[at + 1..];
             let (word, rest) = match tail.strip_prefix('"') {
                 Some(quoted) => quoted.split_once('"').unwrap_or((quoted, "")),
-                None => tail.split_once(char::is_whitespace).unwrap_or((tail, "")),
+                None => tail.split_at(tail.find(char::is_whitespace).into_iter().chain(tail.find("|!")).min().unwrap_or(tail.len())),
             };
             if !word.trim().is_empty() {
                 self.not.push(Pattern::new(word.trim()));
@@ -130,6 +135,8 @@ impl Wanted {
             && room >= self.min
             && room <= self.max
             && !(dated && (when == 0 || when < self.since || when > self.until))
+            // was darin gesperrt ist, kann neuer sein
+            && !(self.until < u32::MAX && t.partly(i))
             && self.name.matches(t.arena.get(n.name))
             && !self.unwanted(t, i)
     }
@@ -365,6 +372,22 @@ mod tests {
         assert!(Wanted::read("film !", NOW).not.is_empty() && Wanted::read("film !", NOW).name.matches("Film.mkv"));
         assert!(Wanted::read("Mamma Mia!", NOW).not.is_empty() && !Wanted::read("!alt", NOW).dirs);
         assert!(!Wanted::read("!alt | !neu", NOW).dirs && Wanted::read("!alt | neu", NOW).dirs);
+        for s in ["*.mp4|!alt", "*.mp4 | !alt", "!alt|*.mp4 !neu".split_once('|').unwrap().1] {
+            let w = Wanted::read(s, NOW);
+            assert!(w.not.len() == 1 && w.name.matches("a.mp4") && !w.name.matches("!alt"), "{s}");
+        }
+        assert_eq!(Wanted::read("!alt|!neu", NOW).not.len(), 2);
+        // andere Schreibweisen der Einheiten; was keine ist, gehört zum Namen
+        for (s, min, until, name) in [
+            (">1 GiB", 1 << 30, u32::MAX, "egal"), (">1gb*.mp4", 1 << 30, u32::MAX, "x.mp4"), (">2 KiB", 2048, u32::MAX, "egal"),
+            (">7 days", 0, NOW - 7 * 86_400, "egal"), (">30 d", 0, NOW - 30 * 86_400, "egal"), (">2w", 0, NOW - 14 * 86_400, "egal"),
+            (">100 film.mp4", 100 << 20, u32::MAX, "Film.mp4"), (">100 m.mp4", 100 << 20, u32::MAX, "m.mp4"), (">5 gibson", 5 << 20, u32::MAX, "Gibson"),
+        ] {
+            let w = Wanted::read(s, NOW);
+            assert_eq!((w.min, w.until), (min, until), "{s}");
+            assert!(w.name.matches(name), "{s}");
+        }
+        assert!(!Wanted::read(">1gb*.mp4", NOW).name.matches("gb.txt") && !Wanted::read(">5 gibson", NOW).name.matches("x"));
         let w = Wanted::read("mein >5 film", NOW);
         assert!(w.min == 5 * mb && w.name.matches("Mein Film.mkv"));
     }

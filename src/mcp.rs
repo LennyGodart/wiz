@@ -82,9 +82,40 @@ struct Server {
     current: Current,
 }
 
-/// Zahl aus den Angaben, sonst der übliche Wert.
-fn number(args: &Value, key: &str, usual: u64, most: u64) -> u64 {
-    args[key].as_u64().unwrap_or(usual).min(most)
+/// Zahl aus den Angaben. Was keine ist, darf nicht still „egal“ heißen: Sonst gälte bei der Suche nach alten Dateien
+/// jede als alt.
+fn amount(args: &Value, key: &str) -> Result<Option<f64>, String> {
+    let n = match &args[key] {
+        Value::Null => return Ok(None),
+        Value::String(s) => s.trim().parse().ok(),
+        v => v.as_f64(),
+    };
+    n.filter(|n| n.is_finite() && *n >= 0.0).map(Some).ok_or_else(|| format!("'{key}' must be a number of 0 or more, not {}", args[key]))
+}
+
+fn number(args: &Value, key: &str, usual: usize, most: usize) -> Result<usize, String> {
+    Ok(amount(args, key)?.map_or(usual, |n| n as usize).min(most))
+}
+
+/// Eine Angabe, die es nicht gibt, ändert nichts am Ergebnis. Das sollte dabeistehen.
+fn unknown(params: &Value) -> String {
+    let tools = tools();
+    let known = tools.as_array().and_then(|all| all.iter().find(|t| t["name"] == params["name"])).map(|t| &t["inputSchema"]["properties"]);
+    let strange: Vec<&str> = params["arguments"].as_object().into_iter().flatten().map(|a| a.0.as_str()).filter(|a| known.is_some_and(|k| k.get(a).is_none())).collect();
+    if strange.is_empty() { String::new() } else { format!("(ignored, no such argument: {})\n", strange.join(", ")) }
+}
+
+/// Mehr Text nimmt kein Programm auf einmal an.
+const LONG: usize = 100_000;
+
+fn cut(mut text: String) -> String {
+    if text.len() > LONG {
+        let end = text[..text.floor_char_boundary(LONG)].rfind('\n').map_or(0, |i| i + 1);
+        let left = text[end..].lines().count();
+        text.truncate(end);
+        let _ = writeln!(text, "… {left} more lines left out. Ask for a subfolder or for fewer entries");
+    }
+    text
 }
 
 /// Laufwerke mit freiem Platz. Ein Netzlaufwerk, das nicht antwortet, hält die anderen nicht auf.
@@ -123,7 +154,8 @@ impl Server {
     fn look(&mut self, args: &Value, prog: &Progress) -> Result<(&Seen, u32), String> {
         let path = args["path"].as_str().ok_or("'path' is missing")?;
         let folder = wiz::fix_drive(path);
-        let place = if folder.is_dir() {
+        let here = folder.is_dir();
+        let place = if here {
             let full = std::path::absolute(&folder).map_err(|e| e.to_string())?;
             Target { host: String::new(), path: full.to_string_lossy().into_owned() }
         } else {
@@ -142,6 +174,10 @@ impl Server {
                 return Ok((&self.seen[i], id));
             }
         }
+        if !here && place.host.is_empty() && !wiz::is_image(path) {
+            // Vertippt? Dafür nicht die vorige Messung wegwerfen
+            return Err(scan(&place.path, prog).err().unwrap_or_else(|| format!("no such folder: {path}")));
+        }
         // erst freigeben, dann messen: nicht zwei Bäume desselben Rechners im Speicher
         self.seen.retain(|s| !s.place.host.eq_ignore_ascii_case(&place.host));
         self.seen.truncate(KEPT - 1);
@@ -152,14 +188,15 @@ impl Server {
     }
 
     fn measure(&mut self, args: &Value, prog: &Progress) -> Result<String, String> {
-        let n = |key, usual| number(args, key, usual, 500) as usize;
+        let n = |key, usual| number(args, key, usual, 500);
+        let (depth, top, files, types) = (n("depth", 2)?.min(20), n("top", 15)?, n("files", 20)?, n("types", 10)?);
         let (seen, id) = self.look(args, prog)?;
         let t = &seen.tree;
-        let mut out = report(t, id, n("depth", 2).min(20), n("top", 15), n("files", 20));
+        let mut out = report(t, id, depth, top, files);
         let kinds = if t.is_remote() { vec![] } else { search::types(t, id) };
-        if !kinds.is_empty() && n("types", 10) > 0 {
+        if !kinds.is_empty() && types > 0 {
             out += "\nDateitypen:\n";
-            for (name, size, files) in kinds.into_iter().take(n("types", 10)) {
+            for (name, size, files) in kinds.into_iter().take(types) {
                 let _ = writeln!(out, "{:>10}  {}  {files} Dateien", human(size), if name.is_empty() { "(ohne Endung)" } else { name });
             }
         }
@@ -173,17 +210,19 @@ impl Server {
             other => return Err(format!("'kind' must be 'file' or 'folder', not '{other}'")),
         };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let ago = |key: &str| args[key].as_u64().map(|days| now.saturating_sub(days.saturating_mul(86_400)) as u32);
+        let ago = |key: &str| Ok::<_, String>(amount(args, key)?.map(|days| now.saturating_sub((days * 86_400.0) as u64) as u32));
+        let mb = |key: &str| Ok::<_, String>(amount(args, key)?.map(|n| (n * 1048576.0) as u64));
+        let most = number(args, "limit", 30, 500)?;
         let mut want = Wanted::default();
-        want.min = number(args, "min_mb", 0, 1 << 40) << 20;
-        want.max = args["max_mb"].as_u64().map_or(u64::MAX, |n| n.min(1 << 40) << 20);
-        want.since = ago("newer_than_days").unwrap_or(0);
-        want.until = ago("older_than_days").unwrap_or(u32::MAX);
+        want.min = mb("min_mb")?.unwrap_or(0);
+        want.max = mb("max_mb")?.unwrap_or(u64::MAX);
+        want.since = ago("newer_than_days")?.unwrap_or(0);
+        want.until = ago("older_than_days")?.unwrap_or(u32::MAX);
         want.name(args["name"].as_str().unwrap_or_default());
         want.dirs = dirs;
         let (seen, id) = self.look(args, prog)?;
         let t = &seen.tree;
-        let hits = search::find(t, id, &want, number(args, "limit", 30, 500) as usize);
+        let hits = search::find(t, id, &want, most);
         let mut out = format!("{} Treffer in {}, zusammen {} belegt\n\n", hits.count, t.label(id), human(hits.sum));
         for &i in &hits.ids {
             let when = match t.mtime(i) {
@@ -208,7 +247,7 @@ impl Server {
         if t.is_remote() {
             return Err("only for this computer, not for servers".into());
         }
-        let most = number(args, "limit", 10, 500) as usize;
+        let most = number(args, "limit", 10, 500)?;
         let mut out = String::new();
         for g in clean::find(t, now) {
             let ids: Vec<u32> = g.ids.into_iter().filter(|&i| t.is_under(i, id)).collect();
@@ -237,7 +276,7 @@ impl Server {
         }
         let search = Search::new(t, id, now);
         let found = search.run(prog)?;
-        let most = number(args, "limit", 20, 500) as usize;
+        let most = number(args, "limit", 20, 500)?;
         let mut out = format!("{} Dateien gibt es mehrfach, {} zu viel\n\n", found.sets.len(), human(found.sets.iter().map(|s| s.spare()).sum()));
         out += &wiz::twins::list(t, &found, most);
         if found.skipped > 0 {
@@ -266,7 +305,8 @@ impl Server {
                     other => return Err(Refused(-32602, format!("unknown tool {other}"))),
                 };
                 let failed = done.is_err();
-                Ok(json!({"content": [{"type": "text", "text": done.unwrap_or_else(|why| why)}], "isError": failed}))
+                let done = done.map(|text| unknown(params) + &text);
+                Ok(json!({"content": [{"type": "text", "text": cut(done.unwrap_or_else(|why| why))}], "isError": failed}))
             }
             _ => Err(Refused(-32601, format!("unknown method {method}"))),
         }
@@ -448,6 +488,25 @@ mod tests {
         assert!(call(&mut s, "find_files", json!({"path": below, "name": "*.mkv", "max_mb": 0})).0.starts_with("0 Treffer"));
         assert!(call(&mut s, "find_files", json!({"path": root, "name": "*.mkv !alt"})).0.starts_with("1 Treffer"));
         assert!(call(&mut s, "find_files", json!({"path": root, "kind": "x"})).1);
+        // Zahlen auch als Text oder mit Komma, aber nie still verworfen
+        for (args, hits) in [(json!({"older_than_days": "5"}), "0 T"), (json!({"min_mb": 2.5}), "1 T"), (json!({"max_mb": "0.5"}), "1 T"), (json!({"min_mb": null}), "3 T")] {
+            let mut args = args;
+            args["path"] = root.into();
+            let (text, bad) = call(&mut s, "find_files", args);
+            assert!(!bad && text.starts_with(hits), "{text}");
+        }
+        for wrong in [json!("alt"), json!(-1), json!([1]), json!(true)] {
+            let (text, bad) = call(&mut s, "find_files", json!({"path": root, "older_than_days": wrong}));
+            assert!(bad && text.contains("older_than_days"), "{text}");
+        }
+        let (text, bad) = call(&mut s, "find_files", json!({"path": root, "min_size": 5}));
+        assert!(!bad && text.starts_with("(ignored, no such argument: min_size)\n3 Treffer"), "{text}");
+        // ein vertippter Ordner kostet nicht die Messung
+        let (text, bad) = call(&mut s, "scan_disk", json!({"path": top.join("gibt es nicht").to_str().unwrap()}));
+        assert!(bad && text.contains("gibt es nicht") && s.seen.len() == 1, "{text}");
+        let long = cut("ü".repeat(99) + "\n" + &"zeile\n".repeat(50_000));
+        assert!(long.len() < LONG + 200 && long.contains("more lines left out"), "{}", long.len());
+        assert_eq!(cut("kurz".into()), "kurz");
         assert!(call(&mut s, "cleanup_ideas", json!({"path": below})).0.starts_with("Nichts gefunden"));
         assert!(call(&mut s, "find_duplicates", json!({"path": root})).0.starts_with("0 Dateien gibt es mehrfach"));
         // nach der Frist ist der Speicher wieder frei

@@ -62,16 +62,26 @@ pub fn install(msi: &Path, version: &str, admin: bool) -> Result<(), String> {
     }
 }
 
-/// Schritt 2, in wiz.exe mit Adminrechten.
+/// Schritt 2, in wiz.exe mit Adminrechten. Geht das schief, ist wizgui schon zu: dann kommt es mit dem Grund wieder.
 pub fn stage(msi: &Path, version: &str, pid: u32) -> Result<(), String> {
-    let dir = home().ok_or("Programmordner unbekannt")?.join(DIR);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let base = home().ok_or("Programmordner unbekannt")?;
+    let dir = base.join(DIR);
+    prepare(&dir, msi, version, pid).inspect_err(|why| {
+        closed(pid);
+        let _ = std::fs::create_dir_all(&dir);
+        status(&dir, false, why);
+        let _ = Command::new(base.join("wizgui.exe")).current_dir(&base).spawn();
+    })
+}
+
+fn prepare(dir: &Path, msi: &Path, version: &str, pid: u32) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let copy = |from: &Path, to: &str| std::fs::copy(from, dir.join(to)).map(drop).map_err(|e| format!("{}: {e}", from.display()));
     copy(msi, MSI)?;
     copy(&PathBuf::from(format!("{}.sig", msi.display())), &format!("{MSI}.sig"))?;
     copy(&std::env::current_exe().map_err(|e| e.to_string())?, "helfer.exe")?;
-    Command::new(dir.join("helfer.exe")).args(["--update-run", version, &pid.to_string()]).current_dir(&dir).creation_flags(0x0800_0000 | 0x0000_0008).spawn().map_err(|e| format!("Helfer: {e}"))?;
+    Command::new(dir.join("helfer.exe")).args(["--update-run", version, &pid.to_string()]).current_dir(dir).creation_flags(0x0800_0000 | 0x0000_0008).spawn().map_err(|e| format!("Helfer: {e}"))?;
     // Die Kopie reicht. Weg darf nur, was wizgui geladen hat, nicht eine Datei von anderswo
     if let Some(from) = msi.parent().filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("wiz-update-"))) {
         let _ = std::fs::remove_file(msi);
@@ -85,11 +95,8 @@ fn status(dir: &Path, ok: bool, text: &str) {
     let _ = std::fs::write(dir.join("status.txt"), format!("{}\n{text}", if ok { "ok" } else { "fehler" }));
 }
 
-/// Schritt 3, in der Kopie unter `.update`.
-pub fn run_helper(version: &str, pid: u32) {
-    let Some(dir) = home() else { return };
-    let Some(base) = dir.parent().map(Path::to_path_buf) else { return };
-    // auf wizgui warten, sonst wären seine Dateien noch in Gebrauch
+/// Auf wizgui warten, sonst wären seine Dateien noch in Gebrauch.
+fn closed(pid: u32) {
     unsafe {
         let h = OpenProcess(0x0010_0000, 0, pid);
         if h != 0 {
@@ -97,6 +104,13 @@ pub fn run_helper(version: &str, pid: u32) {
             CloseHandle(h);
         }
     }
+}
+
+/// Schritt 3, in der Kopie unter `.update`.
+pub fn run_helper(version: &str, pid: u32) {
+    let Some(dir) = home() else { return };
+    let Some(base) = dir.parent().map(Path::to_path_buf) else { return };
+    closed(pid);
     let (ok, text) = match apply(&dir, &base, version) {
         Ok(text) => (true, text),
         Err(why) => (false, why),
