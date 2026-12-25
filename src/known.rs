@@ -2,7 +2,7 @@
 use crate::Tree;
 use std::path::Component;
 
-const PAGING: (&str, bool, &str) = ("/pagefile.sys", false, "Auslagerungsdatei von Windows. Einstellbar unter „Virtueller Arbeitsspeicher“");
+const PAGING: (&str, bool, &str) = ("/pagefile.sys", false, "Auslagerungsdatei von Windows. Einstellbar in den erweiterten Systemeinstellungen unter „Virtueller Arbeitsspeicher“");
 const RESTORE: (&str, bool, &str) = ("/System Volume Information", true, "Wiederherstellungspunkte von Windows. Einstellbar unter „Computerschutz“");
 
 /// Mit `/` vorn ab der Wurzel des Laufwerks, sonst überall. `*` steht für jeden Namen, `|` trennt
@@ -20,11 +20,14 @@ const KNOWN: &[(&str, bool, &str)] = &[
     ("/Windows/System32/config", true, "Einstellungen von Windows und den Benutzerkonten (Registrierung). Nie von Hand löschen"),
     ("/Windows/servicing", true, "Gebraucht für Updates von Windows. Nie von Hand löschen"),
     ("/ProgramData/Package Cache", true, "Gebraucht, um Programme zu reparieren und zu entfernen. Nie von Hand löschen"),
+    ("/ProgramData/Microsoft/Search", true, "Verzeichnis der Windows-Suche. Kleiner wird es mit weniger Ordnern in den „Indizierungsoptionen“"),
     ("/ProgramData", false, "Gemeinsame Daten von Programmen"),
+    ("/Program Files/WindowsApps", false, "Apps aus dem Store. Entfernen geht in den Windows-Einstellungen unter „Apps“"),
     ("/Recovery", false, "Gebraucht, um Windows wiederherzustellen"),
     ("/Users/*/AppData", false, "Daten und Einstellungen von Programmen"),
     ("/Users/*/AppData/Local/Packages", false, "Daten von Apps aus dem Store"),
     ("/Users/*/AppData/Local/Temp", false, "Temporäre Dateien von Programmen. Was alt ist, zeigt „Aufräumen“"),
+    ("AppData/Local/Microsoft/Outlook", true, "Postfächer von Outlook. Nicht von Hand löschen"),
     ("MobileSync/Backup", true, "Sicherungen von iPhone und iPad"),
     ("ext4.vhdx", false, "Festplatte eines Linux in Windows (WSL). Sie wächst mit, wird aber nicht von selbst kleiner"),
     ("docker_data.vhdx", false, "Festplatte von Docker. Sie wächst mit, wird aber nicht von selbst kleiner"),
@@ -46,14 +49,19 @@ pub fn itself(t: &Tree, i: u32) -> Option<&'static str> {
 }
 
 /// Wo sich in Windows einstellen lässt, wie groß das wird: Beschriftung und was zu öffnen ist.
+#[cfg(windows)]
 pub fn settings(t: &Tree, i: u32) -> Option<(&'static str, String)> {
-    let windows = std::env::var("SystemRoot").ok().filter(|_| cfg!(windows) && !t.is_remote())?;
-    let (text, exe) = match itself(t, i)? {
+    let (text, exe) = match itself(t, i).filter(|_| !t.is_remote())? {
         x if x == PAGING.2 => ("Größe einstellen …", "Performance"),
         x if x == RESTORE.2 => ("Computerschutz öffnen …", "Protection"),
         _ => return None,
     };
-    Some((text, format!(r"{windows}\System32\SystemProperties{exe}.exe")))
+    Some((text, crate::sys::system_dir().join(format!("SystemProperties{exe}.exe")).display().to_string()))
+}
+
+#[cfg(not(windows))]
+pub fn settings(_: &Tree, _: u32) -> Option<(&'static str, String)> {
+    None
 }
 
 /// Gehört das zu einem Spiel, einem Programm oder zum System? Ein Satz dazu, was beim Löschen passiert.
