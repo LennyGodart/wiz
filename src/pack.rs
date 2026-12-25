@@ -51,9 +51,18 @@ pub struct Report {
 /// Geht es hier? Nur auf einem eigenen NTFS-Laufwerk, nie mit dem ganzen Laufwerk oder mit Windows selbst.
 pub fn able(t: &Tree, id: u32) -> bool {
     let path = t.label(id);
-    let system = std::env::var("SystemRoot").unwrap_or_default().to_lowercase();
+    !t.is_remote() && t.exists(id) && t.nodes[id as usize].tag & (LINK | CLOUD) == 0 && !windows_own(&path) && sys::can_pack(&path)
+}
+
+/// Windows selbst, das ganze Laufwerk und was Windows ganz oben darin für sich braucht.
+fn windows_own(path: &str) -> bool {
+    const OWN: [&str; 7] = ["pagefile.sys", "swapfile.sys", "hiberfil.sys", "system volume information", "recovery", "boot", "efi"];
     let low = path.to_lowercase();
-    !t.is_remote() && t.exists(id) && t.nodes[id as usize].tag & (LINK | CLOUD) == 0 && Path::new(&path).parent().is_some() && (system.is_empty() || !Path::new(&low).starts_with(&system)) && sys::can_pack(&path)
+    let system = std::env::var("SystemRoot").unwrap_or_default().to_lowercase();
+    let low = Path::new(&low);
+    let Some(up) = low.parent() else { return true };
+    let name = low.file_name().unwrap_or_default().to_string_lossy();
+    !system.is_empty() && low.starts_with(&system) || up.parent().is_none() && (OWN.contains(&&*name) || name.starts_with('$'))
 }
 
 /// Lohnt es sich, hier überhaupt zu schätzen? Nur, wenn noch kaum etwas gepackt ist.
@@ -174,6 +183,18 @@ pub fn run(items: &[Item], back: bool, prog: &Progress) -> Result<Report, String
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_bleibt_ungepackt() {
+        for p in ["C:\\", "C:\\pagefile.sys", "D:\\$RECYCLE.BIN", "C:\\System Volume Information"] {
+            assert!(windows_own(p), "{p}");
+        }
+        let windows = std::env::var("SystemRoot").unwrap();
+        assert!(windows_own(&windows) && windows_own(&format!("{windows}\\Fonts")));
+        for p in ["C:\\Spiele", "C:\\Spiele\\boot", "C:\\Spiele\\$x", "\\\\server\\frei\\recovery"] {
+            assert_eq!(windows_own(p), p.starts_with("\\\\"), "{p}");
+        }
+    }
 
     #[test]
     fn packen_und_zurueck() {

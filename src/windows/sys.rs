@@ -289,13 +289,18 @@ pub fn show(path: &str) {
     explorer(&format!("/select,\"{path}\""));
 }
 
-/// Die Grundordner von Windows und das eigene Benutzerprofil sind als Ganzes tabu.
+/// Die Grundordner von Windows und das eigene Benutzerprofil sind als Ganzes tabu, einige samt Inhalt.
 pub fn protected(path: &str) -> bool {
     let p = path.to_lowercase();
     let env = |k: &str| std::env::var(k).unwrap_or_default().to_lowercase();
     let disk = env("SystemDrive");
-    let base = ["windows", "users", "program files", "program files (x86)", "programdata", "recovery", "boot", "efi"];
-    p == env("USERPROFILE") || p.strip_prefix(&disk).and_then(|r| r.strip_prefix('\\')).is_some_and(|r| base.contains(&r))
+    let base = [
+        "windows", "users", "program files", "program files (x86)", "programdata", "recovery", "boot", "efi", r"windows\system32", r"windows\syswow64",
+        "pagefile.sys", "swapfile.sys", "hiberfil.sys", "system volume information",
+    ];
+    let deep = [r"windows\winsxs", r"windows\servicing", r"windows\system32\driverstore"];
+    let below = |r: &str| deep.iter().any(|d| r.strip_prefix(d).is_some_and(|x| x.is_empty() || x.starts_with('\\')));
+    p == env("USERPROFILE") || p.strip_prefix(&disk).and_then(|r| r.strip_prefix('\\')).is_some_and(|r| base.contains(&r) || below(r))
 }
 
 /// Läuft wiz mit vollen Adminrechten? (TokenElevation)
@@ -634,6 +639,17 @@ pub fn list_dir(path: &str, ids: bool, mut f: impl FnMut(Entry)) -> (bool, u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grundordner_sind_geschuetzt() {
+        let disk = std::env::var("SystemDrive").unwrap();
+        for p in ["Windows", "windows\\System32", "Windows\\WinSxS\\amd64_x\\a.dll", "pagefile.sys", "Users", "Windows\\System32\\DriverStore\\FileRepository"] {
+            assert!(protected(&format!("{disk}\\{p}")), "{p}");
+        }
+        for p in ["Windows\\Temp", "Windows\\WinSxS2", "Windows\\System32\\LogFiles\\x.etl", "Daten\\pagefile.sys", "Users\\jemand"] {
+            assert!(!protected(&format!("{disk}\\{p}")), "{p}");
+        }
+    }
 
     #[test]
     fn lange_pfade_auch_im_netz() {

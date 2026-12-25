@@ -30,7 +30,17 @@ const KNOWN: &[(&str, bool, &str)] = &[
 ];
 
 /// Ein Satz dazu, was dieser Eintrag ist, oder der bekannte Ordner, in dem er liegt.
-pub fn about(t: &Tree, mut i: u32) -> Option<String> {
+pub fn about(t: &Tree, i: u32) -> Option<String> {
+    let (inside, text) = look(t, i)?;
+    Some(inside.map_or_else(|| text.to_string(), |name| format!("{name}: {text}")))
+}
+
+/// Nur, wenn der Eintrag selbst bekannt ist, nicht bloß der Ordner, in dem er liegt.
+pub fn itself(t: &Tree, i: u32) -> Option<&'static str> {
+    look(t, i).filter(|x| x.0.is_none()).map(|x| x.1)
+}
+
+fn look(t: &Tree, mut i: u32) -> Option<(Option<String>, &'static str)> {
     let mut way: Vec<&str> = Vec::new();
     while i != t.root && way.len() < 4096 {
         way.push(t.name(i));
@@ -44,7 +54,7 @@ pub fn about(t: &Tree, mut i: u32) -> Option<String> {
     (1..=way.len()).rev().find_map(|end| {
         let itself = end == way.len();
         let (_, _, text) = KNOWN.iter().find(|(place, deep, _)| (*deep || itself) && at(place, &way[..end]))?;
-        Some(if itself { text.to_string() } else { format!("{}: {text}", way[end - 1]) })
+        Some(((!itself).then(|| way[end - 1].to_string()), *text))
     })
 }
 

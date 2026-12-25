@@ -619,6 +619,25 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
         item(ui, (Sign::Trash, th.soft), "In den Papierkorb …", "Entf", can, Ask::one(id, false));
     }
     item(ui, (Sign::Close, th.danger), "Endgültig löschen …", "Umschalt+Entf", can, Ask::one(id, true));
+    if !can {
+        rule(ui, th);
+        egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 5 }).show(ui, |ui| {
+            ui.set_width(240.0);
+            let text = ui.painter().layout(fixed(t, id), font(12.0), th.soft, 240.0);
+            ui.add(egui::Label::new(text));
+        });
+    }
+}
+
+/// Warum sich das nicht löschen lässt.
+fn fixed(t: &Tree, id: u32) -> String {
+    if t.is_remote() {
+        return "Auf Servern löscht wiz nichts".into();
+    }
+    if id == t.root {
+        return "Den gescannten Ordner selbst löscht wiz nicht".into();
+    }
+    format!("Geschützt. {}", wiz::known::about(t, id).unwrap_or("Als Ganzes löscht wiz das nicht, nur Einzelnes darin".into()))
 }
 
 /// Was man ins Suchfeld schreiben kann.
@@ -1599,6 +1618,9 @@ impl App {
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, !busy, here, format!("Laufwerk {} scannen", x.name)));
                 let down = here || resp.is_pointer_button_down_on();
                 bevel(ui, &th, r, if resp.hovered() && !down { map::mix(th.raised, th.accent, 0.12) } else { th.raised }, down);
+                if here {
+                    parts::chosen(ui, &th, r);
+                }
                 let push = if down { 1.0 } else { 0.0 };
                 left(ui, r.min.x + 8.0 + push, r.center().y + push, &x.name, if here { strong(13.0) } else { font(13.0) }, th.text, text + 1.0);
                 let full = used as f32 / x.total.max(1) as f32;
@@ -1839,7 +1861,7 @@ impl App {
         let id = egui::Id::unique("suche");
         let place = Rect::from_min_max(pos2((x + 12.0).max(all.max.x - 260.0), all.min.y), pos2(all.max.x, all.min.y + BUTTON));
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt("suchfeld").max_rect(place));
-        let r = field(&mut c, &mut self.query, id, "Suchen, auch *.mp4 >1 GB", place.width(), 26, 24)
+        let r = field(&mut c, &mut self.query, id, "Suchen, z. B. *.mp4 >1 GB", place.width(), 26, 24)
 ;
         Sign::Search.paint(c.painter(), pos2(r.rect.min.x + 14.0, r.rect.center().y), 13.0, th.mute);
         let mut fresh = r.changed();
@@ -2076,7 +2098,7 @@ impl App {
             self.hits = Some(h);
         }
         let h = self.hits.as_ref().unwrap();
-        let title = format!("Name ({} Treffer, {})", num(h.count as u64), bytes(h.sum));
+        let title = format!("Name ({}, {})", files(h.count as u64), bytes(h.sum));
         if self.head(ui, &title, &[("Größe", 72.0, By::Size), ("Geändert", 88.0, By::Date)]) {
             self.hits = Some(self.find(d));
         }
@@ -2102,7 +2124,10 @@ impl App {
                 }
                 left(ui, r.min.x + 28.0, y1, &self.title(t, id), font(13.0), text, r.width() - 28.0 - 168.0);
                 let place = shorten(ui, &t.label(t.nodes[id as usize].parent), font(11.0), r.width() - 36.0);
-                left(ui, r.min.x + 28.0, y2, &place, font(11.0), mute, r.width() - 36.0);
+                let used = left(ui, r.min.x + 28.0, y2, &place, font(11.0), mute, r.width() - 36.0);
+                if let Some(what) = wiz::known::itself(t, id).filter(|_| r.width() - used > 160.0) {
+                    left(ui, r.min.x + 42.0 + used, y2, what, font(11.0), text, r.width() - used - 50.0);
+                }
                 right(ui, r.max.x - 8.0, y1, &bytes(t.weight(id)), font(13.0), text);
                 right(ui, r.max.x - 80.0, y1, sys::fmt_time(t.mtime(id)).get(..10).unwrap_or(""), font(12.0), mute);
                 if resp.clicked() {
@@ -2450,7 +2475,7 @@ impl App {
         }
         let Some((t, id)) = t.and_then(|t| Some((t, self.hover.or(self.sel).filter(|&i| t.exists(i))?))) else {
             let (x, y, w) = cell(ui, r.min.x, end);
-            left(ui, x, y, if d.is_some() { "Klick wählt aus, Doppelklick oder Mausrad öffnet einen Ordner auf der Karte" } else if self.run.is_some() { "Scan läuft" } else { "Bereit" }, font(13.0), th.soft, w);
+            left(ui, x, y, if d.is_some() { "Rechtsklick: öffnen oder löschen. Doppelklick oder Mausrad: auf der Karte in einen Ordner hinein" } else if self.run.is_some() { "Scan läuft" } else { "Bereit" }, font(13.0), th.soft, w);
             return;
         };
         let (a, b) = (t.alloc(id), t.size(id));
@@ -2592,6 +2617,10 @@ impl App {
             }
             if t.partly(id) || t.locked(id) {
                 ui.label(egui::RichText::new(if t.locked(id) { SHUT } else { MORE }).color(th.danger));
+            }
+            if let Some(what) = wiz::known::about(t, id) {
+                let c = if what.contains("löschen") { th.danger } else { th.text };
+                ui.label(egui::RichText::new(what).color(c));
             }
         };
         let close = dialog(ctx, &th, &title, body, |ui, _| {
@@ -2950,7 +2979,7 @@ impl App {
             if ids.iter().any(|&i| removable(t, i)) {
                 acts.push(Act::Ask(Ask { ids, forever: shift, tidy: false }));
             } else {
-                self.say(if t.is_remote() { "Auf Servern löscht wiz nichts" } else { "Grundordner des Systems, das eigene Benutzerverzeichnis und den gescannten Ordner löscht wiz nicht als Ganzes" }, false);
+                self.say(&fixed(t, ids[0]), false);
             }
         }
         if cut && !shift && cfg!(windows) {
@@ -3788,6 +3817,27 @@ mod tests {
         assert!(about("overlay2").unwrap().starts_with("Images und Container"));
         assert!(about("schicht").unwrap().starts_with("overlay2: Images"));
         assert_eq!((about("docker"), about("film.mp4")), (None, None));
+        assert!(wiz::known::itself(&d.tree, s.id("overlay2")).is_some() && wiz::known::itself(&d.tree, s.id("schicht")).is_none());
+    }
+
+    /// Was sich nicht löschen lässt, sagt im Menü auch warum. Vor bekannten Ordnern wird gewarnt.
+    #[test]
+    fn gesperrtes_nennt_den_grund() {
+        let mut s = Stage::set("grund", |d| std::fs::create_dir_all(d.join("docker/volumes/a1")).unwrap());
+        let d = s.app.data.clone().unwrap();
+        let text = |out: egui::FullOutput| -> String {
+            out.shapes.iter().filter_map(|x| if let egui::Shape::Text(t) = &x.shape { Some(t.galley.text().to_owned() + "\n") } else { None }).collect()
+        };
+        assert_eq!(fixed(&d.tree, d.tree.root), "Den gescannten Ordner selbst löscht wiz nicht");
+        s.app.act(&s.ctx.clone(), Ask::one(s.id("volumes"), false));
+        s.step(vec![]);
+        let out = s.step(vec![]);
+        assert!(text(out).contains("Daten der Container von Docker. Nicht löschen"));
+        s.key(K::Escape);
+        assert!(s.app.ask.is_none());
+        s.app.sel = Some(d.tree.root);
+        s.key(K::Delete);
+        assert!(s.app.ask.is_none() && s.app.note.as_ref().unwrap().0.starts_with("Den gescannten Ordner"));
     }
 
     #[test]

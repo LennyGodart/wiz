@@ -73,6 +73,11 @@ pub fn bevel(ui: &Ui, th: &Theme, r: Rect, fill: Color32, down: bool) {
     if down { rim(p, r.shrink(1.0), lo, fill) } else { rim(p, r.shrink(1.0), hi, lo) }
 }
 
+/// Hier gilt gerade diese Auswahl: grüne Kante oben, wie beim Karteireiter.
+pub fn chosen(ui: &Ui, th: &Theme, r: Rect) {
+    ui.painter().rect_filled(Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2(r.width() - 2.0, 2.0)), 0, th.accent);
+}
+
 /// Eingelassene Fläche für Listen, Karte und Felder.
 pub fn sunk(ui: &Ui, th: &Theme, r: Rect, fill: Color32) {
     ui.painter().rect_filled(r, 0, fill);
@@ -123,6 +128,9 @@ impl Button<'_> {
         let down = self.down || resp.is_pointer_button_down_on();
         let c = if self.off { th.panel } else if resp.hovered() && !down { mix(fill, if th.dark { Color32::WHITE } else { th.accent }, 0.10) } else { fill };
         bevel(ui, th, r, c, down);
+        if self.down {
+            chosen(ui, th, r);
+        }
         let push = if down { 1.0 } else { 0.0 };
         let mut x = (r.center().x - inside / 2.0 + push).round();
         let y = r.center().y + push;
