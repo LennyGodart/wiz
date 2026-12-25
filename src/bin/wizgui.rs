@@ -504,6 +504,9 @@ struct App {
     quiet: Option<Quiet>,
     /// Hier lassen sich keine einzelnen Änderungen holen.
     still: bool,
+    /// im Zufallstest: Nur in diesem Ordner darf etwas gelesen oder gelöscht werden
+    #[cfg(test)]
+    cage: Option<std::path::PathBuf>,
 }
 
 // ---------- Bausteine ----------
@@ -709,6 +712,8 @@ impl App {
             away: None,
             quiet: None,
             still: false,
+            #[cfg(test)]
+            cage: None,
         }
     }
 
@@ -1122,7 +1127,22 @@ impl App {
         self.scroll = true;
     }
 
+    /// Was der Zufallstest nicht darf: andere Ordner, andere Programme, Einstellungen.
+    #[cfg(test)]
+    fn caged(&self, a: &Act) -> bool {
+        let inside = |p: &str, c: &std::path::Path| std::path::Path::new(p).starts_with(c) && !p.contains("..");
+        self.cage.as_ref().is_some_and(|c| match a {
+            Act::Scan(p) | Act::Full(p) => !inside(p, c),
+            Act::Open(_) | Act::Explorer(_) | Act::Cut(_) | Act::Again(true) | Act::Updates | Act::Admin | Act::Undo | Act::Restore(_) => true,
+            _ => false,
+        })
+    }
+
     fn act(&mut self, ctx: &egui::Context, a: Act) {
+        #[cfg(test)]
+        if self.caged(&a) {
+            return;
+        }
         let path = |s: &Self, id: u32| s.data.as_ref().map(|d| d.tree.label(id)).unwrap_or_default();
         // auf Servern wird nur angeschaut
         if matches!(a, Act::Open(_) | Act::Explorer(_) | Act::Ask(..) | Act::Delete(..) | Act::Restore(..)) && self.data.as_ref().is_some_and(|d| d.tree.is_remote()) {
@@ -2082,6 +2102,7 @@ impl App {
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Karte der Dateien"));
         if t.weight(self.root) == 0 {
             ui.painter().text(area.center(), Align2::CENTER_CENTER, "Hier liegt nichts", font(13.0), th.soft);
+            self.anim = None; // hält sonst das alte Bild fest
             return;
         }
         let key = map::Key { root: self.root, px, focus: self.focus, aged: self.aged, query: self.query.clone(), dark: th.dark, version: self.version };
@@ -2490,6 +2511,16 @@ impl App {
     /// Löschen im Hintergrund starten. `close` nennt Programme, die vorher beendet werden sollen.
     fn remove(&mut self, ctx: &egui::Context, w: Wish, close: Option<Trouble>) {
         (self.ask, self.stuck) = (None, None);
+        #[cfg(test)]
+        if let Some(c) = &self.cage {
+            for x in &w.list {
+                let p = std::path::Path::new(&x.path);
+                assert!(p.starts_with(c) && p != c && !x.path.contains(".."), "außerhalb: {}", x.path);
+            }
+            if !w.forever || close.is_some() {
+                return;
+            }
+        }
         if self.moving() || self.run.is_some() {
             return self.say("Erst fertig werden lassen, dann löschen", false);
         }
@@ -2929,7 +2960,8 @@ mod tests {
                 if self.app.run.is_none() && self.app.anim.is_none() && !self.app.tidy.busy() && i > 3 {
                     return;
                 }
-                assert!(i < 500, "wird nicht fertig");
+                let a = &self.app;
+                assert!(i < 500, "wird nicht fertig: Scan {}, Karte {}, Aufräumen {}, Meldung {:?}", a.run.is_some(), a.anim.is_some(), a.tidy.busy(), a.note.as_ref().map(|n| &n.0));
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
@@ -2963,6 +2995,125 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// Wild klicken, tippen, löschen und neu lesen, während sich der Ordner von außen ändert. Danach muss
+    /// noch alles stimmen. Länger und mit anderem Zufall: `WIZ_AFFE=200000 WIZ_ZUFALL=5`.
+    #[test]
+    fn affe() {
+        let read = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+        let (steps, seed) = (read("WIZ_AFFE").unwrap_or(1500), read("WIZ_ZUFALL").unwrap_or(1));
+        let mut s = Stage::set(&format!("affe{seed}"), |_| ());
+        s.app.cage = Some(s.dir.clone());
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut any = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as usize % n
+        };
+        const KEYS: [K; 22] = [
+            K::F5, K::Delete, K::Enter, K::Enter, K::Escape, K::Backspace, K::ArrowUp, K::ArrowDown, K::ArrowLeft, K::ArrowRight, K::Home, K::End, K::PageDown, K::PageUp, K::Tab, K::F1,
+            K::A, K::F, K::Num1, K::Num2, K::Num3, K::Num4,
+        ];
+        const WORDS: [&str; 14] = ["*.mp4", ">1 MB", "a", "!", "\"", "<", ">", "|", " ", "ß", "*", "7 Tage", "!gross", "\\"];
+        const NAMES: [&str; 10] = ["film.mp4", "Übung", "a", "a.txt", "node_modules", "package.json", "package-lock.json", "Cache", "x y.zip", "日本.iso"];
+        let mut size = vec2(1440.0, 900.0);
+        // Scans, gelöscht, Rückfragen, Aufräumen, in Ordner hinein, Filter, Suche
+        let mut did = [0; 7];
+        for n in 0..steps {
+            let mods = match any(6) {
+                0 => Modifiers::CTRL | Modifiers::COMMAND,
+                1 => Modifiers::SHIFT,
+                2 => Modifiers::ALT,
+                _ => Modifiers::NONE,
+            };
+            let mut events = vec![Event::ModifiersChanged(mods)];
+            match any(20) {
+                0..=7 => {
+                    let at = pos2(any(size.x as usize) as f32, any(size.y as usize) as f32);
+                    events.push(Event::PointerMoved(at));
+                    let button = [PointerButton::Primary, PointerButton::Primary, PointerButton::Primary, PointerButton::Secondary, PointerButton::Extra1, PointerButton::Extra2][any(6)];
+                    for _ in 0..1 + any(2) {
+                        for pressed in [true, false] {
+                            events.push(Event::PointerButton { pos: at, button, pressed, modifiers: mods });
+                        }
+                    }
+                }
+                8..=13 => {
+                    let key = KEYS[any(KEYS.len())];
+                    for pressed in [true, false] {
+                        events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods });
+                    }
+                }
+                14 => events.push(Event::Text(WORDS[any(WORDS.len())].into())),
+                15 => events.push(Event::MouseWheel { source: egui::MouseWheelSource::Wheel, unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, any(9) as f32 - 4.0), phase: egui::TouchPhase::Move, modifiers: mods }),
+                16 => events.push(Event::Cut),
+                17 => {
+                    // von außen: etwas kommt dazu, verschwindet oder heißt anders
+                    let dirs = ["", "gross", "gross/innen", "klein", "klein/node_modules", "Übung", "a"];
+                    let dir = s.dir.join(dirs[any(dirs.len())]);
+                    let (one, two) = (dir.join(NAMES[any(NAMES.len())]), dir.join(NAMES[any(NAMES.len())]));
+                    match any(5) {
+                        0 => _ = std::fs::create_dir_all(&one),
+                        1 => _ = std::fs::rename(&one, &two),
+                        2 => _ = std::fs::remove_file(&one).or_else(|_| std::fs::remove_dir_all(&one)),
+                        _ => _ = std::fs::write(&one, vec![any(3) as u8; any(3_000_000)]),
+                    }
+                }
+                18 => size = [vec2(1440.0, 900.0), vec2(700.0, 420.0), vec2(2560.0, 1400.0), vec2(960.0, 600.0)][any(4)],
+                _ => s.time += any(4) as f64,
+            }
+            if any(300) == 0 {
+                same_as_fresh(&mut s);
+            }
+            s.time += 0.02;
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), time: Some(s.time), events, ..Default::default() };
+            let now = |a: &App| [a.run.is_some(), a.bin.is_some(), a.ask.is_some(), a.tab == Tab::Tidy, a.root != a.data.as_ref().map_or(0, |d| d.tree.root), a.focus != Focus::All, !a.query.is_empty()];
+            let was = now(&s.app);
+            s.ctx.run_ui(raw, |ui| s.app.frame(ui)).textures_delta.clear();
+            did.iter_mut().zip(was).zip(now(&s.app)).for_each(|((n, was), is)| *n += (is && !was) as u32);
+            // jede dritte Rückfrage bestätigen, aber nie über den echten Papierkorb
+            if s.app.ask.is_some() && any(3) == 0 {
+                let a = Ask { forever: true, ..s.app.ask.take().unwrap() };
+                s.app.act(&s.ctx.clone(), Act::Delete(a));
+                did[1] += s.app.bin.is_some() as u32;
+            }
+            let Some(d) = &s.app.data else { continue };
+            let t = &d.tree;
+            let there = |i: u32| (i as usize) < t.nodes.len() && t.exists(i);
+            assert!(t.dir(s.app.root).is_some(), "Schritt {n}: Die Karte zeigt einen Ordner, den es nicht gibt");
+            assert!(s.app.sel.iter().chain(&s.app.more).all(|&i| there(i)), "Schritt {n}: ausgewählt ist etwas, das es nicht gibt");
+        }
+        eprintln!("Zufall {seed}: {did:?}");
+        assert!(steps < 4000 || did.iter().all(|&n| n > 0), "Das meiste kam nie dran: {did:?}");
+        same_as_fresh(&mut s);
+    }
+
+    /// Zur Ruhe kommen, die Änderungen holen, mit einem frischen Scan vergleichen.
+    fn same_as_fresh(s: &mut Stage) {
+        for _ in 0..500 {
+            s.key(K::Escape);
+            if s.app.run.is_none() && !s.app.moving() && s.app.ask.is_none() && s.app.stuck.is_none() && !s.app.help {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.settle();
+        s.step(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        let path = s.dir.display().to_string();
+        s.app.act(&s.ctx.clone(), Act::Scan(path.clone()));
+        assert!(s.app.run.is_some(), "F5 geht nicht mehr: {:?}", s.app.note);
+        s.settle();
+        let list = |t: &Tree| {
+            let ids = (0..t.nodes.len() as u32).filter(|&i| t.exists(i) && t.is_under(i, t.root));
+            let mut v: Vec<_> = ids.map(|i| (t.label(i), t.size(i), t.alloc(i), t.mtime(i), t.dir(i).map(|d| (d.files, t.kids(i).len())))).collect();
+            v.sort();
+            v
+        };
+        let (old, new) = (list(&s.app.data.as_ref().unwrap().tree), list(&wiz::scan(&path, &Progress::default()).unwrap()));
+        let wrong: Vec<_> = old.iter().filter(|x| !new.contains(x)).chain(new.iter().filter(|x| !old.contains(x))).collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

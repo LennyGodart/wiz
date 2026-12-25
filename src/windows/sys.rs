@@ -505,21 +505,22 @@ impl Edges {
 }
 
 /// Einen Ordner auflisten. Attribut 0x400 steht nur bei echten Verknüpfungen, nicht bei Ordnern aus
-/// der Cloud. `ids`: auch die Kennungen, das kann nicht jedes Dateisystem. Liefert false, wenn er
-/// sich nicht (ganz) lesen lässt.
-pub fn list_dir(path: &str, ids: bool, mut f: impl FnMut(Entry)) -> bool {
+/// der Cloud. `ids`: auch die Kennungen, das kann nicht jedes Dateisystem. Liefert, ob er sich ganz
+/// lesen ließ, und sein eigenes Datum (0 = unbekannt): Im Ordner darüber steht es erst verspätet.
+pub fn list_dir(path: &str, ids: bool, mut f: impl FnMut(Entry)) -> (bool, u32) {
     // FILE_ID_EXTD_DIR_INFO oder FILE_FULL_DIR_INFO: (weiter, von vorn), Name, Art der Verknüpfung
     let ((go_on, from_start), text, tag) = if ids { ((19, 20), 88, 68) } else { ((14, 15), 68, 64) };
     const NO_MORE_FILES: u32 = 18;
     const NOTHING_THERE: u32 = 2; // ganz leeres Laufwerk
-    let Some(dir) = open_existing(path, 1, 0) else { return false };
+    let Some(dir) = open_existing(path, 1, 0) else { return (false, 0) };
+    let mut own = 0;
     BATCH.with_borrow_mut(|Batch { raw, name }| {
         raw.resize(32 << 10, 0);
         let len = raw.len() * 8;
         let mut class = from_start;
         loop {
             if unsafe { GetFileInformationByHandleEx(dir.0, class, raw.as_mut_ptr().cast(), len as u32) } == 0 {
-                return matches!(unsafe { GetLastError() }, NO_MORE_FILES | NOTHING_THERE);
+                return (matches!(unsafe { GetLastError() }, NO_MORE_FILES | NOTHING_THERE), own);
             }
             class = go_on;
             let mut rest = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), len) };
@@ -533,9 +534,12 @@ pub fn list_dir(path: &str, ids: bool, mut f: impl FnMut(Entry)) -> bool {
                 if attrs & 0x400 != 0 && u32le(rest, tag) & 0x2000_0000 == 0 {
                     attrs &= !0x400;
                 }
-                if name != "." && name != ".." {
+                let mtime = unix(u64le(rest, 24));
+                if name == "." {
+                    own = mtime;
+                } else if name != ".." {
                     let alloc = if attrs & 0x10 != 0 { 0 } else { u64le(rest, 48) };
-                    f(Entry { name, attrs, size: u64le(rest, 40), alloc, mtime: unix(u64le(rest, 24)), twin: 0, id: if ids { u64le(rest, 72) } else { 0 } });
+                    f(Entry { name, attrs, size: u64le(rest, 40), alloc, mtime, twin: 0, id: if ids { u64le(rest, 72) } else { 0 } });
                 }
                 if next == 0 {
                     break;
@@ -562,7 +566,7 @@ mod tests {
                     same &= file_id(&format!(r"{dir}\{}", e.name)).is_none_or(|x| x.1 == e.id);
                 }
                 all.push((e.name.to_owned(), sub, if sub { 0 } else { e.size }));
-            }));
+            }).0);
             assert!(same, "falsche Kennung");
             all.sort();
             all
@@ -579,7 +583,14 @@ mod tests {
             .collect();
         want.sort();
         assert!(ours.len() > 1000 && ours == want);
-        assert!(!list_dir(r"C:\gibt es nicht", false, |_| ()));
+        assert_eq!(list_dir(r"C:\gibt es nicht", false, |_| ()), (false, 0));
+        // Gerade ist etwas verschwunden: Das Datum des Ordners muss sofort stimmen
+        let d = std::env::temp_dir().join(format!("wiz-datum-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("weg")).unwrap();
+        std::fs::remove_dir(d.join("weg")).unwrap();
+        let when = unix(std::os::windows::fs::MetadataExt::last_write_time(&std::fs::metadata(&d).unwrap()));
+        assert_eq!(list_dir(&d.to_string_lossy(), true, |_| ()), (true, when));
+        std::fs::remove_dir(&d).unwrap();
     }
 
     #[test]

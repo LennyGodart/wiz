@@ -237,9 +237,10 @@ pub fn file_size(path: &str) -> Option<(u64, u64)> {
 }
 
 /// Einen Ordner auflisten. Attribut 0x10 = Ordner, 0x400 = dort fängt ein anderes Dateisystem an.
-/// Liefert false, wenn er sich nicht lesen lässt.
-pub fn list_dir(path: &str, _: bool, mut f: impl FnMut(Entry)) -> bool {
-    let (Ok(me), Ok(list)) = (std::fs::metadata(path), std::fs::read_dir(path)) else { return false };
+/// Liefert, ob er sich ganz lesen ließ, und sein eigenes Datum.
+pub fn list_dir(path: &str, _: bool, mut f: impl FnMut(Entry)) -> (bool, u32) {
+    let date = |m: &std::fs::Metadata| m.mtime().clamp(0, u32::MAX as i64) as u32;
+    let (Ok(me), Ok(list)) = (std::fs::metadata(path), std::fs::read_dir(path)) else { return (false, 0) };
     let mut ok = true;
     for e in list {
         let Ok(e) = e else {
@@ -254,9 +255,9 @@ pub fn list_dir(path: &str, _: bool, mut f: impl FnMut(Entry)) -> bool {
             _ => 0,
         };
         let twin = if !m.is_dir() && m.nlink() > 1 { m.ino() ^ m.dev().wrapping_mul(0x9E37_79B9_7F4A_7C15) } else { 0 };
-        f(Entry { name: &e.file_name().to_string_lossy(), attrs, size: m.size(), alloc: m.blocks() * 512, mtime: m.mtime().clamp(0, u32::MAX as i64) as u32, twin, id: 0 });
+        f(Entry { name: &e.file_name().to_string_lossy(), attrs, size: m.size(), alloc: m.blocks() * 512, mtime: date(&m), twin, id: 0 });
     }
-    ok
+    (ok, date(&me))
 }
 
 /// Was sich nie als Ganzes löschen lässt: die Grundordner des Systems, Benutzerordner, eingehängte Laufwerke.

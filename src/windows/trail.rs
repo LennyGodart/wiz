@@ -206,9 +206,11 @@ pub fn look(old: &Tree, prog: &Progress, t0: Instant) -> Result<News, String> {
 
     // Zurückgeholt bekommt so ein Ordner eine neue Nummer, zu seiner Kennung darf es dann nur die geben
     let holes = trail.dirs.par_iter().map(|d| d.1).filter(|&d| old.nodes[d as usize].name == 0).collect();
-    let Shared { store, dirs, errors, .. } = all;
+    let Shared { store, dirs, errors, dates, .. } = all;
     let (fresh, errors) = (dirs.unwrap().into_inner().unwrap(), errors.into_inner());
-    Ok(News { read, items: store.done(), names, fresh, holes, errors, from: trail.next, next, open, t0 })
+    let mut items = store.done();
+    dates.into_inner().unwrap().iter().for_each(|d| items[d.0 as usize].mtime = d.1);
+    Ok(News { read, items, names, fresh, holes, errors, from: trail.next, next, open, t0 })
 }
 
 /// Eintragen und Summen neu rechnen. Der Baum wird dabei selbst geändert: Eine Kopie bräuchte bei
@@ -217,6 +219,7 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, error
     let mut trail = t.trail.take().filter(|t| t.next == from).expect("Änderungen zu einem anderen Stand");
     let mut known = std::mem::take(&mut t.known);
     let had = known.len();
+    let root = t.root;
     let (nodes, arena, kids) = t.raw();
     let mut count = 0u64;
     let mut free: Vec<u32> = Vec::new();
@@ -229,6 +232,7 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, error
     let mut place = vec![NONE; items.len()];
     let mut tops: Vec<(u32, Range<usize>)> = Vec::new();
     let mut missed: Vec<(u64, u32)> = Vec::new();
+    let mut dates: Vec<(u32, u32)> = Vec::new();
     for (id, d, b) in read {
         let all = b.first as usize..(b.first + b.len) as usize;
         // schon mit dem Ordner darüber verschwunden, oder jetzt unlesbar: dann bleibt es, wie es war
@@ -248,7 +252,10 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, error
             let Some(&k) = had.get(name).filter(|&&k| nodes[k as usize].is_dir() == n.is_dir() && !new.contains(&(i as u32))) else { continue };
             had.remove(name);
             let was = nodes[k as usize];
-            let now = Node { name: was.name, ..*n };
+            let mut now = Node { name: was.name, ..*n };
+            if now.is_dir() {
+                now.mtime = now.mtime.max(was.mtime); // hier steht das Datum eines Ordners oft noch nicht
+            }
             count += (now != was) as u64;
             nodes[k as usize] = now;
             place[i] = OFF; // erledigt
@@ -268,10 +275,17 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, error
             gone.extend_from_slice(kids(i));
         }
         tops.push((d, all));
+        dates.push((d, b.when));
     }
     // erst jetzt steht fest, welche Ordner es noch gibt
     for (_, all) in tops.extract_if(.., |(d, _)| nodes[*d as usize].name == 0) {
         place[all].fill(OFF);
+    }
+    for (d, when) in dates {
+        let n = &mut nodes[d as usize];
+        if n.name != 0 && d != root && when > 0 {
+            n.mtime = when;
+        }
     }
     // Hunderttausende Ordner durchgehen nur, wenn es sein muss
     if lost.iter().any(|&l| l != 0) {
@@ -342,7 +356,7 @@ mod tests {
             .filter(|&i| t.exists(i) && i != t.root)
             .map(|i| {
                 let n = &t.nodes[i as usize];
-                (t.label(i), n.is_dir(), n.size, n.alloc, if n.is_dir() { 0 } else { n.mtime })
+                (t.label(i), n.is_dir(), n.size, n.alloc, n.mtime)
             })
             .collect();
         v.sort();

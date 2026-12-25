@@ -117,7 +117,7 @@ fn check(path: &str, count: usize) -> Result<(), String> {
         let p = t.path_of(d);
         let mut ours: HashMap<String, u32> = t.kids(d).iter().map(|&k| (t.name(k).to_string(), k)).collect();
         let mut found = Vec::new();
-        if !wiz::sys::list_dir(&p.to_string_lossy(), false, |e| found.push((e.name.to_string(), e.attrs, e.size, e.alloc))) {
+        if !wiz::sys::list_dir(&p.to_string_lossy(), false, |e| found.push((e.name.to_string(), e.attrs, e.size, e.alloc))).0 {
             locked += 1;
             continue;
         }
