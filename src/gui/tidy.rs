@@ -265,7 +265,7 @@ impl Tidy {
             let ids: Vec<u32> = self.found.iter().flat_map(|f| f.archives.iter().map(|z| z.file.id)).collect();
             if !ids.is_empty() {
                 // gleich über den doppelten Dateien, mit denen sie gesucht wurden
-                all.push(Group { name: ARCHIVES, hint: "Der ganze Inhalt liegt unverändert daneben. Selbst gepackte zum Weitergeben behalten", how: How::Delete, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids, age: 0 });
+                all.push(Group { name: ARCHIVES, hint: "Der ganze Inhalt liegt unverändert daneben. Selbst gepackte zum Weitergeben behalten", how: How::Delete, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids, age: 0, young: 0 });
             }
             self.groups = Some(all);
             self.prune();
@@ -548,7 +548,7 @@ impl App {
             Line::Group(i) => {
                 let g = &y.groups.as_ref().unwrap()[i];
                 let tick = (!matches!(g.how, How::Windows | How::Pick)).then(|| y.state(g.ids.iter().copied(), 0));
-                View { level: 0.0, name: g.name.into(), below: g.hint.into(), size: Some(g.sum), side: entries(g.ids.len()), tick, fold: Some(Fold::Group(g.name)), id: None }
+                View { level: 0.0, name: g.name.into(), below: g.text(bytes), size: Some(g.sum), side: entries(g.ids.len()), tick, fold: Some(Fold::Group(g.name)), id: None }
             }
             Line::Item(g, id) => {
                 let g = &y.groups.as_ref().unwrap()[g];
@@ -1018,7 +1018,7 @@ mod tests {
         s.app.tab = Tab::Tidy;
         s.step(vec![]);
         let copies: Vec<u32> = s.app.tidy.sets()[0].files.iter().map(|f| f.id).collect();
-        let list = |how, name| Group { name, hint: "", how, sum: 1, ids: copies.clone(), age: 0 };
+        let list = |how, name| Group { name, hint: "", how, sum: 1, ids: copies.clone(), age: 0, young: 0 };
         s.app.tidy.groups = Some(vec![list(How::Empty, "oben")]);
         s.app.tidy.open = [Fold::Group("oben"), Fold::Group(TWINS), Fold::Set(copies[0])].into();
         s.key(K::Home);

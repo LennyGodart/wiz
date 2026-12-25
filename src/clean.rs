@@ -29,6 +29,15 @@ pub struct Group {
     pub sum: u64,
     /// steht hier nur, weil sich so viele Tage nichts daran geändert hat, 0: egal
     pub age: u32,
+    /// daneben liegt noch so viel, das jünger ist
+    pub young: u64,
+}
+
+impl Group {
+    /// Was darunter steht. Bei viel Jüngerem auch das, sonst sieht es aus, als hätte wiz etwas übersehen.
+    pub fn text(&self, size: impl Fn(u64) -> String) -> String {
+        if self.young < 1 << 30 { self.hint.into() } else { format!("Reste, seit einer Woche nicht verändert. {} daneben sind jünger", size(self.young)) }
+    }
 }
 
 /// Sehr große Auslagerungsdatei: Name, Erklärung. Windows lässt sie bis zum Dreifachen des Arbeitsspeichers wachsen.
@@ -38,6 +47,7 @@ const PAGING: (&str, &str) = ("Sehr große Auslagerungsdatei", "Kleiner einstell
 const LEAST: u64 = 1 << 20;
 /// Hier zählt auch Kleines: Davon liegen oft Tausende da und bremsen jeden Scan. In Windows/Temp fehlen meist die Rechte.
 const CRUMBS: &str = if cfg!(windows) { "Users/*/AppData/Local/Temp/*" } else { "" };
+const TEMP: &str = "Temporäre Dateien";
 const DAY: u32 = 86_400;
 
 /// Feste Orte ab der Wurzel des Laufwerks. `*` steht für jeden Namen, `*-ende` für jeden mit diesem
@@ -63,7 +73,7 @@ const BIN: (&str, &str) = ("Papierkorb", "Gelöschtes, das noch Platz belegt. Vo
 const PLACES: &[Places] = &[
     Places { name: BIN.0, hint: BIN.1, how: How::Delete, age: 0, ext: &[], at: &["$Recycle.Bin/*/*"] },
     Places {
-        name: "Temporäre Dateien",
+        name: TEMP,
         hint: "Reste von Programmen, seit mindestens einer Woche nicht verändert",
         how: How::Delete,
         age: 7,
@@ -400,7 +410,7 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
         let mine = |i: &u32| !bin || if cfg!(windows) { t.name(t.nodes[*i as usize].parent) == sys::sid() && t.name(*i).starts_with("$R") } else { own(i) };
         let kind = |i: &u32| p.ext.is_empty() || !t.is_dir(*i) && p.ext.iter().any(|e| t.exts.get(t.nodes[*i as usize].ext() as usize).is_some_and(|x| x.name == *e));
         let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(p, *i) && kind(i) && mine(i) && !own_things(i) && taken.insert(*i)).collect();
-        groups.push(Group { name: p.name, hint: p.hint, how: p.how, ids, sum: 0, age: p.age });
+        groups.push(Group { name: p.name, hint: p.hint, how: p.how, ids, sum: 0, age: p.age, young: 0 });
     }
     const BROWSER: usize = PROJECTS.len();
     let kind = |i| if browser(t, i) { Some(BROWSER) } else { project(t, i) };
@@ -410,7 +420,7 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
         g.ids.extend(found.iter().filter(|f| f.1 == BROWSER).map(|f| f.0));
     }
     for (k, (name, hint)) in PROJECTS.into_iter().enumerate() {
-        groups.push(Group { name, hint, how: How::Delete, ids: found.iter().filter(|f| f.1 == k).map(|f| f.0).collect(), sum: 0, age: 0 });
+        groups.push(Group { name, hint, how: How::Delete, ids: found.iter().filter(|f| f.1 == k).map(|f| f.0).collect(), sum: 0, age: 0, young: 0 });
     }
     let crumbs: HashSet<u32> = locate(t, CRUMBS).into_iter().collect();
     for g in &mut groups {
@@ -427,12 +437,15 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
         });
         g.ids.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
         g.sum = g.ids.iter().map(|&i| t.alloc(i)).sum();
+        if g.name == TEMP {
+            g.young = crumbs.iter().map(|&i| t.alloc(i)).sum::<u64>().saturating_sub(g.sum);
+        }
     }
     let mut ids: Vec<u32> = OLD.at.iter().flat_map(|at| locate(t, at)).filter(|&i| t.alloc(i) >= LEAST && old(&OLD, i) && !taken.contains(&i)).collect();
     ids.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
-    groups.push(Group { name: OLD.name, hint: OLD.hint, how: OLD.how, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids, age: OLD.age });
+    groups.push(Group { name: OLD.name, hint: OLD.hint, how: OLD.how, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids, age: OLD.age, young: 0 });
     let ids: Vec<u32> = locate(t, "pagefile.sys").into_iter().filter(|&i| cfg!(windows) && oversized(t.alloc(i), sys::memory())).collect();
-    groups.push(Group { name: PAGING.0, hint: PAGING.1, how: How::Windows, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids, age: 0 });
+    groups.push(Group { name: PAGING.0, hint: PAGING.1, how: How::Windows, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids, age: 0, young: 0 });
     groups.retain(|g| g.sum >= LEAST);
     groups.sort_by_key(|g| (g.how == How::Pick, std::cmp::Reverse(g.sum)));
     groups
@@ -591,6 +604,10 @@ mod tests {
         list.extend(home);
         assert_eq!(names(&build(r"C:\Users\ich", &list)), want);
         assert_eq!(names(&build(r"C:\Daten\ich", &list)), []);
+        let mut much = list.clone();
+        much.push((40, 4, "frisch", 5 << 30, fresh));
+        let texts = |list| find(&build(r"C:\Users\ich", list), NOW)[0].text(crate::human);
+        assert!(texts(&much).ends_with("5.0 GB daneben sind jünger") && texts(&list).starts_with("Reste von Programmen"), "{}", texts(&much));
         // auch Kleines im eigenen Temp-Ordner, aber nicht in dem von Windows
         let mut tiny = list.clone();
         tiny.extend([(40, 4, "krümel", 0, stale), (41, 40, "x", 7, stale), (42, 4, "krümel.neu", 7, fresh)]);

@@ -79,7 +79,7 @@ fn tidy(path: &str, most: usize) -> Result<String, String> {
         out += "Nichts gefunden, was meistens weg kann\n";
     }
     for g in &groups {
-        let _ = writeln!(out, "{:>10}  {}\n            {}", human(g.sum), g.name, g.hint);
+        let _ = writeln!(out, "{:>10}  {}\n            {}", human(g.sum), g.name, g.text(human));
         for &i in g.ids.iter().take(most) {
             let _ = writeln!(out, "{:>22}  {}", human(t.alloc(i)), wiz::clean::origin(&t, i).map_or_else(|| t.label(i), |o| o.0));
         }
