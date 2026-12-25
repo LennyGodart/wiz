@@ -117,6 +117,9 @@ pub(crate) fn twofold(path: &str) -> bool {
 /// Eingabe -> Pfad. „C:“ allein hieße „aktueller Ordner auf C:“, gemeint ist das ganze Laufwerk.
 pub fn fix_drive(input: &str) -> PathBuf {
     let clean = &spelled(input.trim().trim_matches('"'));
+    // `\\?\C:\x` ist dasselbe wie `C:\x`, außer Windows käme ohne den Anfang woanders heraus
+    let short = clean.strip_prefix(r"\\?\").filter(|r| cfg!(windows) && r.as_bytes().get(1) == Some(&b':') && !sys::odd(r));
+    let clean = short.unwrap_or(clean);
     match clean.as_bytes() {
         [letter, b':'] if cfg!(windows) && letter.is_ascii_alphabetic() => format!("{clean}\\").into(),
         _ => clean.into(),
@@ -346,6 +349,9 @@ mod tests {
         if cfg!(windows) {
             let system = std::env::var("SystemRoot").unwrap();
             assert_eq!(fix_drive("\"%systemroot%\\Fonts\""), PathBuf::from(format!("{system}\\Fonts")));
+            for (input, want) in [(r"\\?\C:\Users", r"C:\Users"), (r"\\?\C:", r"C:\"), (r"\\?\C:\x.", r"\\?\C:\x."), (r"\\?\UNC\nas\x", r"\\?\UNC\nas\x")] {
+                assert_eq!(fix_drive(input), PathBuf::from(want));
+            }
             assert_eq!(fix_drive("9% %SystemRoot%"), PathBuf::from(format!("9% {system}")));
             assert_eq!(fix_drive("%SystemDrive%"), PathBuf::from(format!("{}\\", std::env::var("SystemDrive").unwrap())));
         }

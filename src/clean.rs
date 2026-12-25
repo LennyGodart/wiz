@@ -27,6 +27,8 @@ pub struct Group {
     /// größte zuerst
     pub ids: Vec<u32>,
     pub sum: u64,
+    /// steht hier nur, weil sich so viele Tage nichts daran geändert hat, 0: egal
+    pub age: u32,
 }
 
 /// Sehr große Auslagerungsdatei: Name, Erklärung. Windows lässt sie bis zum Dreifachen des Arbeitsspeichers wachsen.
@@ -339,6 +341,40 @@ fn ahead(t: &Tree, i: u32, now: u32) -> bool {
     false
 }
 
+/// Hat sich auch auf der Platte seit `days` Tagen nichts daran geändert? Der Scan kann Stunden her sein. Was
+/// inzwischen weg ist, zählt nicht. Was sich nicht prüfen lässt, gilt als geändert.
+pub fn rested(path: &str, days: u32) -> bool {
+    let long = std::time::Duration::from_secs(days as u64 * DAY as u64);
+    let Some(limit) = std::time::SystemTime::now().checked_sub(long) else { return false };
+    let mut open = vec![std::path::PathBuf::from(sys::exact(path))];
+    while let Some(p) = open.pop() {
+        match look(&p, limit, &mut open) {
+            Ok(false) => return false,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Ist hier seit `limit` nichts neuer geworden? Ordner darin kommen auf die Liste.
+fn look(p: &std::path::Path, limit: std::time::SystemTime, open: &mut Vec<std::path::PathBuf>) -> std::io::Result<bool> {
+    let m = std::fs::symlink_metadata(p)?;
+    if m.modified()? > limit {
+        return Ok(false);
+    }
+    // eine Verknüpfung ist kein Ordner: Sie wird nur selbst gelöscht, ihr Ziel ist egal
+    for e in m.is_dir().then(|| std::fs::read_dir(p)).transpose()?.into_iter().flatten() {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            open.push(e.path());
+        } else if e.metadata()?.modified()? > limit {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Alles Gefundene, größte Gruppe zuerst. `now` in Unix-Sekunden. Auf Servern immer leer.
 pub fn find(t: &Tree, now: u32) -> Vec<Group> {
     if t.is_remote() {
@@ -357,7 +393,7 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
         let mine = |i: &u32| !bin || if cfg!(windows) { t.name(t.nodes[*i as usize].parent) == sys::sid() && t.name(*i).starts_with("$R") } else { own(i) };
         let kind = |i: &u32| p.ext.is_empty() || !t.is_dir(*i) && p.ext.iter().any(|e| t.exts.get(t.nodes[*i as usize].ext() as usize).is_some_and(|x| x.name == *e));
         let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(p, *i) && kind(i) && mine(i) && !login(i) && taken.insert(*i)).collect();
-        groups.push(Group { name: p.name, hint: p.hint, how: p.how, ids, sum: 0 });
+        groups.push(Group { name: p.name, hint: p.hint, how: p.how, ids, sum: 0, age: p.age });
     }
     const BROWSER: usize = PROJECTS.len();
     let kind = |i| if browser(t, i) { Some(BROWSER) } else { project(t, i) };
@@ -367,7 +403,7 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
         g.ids.extend(found.iter().filter(|f| f.1 == BROWSER).map(|f| f.0));
     }
     for (k, (name, hint)) in PROJECTS.into_iter().enumerate() {
-        groups.push(Group { name, hint, how: How::Delete, ids: found.iter().filter(|f| f.1 == k).map(|f| f.0).collect(), sum: 0 });
+        groups.push(Group { name, hint, how: How::Delete, ids: found.iter().filter(|f| f.1 == k).map(|f| f.0).collect(), sum: 0, age: 0 });
     }
     let crumbs: HashSet<u32> = locate(t, CRUMBS).into_iter().collect();
     for g in &mut groups {
@@ -387,9 +423,9 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
     }
     let mut ids: Vec<u32> = OLD.at.iter().flat_map(|at| locate(t, at)).filter(|&i| t.alloc(i) >= LEAST && old(&OLD, i) && !taken.contains(&i)).collect();
     ids.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
-    groups.push(Group { name: OLD.name, hint: OLD.hint, how: OLD.how, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids });
+    groups.push(Group { name: OLD.name, hint: OLD.hint, how: OLD.how, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids, age: OLD.age });
     let ids: Vec<u32> = locate(t, "pagefile.sys").into_iter().filter(|&i| cfg!(windows) && oversized(t.alloc(i), sys::memory())).collect();
-    groups.push(Group { name: PAGING.0, hint: PAGING.1, how: How::Windows, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids });
+    groups.push(Group { name: PAGING.0, hint: PAGING.1, how: How::Windows, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids, age: 0 });
     groups.retain(|g| g.sum >= LEAST);
     groups.sort_by_key(|g| (g.how == How::Pick, std::cmp::Reverse(g.sum)));
     groups

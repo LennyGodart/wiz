@@ -732,6 +732,10 @@ impl Tree {
         if let Some(t) = &mut self.trail {
             t.gone(&all);
         }
+        #[cfg(windows)]
+        if let Some(m) = &mut self.mark {
+            m.gone(&all);
+        }
         for i in all {
             self.missing -= self.unread(i) as u64;
             self.nodes[i as usize] = Node::default();

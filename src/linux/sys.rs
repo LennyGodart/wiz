@@ -267,6 +267,9 @@ pub fn can_pack(_: &str) -> bool {
 pub fn odd(_: &str) -> bool {
     false
 }
+pub fn exact(path: &str) -> String {
+    path.to_owned()
+}
 pub fn is_packed(_: &str) -> bool {
     false
 }

@@ -315,9 +315,19 @@ pub fn show(path: &str) {
     explorer(&format!("/select,\"{path}\""));
 }
 
+/// `\\?\c:\x` und `\\pc\c$\x` ausgeschrieben als `c:\x`.
+fn local(p: &str) -> String {
+    let p = p.strip_prefix(r"\\?\").or(p.strip_prefix(r"\\.\")).unwrap_or(p);
+    let share = p.strip_prefix(r"unc\").or(p.strip_prefix(r"\\")).and_then(|s| s.split_once('\\'));
+    match share.and_then(|(_, s)| s.split_once(r"$\")) {
+        Some((disk, rest)) if disk.len() == 1 => format!(r"{disk}:\{rest}"),
+        _ => p.to_owned(),
+    }
+}
+
 /// Die Grundordner von Windows und das eigene Benutzerprofil sind als Ganzes tabu, einige samt Inhalt.
 pub fn protected(path: &str) -> bool {
-    let p = path.to_lowercase();
+    let p = local(&path.to_lowercase());
     let env = |k: &str| std::env::var(k).unwrap_or_default().to_lowercase();
     let disk = env("SystemDrive");
     let base = [
@@ -677,7 +687,11 @@ mod tests {
         let disk = std::env::var("SystemDrive").unwrap();
         for p in ["Windows", "windows\\System32", "Windows\\WinSxS\\amd64_x\\a.dll", "pagefile.sys", "Users", "Windows\\System32\\DriverStore\\FileRepository"] {
             assert!(protected(&format!("{disk}\\{p}")), "{p}");
+            for same in [format!(r"\\?\{disk}\{p}"), format!(r"\\.\{disk}\{p}"), format!(r"\\pc\{}$\{p}", &disk[..1]), format!(r"\\?\UNC\pc\{}$\{p}", &disk[..1])] {
+                assert!(protected(&same), "{same}");
+            }
         }
+        assert!(!protected(r"\\pc\daten$\Windows") && !protected(r"\\pc\daten\Windows"));
         for p in ["Windows\\Temp", "Windows\\WinSxS2", "Windows\\System32\\LogFiles\\x.etl", "Daten\\pagefile.sys", "Users\\jemand"] {
             assert!(!protected(&format!("{disk}\\{p}")), "{p}");
         }

@@ -208,6 +208,27 @@ pub struct Mark {
     journal: u64,
     next: u64,
     open: HashSet<u32>,
+    /// aus dem Baum gelöscht, siehe `gone`
+    gone: Vec<u32>,
+}
+
+impl Mark {
+    /// Kam ein Ordner in den Papierkorb, meldet Windows nur ihn selbst als verschoben. Was darin liegt, muss
+    /// darum beim nächsten Mal auch geholt werden, sonst stünde er dort leer.
+    pub fn gone(&mut self, ids: &[u32]) {
+        self.gone.extend_from_slice(ids);
+    }
+
+    /// Alles, was jetzt geholt werden muss, aufsteigend und ohne Doppelte.
+    fn due(&mut self, list: &[Change], since: u64) -> Vec<u32> {
+        let mut ids = due(list, since, &mut self.open);
+        if !self.gone.is_empty() {
+            ids.append(&mut self.gone);
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        ids
+    }
 }
 
 /// Offenes Journal und die Stelle, bis zu der schon nachgetragen wurde.
@@ -232,7 +253,7 @@ impl Live {
         // Journal-Positionen sind Byte-Adressen, aber nur an Meldungsgrenzen gültig: auf 4096
         // runden, dort beginnt immer eine Meldung
         let back = |n: u64| s.first.max(s.next.saturating_sub(n) & !4095);
-        Ok(Live { dev, since: back(Self::BACK), mark: Mark { journal: s.id, next: back(Self::OPEN), open: HashSet::new() } })
+        Ok(Live { dev, since: back(Self::BACK), mark: Mark { journal: s.id, next: back(Self::OPEN), ..Default::default() } })
     }
 
     /// Dort weitermachen, wo das letzte Ergebnis aufgehört hat. Fehler, wenn das Journal die Zeit
@@ -252,7 +273,7 @@ impl Live {
     /// Alles seit dem letzten Aufruf, frisch aus dem Speicher von Windows. `old`: was schon bekannt ist.
     pub fn pull(&mut self, v: &Volume, old: &[Node], arena: &Arena, table: &ExtTable) -> Result<Vec<(u32, Node)>, String> {
         let (list, next) = changes(&self.dev, self.mark.journal, self.mark.next)?;
-        let ids = due(&list, self.since, &mut self.mark.open);
+        let ids = self.mark.due(&list, self.since);
         let ups = fetch_all(&self.dev, v, &ids, old, arena, table)?;
         (self.mark.next, self.since) = (next, 0);
         Ok(ups)
@@ -275,6 +296,15 @@ mod tests {
         // geschlossen: ein letztes Mal, dann nicht mehr
         assert_eq!(due(&[c(71, 60, true)], 0, &mut open)[META as usize..], [71, 100]);
         assert_eq!(due(&[], 0, &mut open).len(), META as usize);
+    }
+
+    #[test]
+    fn inhalt_eines_geloeschten_ordners() {
+        let mut m = Mark::default();
+        m.gone(&[90, 80, 85]);
+        let moved = Change { id: 80, parent: 70, usn: 5, closed: true };
+        assert_eq!(m.due(&[moved], 0)[META as usize..], [70, 80, 85, 90]);
+        assert_eq!(m.due(&[], 0).len(), META as usize, "einmal genügt");
     }
 
     #[test]

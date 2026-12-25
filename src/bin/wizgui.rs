@@ -333,6 +333,15 @@ struct Ask {
 }
 
 impl Ask {
+    /// Geht es hier auch in den Papierkorb?
+    fn bin(&self) -> bool {
+        !self.forever || self.many()
+    }
+
+    fn many(&self) -> bool {
+        self.tidy || self.ids.len() > 1
+    }
+
     fn one(id: u32, forever: bool) -> Act {
         Act::Ask(Ask { ids: vec![id], forever, tidy: false })
     }
@@ -345,6 +354,8 @@ enum Proof {
     Twin(u64, u32, String, u32),
     /// Der Inhalt liegt ausgepackt daneben
     Archive(twins::archive::Archive),
+    /// Seit so vielen Tagen hat sich nichts daran geändert
+    Old(u32),
 }
 
 impl Proof {
@@ -352,6 +363,7 @@ impl Proof {
         match self {
             Proof::Twin(size, mine, keep, theirs) => twins::both((path, *mine), (keep, *theirs), *size),
             Proof::Archive(z) => z.still(path),
+            Proof::Old(days) => clean::rested(path, *days),
         }
     }
 }
@@ -403,7 +415,7 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
         if job.stop.load(Relaxed) {
             break;
         }
-        let part: Vec<&Target> = part.iter().filter(|x| !x.inside && x.note.is_none() && match &x.proof { None => true, Some(Proof::Twin(_, _, keep, _)) => !all.contains(keep.as_str()), Some(Proof::Archive(_)) => false } && !last(x)).collect();
+        let part: Vec<&Target> = part.iter().filter(|x| !x.inside && x.note.is_none() && match &x.proof { None | Some(Proof::Old(_)) => true, Some(Proof::Twin(_, _, keep, _)) => !all.contains(keep.as_str()), Some(Proof::Archive(_)) => false } && !last(x)).collect();
         let batch = remove::all_to_bin(&part.iter().map(|x| (x.path.as_str(), x.size)).collect::<Vec<_>>());
         for x in part.iter().zip(batch.gone).filter_map(|(x, done)| done.then_some(x)) {
             quick.insert(&x.path);
@@ -416,7 +428,10 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
     gone += quick.len();
     for x in list.iter().filter(|x| !quick.contains(x.path.as_str())) {
         if last(x) {
-            kept += 1;
+            match x.proof {
+                Some(Proof::Old(_)) => unfit.push("daran hat sich inzwischen etwas geändert".into()),
+                _ => kept += 1,
+            }
             continue;
         }
         let res = if forever {
@@ -448,7 +463,7 @@ struct Report {
     kept: u64,
     /// so viele Einträge der Liste sind ganz weg
     gone: usize,
-    /// gehen nicht in den Papierkorb und liegen noch da: warum
+    /// liegen noch da, weil sie nicht in den Papierkorb gehen oder nicht mehr alt sind: warum
     unfit: Vec<String>,
     /// hat Windows entgegen der Ansage endgültig gelöscht
     lost: u64,
@@ -1370,7 +1385,7 @@ impl App {
                 a.forever |= self.data.as_ref().is_some_and(|d| a.ids.iter().any(|&i| d.tree.exists(i) && clean::note(&d.tree, i).is_some()));
                 self.room = Default::default();
                 #[cfg(all(windows, not(test)))]
-                if let Some(d) = self.data.as_ref().filter(|d| !a.forever && a.ids.first().is_some_and(|&i| d.tree.exists(i))) {
+                if let Some(d) = self.data.as_ref().filter(|d| a.bin() && a.ids.first().is_some_and(|&i| d.tree.exists(i))) {
                     let (path, room, c) = (d.tree.label(a.ids[0]), self.room.clone(), ctx.clone());
                     std::thread::spawn(move || {
                         if let Some(x) = sys::bin_room(&path) {
@@ -1386,6 +1401,7 @@ impl App {
                 let t = &d.tree;
                 ids.retain(|&i| t.exists(i) && removable(t, i));
                 let gone: HashSet<u32> = ids.iter().copied().collect();
+                let aged = if tidy { self.tidy.aged() } else { Default::default() };
                 let mut list = Vec::new();
                 ids.sort_by_key(|&i| tidy && self.tidy.archive(i).is_some());
                 ids.retain(|&i| {
@@ -1395,7 +1411,7 @@ impl App {
                         files: t.dir(i).map_or(1, |x| x.files as u64),
                         size: t.alloc(i).max(t.size(i)),
                         inside: tidy && self.tidy.inside(i),
-                        proof: twin.map(|(size, me, keep)| Proof::Twin(size, me.mtime, t.label(keep.id), keep.mtime)).or_else(|| self.tidy.archive(i).filter(|_| tidy).cloned().map(Proof::Archive)),
+                        proof: twin.map(|(size, me, keep)| Proof::Twin(size, me.mtime, t.label(keep.id), keep.mtime)).or_else(|| self.tidy.archive(i).filter(|_| tidy).cloned().map(Proof::Archive)).or_else(|| aged.get(&i).copied().map(Proof::Old)),
                         note: clean::note(t, i),
                     });
                     true
@@ -2357,6 +2373,14 @@ impl App {
         let m = self.map.as_ref().unwrap();
         m.sheet.show(&p, area, Color32::WHITE);
         let pts = |r: Rect| Rect::from_min_max(area.min + r.min.to_vec2() / scale, area.min + r.max.to_vec2() / scale);
+        if self.tab == Tab::Tidy && !self.tidy.shine.is_empty() {
+            let shine: std::collections::HashSet<u32> = self.tidy.shine.iter().copied().collect();
+            let bright = m.areas(|i| shine.contains(&i));
+            if !bright.is_empty() {
+                p.rect_filled(area, 0, th.back.gamma_multiply(0.8));
+                m.sheet.show_parts(&p, bright.into_iter().map(|r| r.round()).map(|r| (r, pts(r))));
+            }
+        }
         for l in &m.labels {
             let r = pts(l.area);
             let x = r.min.x + 6.0;
@@ -2611,7 +2635,7 @@ impl App {
         let t = &d.tree;
         let Some(ask) = self.ask.clone().filter(|a| a.ids.iter().any(|&i| t.exists(i))) else { return };
         let th = self.th;
-        if ask.tidy || ask.ids.len() > 1 {
+        if ask.many() {
             return self.confirm_all(ctx, t, ask, acts);
         }
         let (id, forever) = (ask.ids[0], ask.forever);
@@ -4838,6 +4862,9 @@ mod tests {
                 s.key(K::Escape);
             }
         }
+        // Wo der Papierkorb zur Wahl steht, muss auch jemand nachsehen, ob das passt
+        let ask = |ids: &Vec<u32>, tidy| Ask { ids: ids.clone(), forever: true, tidy }.bin();
+        assert!(ask(&both, false) && ask(&vec![id], true) && !ask(&vec![id], false));
         // jedes für sich passt hinein, zusammen nicht
         s.app.act(&s.ctx.clone(), Act::Ask(Ask { ids: both, forever: false, tidy: false }));
         s.app.room.set((size + 1, 0)).unwrap();
@@ -4850,6 +4877,34 @@ mod tests {
         s.app.removed(w, Report { res: open, kept: 0, gone: 1, unfit: vec![why], lost: 0, away: false }, 1);
         let note = &s.app.note.as_ref().unwrap().0;
         assert!(note.contains("1 Eintrag bleibt: geht nicht in den Papierkorb") && note.contains("3 Dateien sind in Benutzung"), "{note}");
+    }
+
+    /// Alte Downloads: Kam seit dem Scan etwas dazu, bleibt der Ordner.
+    #[test]
+    fn nur_solange_es_alt_ist() {
+        let s = Stage::set("alt", |d| ["ruht/a", "ruht/tief/b", "neu/tief/a", "datei"].iter().for_each(|n| {
+            std::fs::create_dir_all(d.join(n).parent().unwrap()).unwrap();
+            std::fs::write(d.join(n), "1").unwrap();
+        }));
+        let ago = |days: u64| SystemTime::now() - Duration::from_secs(days * 86_400);
+        let date = |n: &str, t: SystemTime| {
+            let mut o = std::fs::OpenOptions::new();
+            #[cfg(windows)]
+            std::os::windows::fs::OpenOptionsExt::custom_flags(&mut o, 0x0200_0000); // auch für Ordner
+            let f = if cfg!(windows) { o.write(true).open(s.dir.join(n)) } else { std::fs::File::open(s.dir.join(n)) };
+            f.unwrap().set_modified(t).unwrap();
+        };
+        for n in ["ruht/a", "ruht/tief/b", "neu/tief/a", "datei", "ruht/tief", "neu/tief", "ruht", "neu"] {
+            date(n, ago(40));
+        }
+        let path = |n: &str| std::path::absolute(s.dir.join(n)).unwrap().display().to_string();
+        let old = |n: &str, days| clean::rested(&path(n), days);
+        assert_eq!([old("ruht", 30), old("ruht", 50), old("neu", 30), old("datei", 30), old("gibt es nicht", 30)], [true, false, true, true, true]);
+        date("neu/tief/a", ago(2));
+        let list = ["ruht", "neu", "datei"].map(|n| Target { path: path(n), files: 1, size: 1, inside: false, proof: Some(Proof::Old(30)), note: None });
+        let r = clear(&list, true, &Job::default());
+        assert!(r.res.is_ok() && (r.gone, r.kept, r.unfit.len()) == (2, 0, 1), "{:?}", r.unfit);
+        assert!(!s.dir.join("ruht").exists() && !s.dir.join("datei").exists() && s.dir.join("neu/tief/a").exists());
     }
 
     /// Zwei gleiche Dateien, und beide verlassen sich auf die andere: Eine muss übrig bleiben.

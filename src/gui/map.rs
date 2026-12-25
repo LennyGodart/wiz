@@ -70,6 +70,16 @@ impl Sheet {
         let [w, h] = self.tex.resolution().map(|n| n.max(1) as f32);
         p.image(self.tex.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(self.px[0] as f32 / w, self.px[1] as f32 / h)), tint);
     }
+
+    /// Nur einzelne Stücke zeichnen: (wo im Bild, wo auf dem Schirm).
+    pub fn show_parts(&self, p: &egui::Painter, parts: impl Iterator<Item = (Rect, Rect)>) {
+        let [w, h] = self.tex.resolution().map(|n| n.max(1) as f32);
+        let mut all = egui::Mesh::with_texture(self.tex.id());
+        for (from, to) in parts {
+            all.add_rect_with_uv(to, Rect::from_min_max(pos2(from.min.x / w, from.min.y / h), pos2(from.max.x / w, from.max.y / h)), Color32::WHITE);
+        }
+        p.add(all);
+    }
 }
 
 pub struct Map {

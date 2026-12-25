@@ -80,6 +80,8 @@ pub struct Tidy {
     tasted: HashMap<String, (u64, u64)>,
     open: HashSet<Fold>,
     marks: HashSet<u32>,
+    /// was auf der Karte hell bleibt: die Zeile unter der Maus, sonst alles Angekreuzte
+    pub shine: Vec<u32>,
 }
 
 impl Drop for Tidy {
@@ -250,7 +252,7 @@ impl Tidy {
             let ids: Vec<u32> = self.found.iter().flat_map(|f| f.archives.iter().map(|z| z.file.id)).collect();
             if !ids.is_empty() {
                 // gleich über den doppelten Dateien, mit denen sie gesucht wurden
-                all.push(Group { name: ARCHIVES, hint: "Der ganze Inhalt liegt unverändert daneben. Selbst gepackte zum Weitergeben behalten", how: How::Delete, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids });
+                all.push(Group { name: ARCHIVES, hint: "Der ganze Inhalt liegt unverändert daneben. Selbst gepackte zum Weitergeben behalten", how: How::Delete, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids, age: 0 });
             }
             self.groups = Some(all);
             self.prune();
@@ -382,6 +384,21 @@ impl Tidy {
         }
     }
 
+    /// Alles, was zu dieser Zeile gehört.
+    fn under(&self, l: Line) -> Vec<u32> {
+        let files = |s: &twins::Set| s.files.iter().map(|f| f.id).collect::<Vec<_>>();
+        match l {
+            Line::Group(g) => self.groups.as_ref().map_or(vec![], |all| all[g].ids.clone()),
+            Line::Item(_, id) | Line::Copy(id, _) => vec![id],
+            Line::Twins => self.sets().iter().flat_map(files).collect(),
+            Line::Folders(i) => self.folders[i].tops.clone(),
+            Line::Side(i, k) => vec![self.folders[i].tops[k]],
+            Line::Set(s, _) => files(&self.sets()[s]),
+            Line::Games => self.games.iter().flatten().map(|g| g.id).collect(),
+            Line::Game(i) => self.games.as_ref().map_or(vec![], |all| vec![all[i].id]),
+        }
+    }
+
     fn state(&self, ids: impl Iterator<Item = u32>, spare: usize) -> Tick {
         let (mut n, mut on) = (0, 0);
         for i in ids {
@@ -418,6 +435,11 @@ impl Tidy {
     /// Nur den Inhalt löschen? So bleiben Ordner, die Programme fest erwarten.
     pub fn inside(&self, id: u32) -> bool {
         self.groups.iter().flatten().any(|g| g.how == How::Empty && g.ids.contains(&id))
+    }
+
+    /// Was nur als alt hier steht -> seit wie vielen Tagen
+    pub fn aged(&self) -> HashMap<u32, u32> {
+        self.groups.iter().flatten().filter(|g| g.age > 0).flat_map(|g| g.ids.iter().map(|&i| (i, g.age))).collect()
     }
 
     /// Ein ausgepacktes Archiv.
@@ -599,16 +621,19 @@ impl App {
         list.set_clip_rect(place.intersect(ui.clip_rect()));
         list.spacing_mut().item_spacing.y = 0.0;
         let lines = self.tidy.lines();
-        let mut todo = Vec::new();
+        let (mut todo, mut over) = (Vec::new(), None);
         scroller("aufraeumen").show_rows(&mut list, TALL, lines.len(), |ui, range| {
             for &l in &lines[range] {
-                self.line(ui, d, l, acts, &mut todo);
+                if self.line(ui, d, l, acts, &mut todo) {
+                    over = Some(l);
+                }
             }
         });
 
         ui.painter().rect_filled(foot, 0, th.raised);
         ui.painter().rect_filled(Rect::from_min_size(foot.min, vec2(foot.width(), 1.0)), 0, th.edge);
         let ids = self.tidy.chosen(t);
+        self.tidy.shine = over.map_or_else(|| ids.clone(), |l| self.tidy.under(l));
         let text = if ids.is_empty() { "Ankreuzen, was weg soll".to_owned() } else { format!("{} angekreuzt, {}", num(ids.len() as u64), bytes(ids.iter().map(|&i| t.alloc(i)).sum())) };
         left(ui, foot.min.x + 8.0, foot.center().y, &text, font(13.0), if ids.is_empty() { th.soft } else { th.text }, foot.width() - 140.0);
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt("weg damit").max_rect(foot.shrink2(vec2(6.0, 6.0))).layout(Layout::right_to_left(Align::Center)));
@@ -651,7 +676,8 @@ impl App {
         }
     }
 
-    fn line(&self, ui: &mut Ui, d: &Data, l: Line, acts: &mut Vec<Act>, todo: &mut Vec<Do>) {
+    /// Zeichnet eine Zeile und sagt, ob die Maus darauf steht.
+    fn line(&self, ui: &mut Ui, d: &Data, l: Line, acts: &mut Vec<Act>, todo: &mut Vec<Do>) -> bool {
         let (th, t) = (self.th, &d.tree);
         let v = self.view(t, l);
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), TALL), Sense::hover());
@@ -732,6 +758,7 @@ impl App {
         }
         focus_ring(ui, &th, &resp);
 
+        let over = resp.contains_pointer();
         if resp.clicked() {
             let near = resp.interact_pointer_pos().is_some_and(|q| (q.x - box_at.x).abs() < 11.0);
             match (v.tick, v.fold, v.id) {
@@ -754,6 +781,7 @@ impl App {
         } else if cut {
             resp.on_hover_text(&v.below);
         }
+        over
     }
 }
 
@@ -792,6 +820,15 @@ mod tests {
         assert!(s.app.tidy.marks.is_empty());
         click(&mut s, libs, 54.0);
         assert_eq!(s.app.tidy.chosen(&s.app.data.as_ref().unwrap().tree), [libs]);
+        // auf der Karte leuchtet die Zeile unter der Maus, sonst das Angekreuzte
+        assert_eq!(s.app.tidy.shine, [libs]);
+        let other = s.ctx.read_response(egui::Id::unique("zeile").with(TWINS)).unwrap().rect.center();
+        s.step(vec![egui::Event::PointerMoved(other)]);
+        s.step(vec![]);
+        assert!(s.app.tidy.shine.is_empty(), "noch nichts gesucht");
+        s.step(vec![egui::Event::PointerGone]);
+        s.step(vec![]);
+        assert_eq!(s.app.tidy.shine, [libs]);
         click(&mut s, LIBS, 34.0);
         assert!(s.app.tidy.marks.is_empty());
 
