@@ -13,12 +13,15 @@ fn run(path: &str, depth: usize, k: usize, nfiles: usize, exts: usize) -> Result
     Ok(out)
 }
 
+fn now() -> u32 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32)
+}
+
 /// Bekannte Platzfresser, gelöscht wird nichts.
 fn tidy(path: &str, most: usize) -> Result<(), String> {
     let t = scan(path, &Progress::default())?;
     let start = std::time::Instant::now();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
-    let groups = wiz::clean::find(&t, now);
+    let groups = wiz::clean::find(&t, now());
     wiz::prof("Aufräumen gesucht", start.elapsed());
     for g in &groups {
         println!("{:>10}  {}\n            {}", human(g.sum), g.name, g.hint);
@@ -37,7 +40,7 @@ fn tidy(path: &str, most: usize) -> Result<(), String> {
 fn twins(path: &str, most: usize) -> Result<(), String> {
     let t = scan(path, &Progress::default())?;
     let start = std::time::Instant::now();
-    let search = wiz::twins::Search::new(&t);
+    let search = wiz::twins::Search::new(&t, t.root, now());
     wiz::prof("Doppelte: Vorauswahl", start.elapsed());
     let prog = Progress::default();
     let found = search.run(&prog)?;

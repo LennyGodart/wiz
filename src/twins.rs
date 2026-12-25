@@ -2,7 +2,7 @@
 //! Dateien, die nur in der Cloud liegen, bleiben unberührt: Lesen würde sie herunterladen.
 use crate::{clean, sys, Progress, Tree};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
@@ -53,8 +53,10 @@ pub struct Found {
 }
 
 impl Search {
-    /// Programme und Windows bleiben außen vor, dort sind Kopien Absicht.
-    pub fn new(t: &Tree) -> Self {
+    /// Alles unter `below`. Programme und Windows bleiben außen vor, dort sind Kopien Absicht.
+    pub fn new(t: &Tree, below: u32, now: u32) -> Self {
+        // was sich schon als Ganzes aufräumen lässt, muss hier nicht noch einmal auftauchen
+        let junk: HashSet<u32> = clean::find(t, now).into_iter().flat_map(|g| g.ids).filter(|&i| t.is_dir(i)).collect();
         let mut all: Vec<(u64, u32)> = t
             .nodes
             .par_iter()
@@ -66,7 +68,7 @@ impl Search {
         let several: Vec<&[(u64, u32)]> = all.chunk_by(|a, b| a.0 == b.0).filter(|g| g.len() > 1).collect();
         let mut groups: Vec<(u64, Vec<One>)> = several
             .into_par_iter()
-            .map(|g| (g[0].0, g.iter().filter(|x| !clean::foreign(t, x.1)).map(|x| One { id: x.1, mtime: t.mtime(x.1), path: t.label(x.1) }).collect::<Vec<_>>()))
+            .map(|g| (g[0].0, g.iter().filter(|x| !clean::foreign(t, x.1, &junk) && t.is_under(x.1, below)).map(|x| One { id: x.1, mtime: t.mtime(x.1), path: t.label(x.1) }).collect::<Vec<_>>()))
             .filter(|g| g.1.len() > 1)
             .collect();
         if t.is_remote() {
@@ -138,7 +140,7 @@ fn alike(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Ve
     }
     let mut out = Vec::new();
     for mut c in by.into_values().filter(|c| c.len() > 1) {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         c.retain(|f| sys::file_id(&f.path).is_some_and(|id| seen.insert(id)));
         while c.len() > 1 {
             let rest = c.split_off(c.len().min(MOST));
@@ -243,7 +245,7 @@ mod tests {
         put("Program Files/film.mp4", 0, N);
         let t = crate::scan(top.to_str().unwrap(), &Progress::default()).unwrap();
         let prog = Progress::default();
-        let found = Search::new(&t).run(&prog).unwrap();
+        let found = Search::new(&t, t.root, 0).run(&prog).unwrap();
         let mut got: Vec<Vec<&str>> = found.sets.iter().map(|s| s.files.iter().map(|f| t.name(f.0)).collect()).collect();
         got[1].sort();
         assert_eq!(got, [vec!["film (2).mp4", "film.mp4", "Kopie von film.mp4"], vec!["eins", "zwei"]]);
@@ -254,11 +256,11 @@ mod tests {
         put("b/Kopie von film.mp4", 5, N);
         File::options().write(true).open(top.join("b/Kopie von film.mp4")).unwrap().set_modified(old).unwrap();
         fs::remove_file(top.join("d/zwei")).unwrap();
-        let found = Search::new(&t).run(&Progress::default()).unwrap();
+        let found = Search::new(&t, t.root, 0).run(&Progress::default()).unwrap();
         assert_eq!((found.sets.len(), found.sets[0].files.len(), found.skipped), (1, 2, 2));
         let halt = Progress::default();
         halt.stop.store(true, Relaxed);
-        assert!(Search::new(&t).run(&halt).is_err());
+        assert!(Search::new(&t, t.root, 0).run(&halt).is_err());
         fs::remove_dir_all(&top).unwrap();
     }
 }

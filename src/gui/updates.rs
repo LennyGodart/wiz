@@ -226,11 +226,7 @@ impl Updater {
                             skip = true;
                         }
                         if can_install() {
-                            let main = Button { icon: Sign::Download, ink: Some(th.accent), text: if failed { "Nochmal versuchen" } else { "Jetzt aktualisieren" }, min: 150.0, ..Default::default() }.show(ui, &th);
-                            if ui.memory(|m| m.focused().is_none()) {
-                                main.request_focus();
-                            }
-                            if main.clicked() {
+                            if (Button { icon: Sign::Download, ink: Some(th.accent), text: if failed { "Nochmal versuchen" } else { "Jetzt aktualisieren" }, min: 150.0, ..Default::default() }).show(ui, &th).clicked() {
                                 start = Some(r.clone());
                             }
                         } else if (Button { icon: Sign::Download, ink: Some(th.accent), text: "Downloadseite öffnen", min: 150.0, ..Default::default() }).show(ui, &th).clicked() {

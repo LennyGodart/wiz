@@ -213,6 +213,7 @@ pub fn mounted_below(path: &Path) -> Option<String> {
 pub fn file_id(path: &str) -> Option<(u64, u64)> {
     std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
+pub fn refresh_bin() {}
 /// Den Papierkorb unterscheidet hier schon sein Ort.
 pub fn sid() -> &'static str {
     ""

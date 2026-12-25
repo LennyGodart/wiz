@@ -9,6 +9,8 @@ mod parts;
 mod signs;
 #[path = "../gui/theme.rs"]
 mod theme;
+#[path = "../gui/tidy.rs"]
+mod tidy;
 #[path = "../gui/updates.rs"]
 mod updates;
 
@@ -26,6 +28,7 @@ use theme::{bytes, font, kind_of, num, percent, secs, strong, Theme, FINAL, KIND
 use wiz::remove::{self, Job, Trouble};
 use wiz::search::Pattern;
 use wiz::sys::{self, DriveInfo};
+use wiz::twins::still;
 use wiz::{Metric, Progress, Tree, NONE};
 
 const ROW: f32 = 22.0;
@@ -121,6 +124,7 @@ enum Tab {
     Folders,
     Files,
     Types,
+    Tidy,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -180,9 +184,8 @@ enum Act {
     Open(u32),
     Explorer(u32),
     Copy(u32),
-    /// Rückfrage; `true` heißt ohne Papierkorb
-    Ask(u32, bool),
-    Delete(u32, bool),
+    Ask(Ask),
+    Delete(Ask),
     /// gescheitertes Löschen wiederholen; `true` beendet vorher die genannten Programme
     Again(bool),
     Halt,
@@ -213,16 +216,79 @@ struct Anim {
     since: Instant,
 }
 
-/// Ein Löschwunsch. Der Pfad zählt, die Nummer gilt nur für den Stand `version`.
-struct Wish {
-    id: u32,
-    version: u64,
+/// Rückfrage vor dem Löschen.
+#[derive(Clone, PartialEq, Debug)]
+struct Ask {
+    ids: Vec<u32>,
+    /// ohne Papierkorb
+    forever: bool,
+    /// aus dem Reiter „Aufräumen“: was benutzt wird, bleibt ohne Nachfrage liegen
+    tidy: bool,
+}
+
+impl Ask {
+    fn one(id: u32, forever: bool) -> Act {
+        Act::Ask(Ask { ids: vec![id], forever, tidy: false })
+    }
+}
+
+struct Target {
     path: String,
+    /// nur den Inhalt, der Ordner bleibt
+    inside: bool,
+    /// Doppelte Datei: Größe und Änderung, dazu Pfad und Änderung der anderen, die bleibt
+    twin: Option<(u64, u32, String, u32)>,
+}
+
+/// Ein Löschwunsch. Die Pfade zählen, die Nummern gelten nur für den Stand `version`.
+struct Wish {
+    ids: Vec<u32>,
+    version: u64,
+    list: Vec<Target>,
     name: String,
     dir: bool,
     files: u64,
     size: u64,
     forever: bool,
+    tidy: bool,
+}
+
+impl Wish {
+    fn several(&self) -> bool {
+        self.tidy || self.list.len() > 1
+    }
+}
+
+/// Mehrere Dinge löschen. Was nicht geht, wird nur gezählt.
+fn clear(list: &[Target], forever: bool, job: &Job) -> Result<(), Trouble> {
+    let mut left = 0;
+    let mut go = Vec::new();
+    for x in list {
+        // Ist die andere inzwischen weg oder verändert, wäre das hier die letzte
+        if x.twin.as_ref().is_none_or(|(size, mine, keep, theirs)| still(&x.path, *size, *mine) && still(keep, *size, *theirs)) {
+            go.push((x.path.clone(), x.inside));
+        } else {
+            left += 1;
+        }
+    }
+    let mut res = if forever {
+        remove::sweep(&go, job)
+    } else {
+        let mut all = Ok(());
+        for (path, _) in &go {
+            match remove::to_bin(path) {
+                Err(t) if t.stopped => return Err(t),
+                Err(t) => all = Err(Trouble { left: t.left + all.as_ref().err().map_or(0, |a: &Trouble| a.left), ..t }),
+                Ok(()) => {}
+            }
+        }
+        all
+    };
+    if left > 0 {
+        let t = res.err().unwrap_or_default();
+        res = Err(Trouble { left: t.left + left, ..t });
+    }
+    res
 }
 
 struct Deleting {
@@ -271,7 +337,8 @@ struct App {
     anim: Option<Anim>,
     wheel: f32,
     hover: Option<u32>,
-    ask: Option<(u32, bool)>,
+    ask: Option<Ask>,
+    tidy: tidy::Tidy,
     bin: Option<Deleting>,
     stuck: Option<Stuck>,
     /// Ordner des Plugins, das in Shellport noch fehlt
@@ -302,8 +369,8 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
     item(ui, (Sign::Copy, th.soft), "Pfad kopieren", "", true, Act::Copy(id));
     rule(ui, th);
     let can = removable(t, id);
-    item(ui, (Sign::Trash, th.soft), "In den Papierkorb …", "Entf", can, Act::Ask(id, false));
-    item(ui, (Sign::Close, th.danger), "Endgültig löschen …", "Umschalt+Entf", can, Act::Ask(id, true));
+    item(ui, (Sign::Trash, th.soft), "In den Papierkorb …", "Entf", can, Ask::one(id, false));
+    item(ui, (Sign::Close, th.danger), "Endgültig löschen …", "Umschalt+Entf", can, Ask::one(id, true));
 }
 
 /// Wurzel und Verwaltungsdateien von NTFS ($MFT, $LogFile …) lassen sich nicht löschen, auf Servern nichts.
@@ -392,6 +459,7 @@ impl App {
             wheel: 0.0,
             hover: None,
             ask: None,
+            tidy: Default::default(),
             bin: None,
             stuck: None,
             plugin: None,
@@ -424,14 +492,17 @@ impl App {
             let w = self.bin.take().unwrap().wish;
             self.removed(w, res);
         }
+        if let Some(e) = self.tidy.poll(self.data.as_ref().map(|d| &d.tree)) {
+            self.say(e, true);
+        }
     }
 
     fn arrive(&mut self, d: Data) {
         let old = self.data.take();
         let t = &d.tree;
         let same = old.as_ref().is_some_and(|o| o.path == d.path);
-        // Nummern der MFT bleiben über Scans hinweg gleich: Auswahl und offene Ordner behalten
-        let keep = same && t.method.starts_with("MFT") && old.as_ref().is_some_and(|o| o.tree.method.starts_with("MFT"));
+        // Sind die Nummern dieselben (in der MFT immer), bleiben Auswahl und offene Ordner
+        let keep = same && (t.follows || t.mark.is_some() && old.as_ref().is_some_and(|o| o.tree.mark.is_some()));
         self.before = if same { old.as_ref().map(|o| o.tree.alloc(o.tree.root)) } else { None };
         if keep {
             self.open.retain(|&i| t.dir(i).is_some());
@@ -445,6 +516,7 @@ impl App {
                 self.focus = t.exts.iter().position(|x| x.name == name).map_or(Focus::All, |i| Focus::Ext(i as u32));
             }
         } else {
+            self.tidy.reset();
             self.open.clear();
             self.sel = None;
             self.root = t.root;
@@ -472,6 +544,9 @@ impl App {
         self.hits = None;
         self.exts = None;
         self.hover = None;
+        if let Some(d) = &self.data {
+            self.tidy.refresh(&d.tree);
+        }
     }
 
     /// Gelöschtes aus dem Baum nehmen, ohne neu zu scannen.
@@ -562,11 +637,28 @@ impl App {
                 ctx.copy_text(path(self, id));
                 self.say("Pfad kopiert", false);
             }
-            Act::Ask(id, forever) => self.ask = Some((id, forever)),
-            Act::Delete(id, forever) => {
-                let Some(d) = self.data.clone().filter(|d| d.tree.exists(id) && removable(&d.tree, id)) else { return };
+            Act::Ask(a) => self.ask = Some(a),
+            Act::Delete(Ask { mut ids, forever, tidy }) => {
+                let Some(d) = self.data.clone() else { return };
                 let t = &d.tree;
-                let w = Wish { id, version: self.version, path: t.label(id), name: t.name(id).to_owned(), dir: t.is_dir(id), files: t.dir(id).map_or(1, |x| x.files as u64), size: t.alloc(id), forever };
+                ids.retain(|&i| t.exists(i) && removable(t, i));
+                let Some(&first) = ids.first() else { return };
+                let target = |&i: &u32| Target {
+                    path: t.label(i),
+                    inside: tidy && self.tidy.inside(i),
+                    twin: self.tidy.other(i, &ids).filter(|_| tidy).map(|(size, mine, keep, theirs)| (size, mine, t.label(keep), theirs)),
+                };
+                let w = Wish {
+                    version: self.version,
+                    list: ids.iter().map(target).collect(),
+                    name: if ids.len() == 1 { t.name(first).to_owned() } else { format!("{} Einträge", num(ids.len() as u64)) },
+                    dir: ids.len() > 1 || t.is_dir(first),
+                    files: ids.iter().map(|&i| t.dir(i).map_or(1, |x| x.files as u64)).sum(),
+                    size: ids.iter().map(|&i| t.alloc(i)).sum(),
+                    ids,
+                    forever,
+                    tidy,
+                };
                 self.remove(ctx, w, None);
             }
             Act::Again(close) => {
@@ -765,7 +857,7 @@ impl App {
             for (icon, ink, hint, on, a) in [
                 (Sign::Folder, th.folder, SHOW_SELECTED, near, Act::Explorer(id)),
                 (Sign::Copy, th.text, "Pfad der Auswahl kopieren", sel.is_some(), Act::Copy(id)),
-                (Sign::Trash, th.text, "Auswahl in den Papierkorb (Entf)\nMit Umschalt+Entf endgültig löschen", sel.is_some_and(|(t, s)| removable(t, s)), Act::Ask(id, false)),
+                (Sign::Trash, th.text, "Auswahl in den Papierkorb (Entf)\nMit Umschalt+Entf endgültig löschen", sel.is_some_and(|(t, s)| removable(t, s)), Ask::one(id, false)),
             ] {
                 if (Button { icon, ink: Some(ink), hint, off: !on, ..Default::default() }).show(ui, &th).clicked() {
                     acts.push(a);
@@ -914,7 +1006,7 @@ impl App {
         let pane = Rect::from_min_max(pos2(all.min.x, all.min.y + STRIP), all.max);
         sunk(ui, &th, pane, th.well);
         let row = Rect::from_min_max(pos2(all.min.x, all.min.y + 3.0), pos2(all.max.x, pane.min.y));
-        let (to, x) = tabs(ui, &th, row, self.tab, &[(Tab::Folders, "Ordner"), (Tab::Files, "Dateien"), (Tab::Types, "Endungen")]);
+        let (to, x) = tabs(ui, &th, row, self.tab, &[(Tab::Folders, "Ordner"), (Tab::Files, "Dateien"), (Tab::Types, "Endungen"), (Tab::Tidy, "Aufräumen")]);
         if let Some(t) = to {
             self.tab = t;
             self.scroll = t == Tab::Folders;
@@ -949,6 +1041,7 @@ impl App {
             Tab::Folders => self.folders(&mut list, d, acts),
             Tab::Files => self.files(&mut list, d, acts),
             Tab::Types => self.types(&mut list, d, acts),
+            Tab::Tidy => self.cleaning(&mut list, d, acts),
         }
     }
 
@@ -1083,16 +1176,9 @@ impl App {
                         bar(mid, y, mid + 1.0, r.max.y);
                     }
                 }
-                let knob = Rect::from_center_size(pos2(mid + 0.5, y + 0.5), vec2(9.0, 9.0));
                 let mut on_knob = false;
                 if has {
-                    p.rect_filled(knob, 0, th.mute);
-                    p.rect_filled(knob.shrink(1.0), 0, th.well);
-                    let c = knob.min;
-                    p.rect_filled(Rect::from_min_size(c + vec2(2.0, 4.0), vec2(5.0, 1.0)), 0, th.text);
-                    if !opened {
-                        p.rect_filled(Rect::from_min_size(c + vec2(4.0, 2.0), vec2(1.0, 5.0)), 0, th.text);
-                    }
+                    Sign::knob(p, pos2(mid, y), &th, opened);
                     on_knob = resp.interact_pointer_pos().is_some_and(|q| q.x < mid + 10.0 && q.x > mid - 10.0);
                 }
                 if dir {
@@ -1407,10 +1493,11 @@ impl App {
         let mut end = r.max.x;
         if let Some(b) = &self.bin {
             let (w, done) = (&b.wish, b.job.done.load(Relaxed));
+            let is = if w.list.len() > 1 { "werden" } else { "wird" };
             let s = match (w.forever, w.dir) {
-                (false, _) => format!("{} wird in den Papierkorb gelegt", w.name),
-                (true, false) => format!("{} wird gelöscht", w.name),
-                (true, true) => format!("{} wird gelöscht: {} von {} Dateien", w.name, num(done), num(w.files)),
+                (false, _) => format!("{} {is} in den Papierkorb gelegt", w.name),
+                (true, false) => format!("{} {is} gelöscht", w.name),
+                (true, true) => format!("{} {is} gelöscht: {} von {} Dateien", w.name, num(done), num(w.files)),
             };
             if w.forever && w.dir {
                 let place = Rect::from_min_max(pos2(end - 90.0, r.min.y), r.max);
@@ -1502,9 +1589,13 @@ impl App {
 
     /// Rückfrage vor dem Löschen.
     fn confirm(&mut self, ctx: &egui::Context, d: &Data, acts: &mut Vec<Act>) {
-        let Some((id, forever)) = self.ask.filter(|a| d.tree.exists(a.0)) else { return };
-        let th = self.th;
         let t = &d.tree;
+        let Some(ask) = self.ask.clone().filter(|a| a.ids.iter().any(|&i| t.exists(i))) else { return };
+        let th = self.th;
+        if ask.tidy || ask.ids.len() > 1 {
+            return self.confirm_all(ctx, t, ask, acts);
+        }
+        let (id, forever) = (ask.ids[0], ask.forever);
         let what = if t.is_dir(id) { "Ordner" } else { "Datei" };
         let title = if forever { format!("{what} endgültig löschen") } else { format!("{what} in den Papierkorb legen") };
         let body = |ui: &mut Ui| {
@@ -1519,18 +1610,57 @@ impl App {
         let close = dialog(ctx, &th, &title, body, |ui, _| {
             if forever {
                 if (Button { text: "Endgültig löschen", fill: Some(FINAL), ..Default::default() }).show(ui, &th).clicked() {
-                    acts.push(Act::Delete(id, true));
+                    acts.push(Act::Delete(ask.clone()));
                 }
                 return;
             }
             if (Button { icon: Sign::Trash, text: "In den Papierkorb", ..Default::default() }).show(ui, &th).clicked() {
-                acts.push(Act::Delete(id, false));
+                acts.push(Act::Delete(ask.clone()));
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 if (Button { text: "Endgültig löschen …", ..Default::default() }).show(ui, &th).clicked() {
-                    acts.push(Act::Ask(id, true));
+                    acts.push(Ask::one(id, true));
                 }
             });
+        });
+        if close {
+            self.ask = None;
+        }
+    }
+
+    /// Dasselbe für mehrere Einträge auf einmal.
+    fn confirm_all(&mut self, ctx: &egui::Context, t: &Tree, ask: Ask, acts: &mut Vec<Act>) {
+        let th = self.th;
+        let ids: Vec<u32> = ask.ids.iter().copied().filter(|&i| t.exists(i)).collect();
+        // Geleerte Zwischenspeicher im Papierkorb brächten keinen Platz
+        let bin = !ids.iter().any(|&i| ask.tidy && self.tidy.inside(i));
+        let twins = ask.tidy && ids.iter().any(|&i| self.tidy.other(i, &ids).is_some());
+        let title = if ids.len() == 1 { "1 Eintrag löschen".to_owned() } else { format!("{} Einträge löschen", num(ids.len() as u64)) };
+        let body = |ui: &mut Ui| {
+            const LINES: usize = 8;
+            let w = ui.available_width();
+            for &i in ids.iter().take(if ids.len() > LINES { LINES - 1 } else { LINES }) {
+                let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+                let size = right(ui, r.max.x, r.center().y, &bytes(t.alloc(i)), font(13.0), th.soft);
+                left(ui, r.min.x, r.center().y, &t.label(i), font(13.0), th.text, w - size - 12.0);
+            }
+            if ids.len() > LINES {
+                ui.label(egui::RichText::new(format!("und {} weitere", num((ids.len() - LINES + 1) as u64))).color(th.soft));
+            }
+            let mut s = format!("Zusammen {}. Endgültig Gelöschtes lässt sich nicht zurückholen.", bytes(ids.iter().map(|&i| t.alloc(i)).sum()));
+            if twins {
+                s += " Von jeder doppelten Datei bleibt eine.";
+            }
+            s += " Was gerade benutzt wird, bleibt liegen.";
+            ui.label(egui::RichText::new(s).color(th.soft));
+        };
+        let close = dialog(ctx, &th, &title, body, |ui, _| {
+            if (Button { text: "Endgültig löschen", fill: Some(FINAL), ..Default::default() }).show(ui, &th).clicked() {
+                acts.push(Act::Delete(Ask { forever: true, ..ask.clone() }));
+            }
+            if bin && (Button { icon: Sign::Trash, text: "In den Papierkorb", ..Default::default() }).show(ui, &th).clicked() {
+                acts.push(Act::Delete(Ask { forever: false, ..ask.clone() }));
+            }
         });
         if close {
             self.ask = None;
@@ -1602,7 +1732,18 @@ impl App {
         }
         self.note = None;
         let job = Arc::new(Job::default());
-        let ((tx, rx), c, j, path, forever) = (channel(), ctx.clone(), job.clone(), w.path.clone(), w.forever);
+        let ((tx, rx), c, j, forever) = (channel(), ctx.clone(), job.clone(), w.forever);
+        if w.several() {
+            let list: Vec<Target> = w.list.iter().map(|x| Target { path: x.path.clone(), inside: x.inside, twin: x.twin.clone() }).collect();
+            std::thread::spawn(move || {
+                let _ = tx.send(clear(&list, forever, &j));
+                sys::refresh_bin();
+                c.request_repaint();
+            });
+            self.bin = Some(Deleting { wish: w, job, rx });
+            return;
+        }
+        let path = w.list[0].path.clone();
         std::thread::spawn(move || {
             let closed = close.map_or(Ok(()), |t| {
                 sys::close_users(&t.path, &t.users).map_err(|why| Trouble { why, users: sys::users(&t.path), ..t })
@@ -1615,10 +1756,21 @@ impl App {
 
     fn removed(&mut self, w: Wish, res: Result<(), Trouble>) {
         let fresh = w.version == self.version;
+        if w.several() {
+            // von manchem bleibt der Ordner oder etwas Benutztes übrig: nachsehen statt rechnen
+            self.reload();
+            self.tidy.clear_marks();
+            let what = if w.forever { "gelöscht" } else { "im Papierkorb" };
+            return match res {
+                Ok(()) => self.say(format!("{} {what}, {}", w.name, bytes(w.size)), false),
+                Err(t) if t.stopped => self.say("Löschen abgebrochen", false),
+                Err(t) => self.say(format!("{} {what}. {} Dateien sind in Benutzung oder gesperrt und bleiben", w.name, num(t.left)), false),
+            };
+        }
         match res {
             Ok(()) => {
                 // Wurde zwischendurch neu gelesen, gilt die alte Nummer nicht mehr
-                if fresh { self.forget(w.id) } else { self.reload() }
+                if fresh { self.forget(w.ids[0]) } else { self.reload() }
                 self.say(if w.forever { format!("{} gelöscht, {}", w.name, bytes(w.size)) } else { format!("{} liegt im Papierkorb", w.name) }, false);
             }
             Err(t) => {
@@ -1683,7 +1835,7 @@ impl App {
         // Umschalt+Entf kommt unter Windows als „Ausschneiden“ an, Strg+X aber auch
         let (cut, shift) = ctx.input(|i| (i.events.contains(&egui::Event::Cut), i.modifiers.shift && !i.modifiers.command));
         if (hit(K::Delete) || cut && shift) && removable(t, s) && self.bin.is_none() {
-            acts.push(Act::Ask(s, shift));
+            acts.push(Ask::one(s, shift));
         }
         if self.tab != Tab::Folders {
             return;
@@ -1762,8 +1914,8 @@ impl App {
         if let Some(d) = d.as_deref() {
             egui::Panel::top("latte").resizable(false).show_separator_line(false).frame(frame(8, 8, 8, 4)).show(ui, |ui| self.ruler(ui, d, &mut acts));
             // im kleinen Fenster bleibt der Karte immer fast die Hälfte
-            let most = (ui.available_width() * 0.55).clamp(400.0, 900.0);
-            egui::Panel::left("listen").resizable(true).show_separator_line(false).default_size(600.0).size_range(400.0..=most).frame(frame(8, 3, 2, 2)).show(ui, |ui| self.side(ui, d, &mut acts));
+            let most = (ui.available_width() * 0.55).clamp(440.0, 900.0);
+            egui::Panel::left("listen").resizable(true).show_separator_line(false).default_size(600.0).size_range(440.0..=most).frame(frame(8, 3, 2, 2)).show(ui, |ui| self.side(ui, d, &mut acts));
             egui::CentralPanel::default().frame(frame(3, 8, 2, 2)).show(ui, |ui| self.chart(ui, d, &mut acts));
             self.confirm(&ctx, d, &mut acts);
             self.explain(&ctx, &mut acts);
@@ -1817,22 +1969,29 @@ mod tests {
     use egui::{Event, Modifiers, PointerButton};
 
     /// Die echte Oberfläche ohne Fenster, mit nachgestellter Maus und Tastatur.
-    struct Stage {
-        ctx: egui::Context,
-        app: App,
-        time: f64,
-        dir: std::path::PathBuf,
+    pub struct Stage {
+        pub ctx: egui::Context,
+        pub app: App,
+        pub time: f64,
+        pub dir: std::path::PathBuf,
     }
 
     impl Stage {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("wiz-ui-{tag}-{}", std::process::id()));
+            Self::open(std::env::temp_dir().join(format!("wiz-ui-{tag}-{}", std::process::id())), |_| ())
+        }
+        /// Nicht unter %TEMP%, dort gilt alles als Teil eines Programms.
+        pub fn set(tag: &str, more: impl FnOnce(&std::path::Path)) -> Self {
+            Self::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/ui-{tag}-{}", std::process::id())), more)
+        }
+        fn open(dir: std::path::PathBuf, more: impl FnOnce(&std::path::Path)) -> Self {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("gross/innen")).unwrap();
             std::fs::create_dir_all(dir.join("klein")).unwrap();
             std::fs::write(dir.join("gross/innen/film.mp4"), vec![1u8; 900_000]).unwrap();
             std::fs::write(dir.join("gross/ton.mp3"), vec![1u8; 300_000]).unwrap();
             std::fs::write(dir.join("klein/text.txt"), vec![1u8; 200_000]).unwrap();
+            more(&dir);
             let ctx = egui::Context::default();
             theme::fonts(&ctx);
             let p = dir.display().to_string();
@@ -1842,24 +2001,24 @@ mod tests {
             s.settle();
             s
         }
-        fn step(&mut self, events: Vec<Event>) {
+        pub fn step(&mut self, events: Vec<Event>) {
             self.time += 0.05;
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(self.time), events, ..Default::default() };
             let mut out = self.ctx.run_ui(raw, |ui| self.app.frame(ui));
             out.textures_delta.clear(); // im Test malt niemand
         }
         /// Warten, bis Scan und Animation fertig sind.
-        fn settle(&mut self) {
+        pub fn settle(&mut self) {
             for i in 0.. {
                 self.step(vec![]);
-                if self.app.run.is_none() && self.app.anim.is_none() && i > 3 {
+                if self.app.run.is_none() && self.app.anim.is_none() && !self.app.tidy.busy() && i > 3 {
                     return;
                 }
                 assert!(i < 500, "wird nicht fertig");
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
-        fn click(&mut self, pos: Pos2, times: usize) {
+        pub fn click(&mut self, pos: Pos2, times: usize) {
             self.step(vec![Event::PointerMoved(pos)]);
             for _ in 0..times {
                 for pressed in [true, false] {
@@ -1867,12 +2026,12 @@ mod tests {
                 }
             }
         }
-        fn key(&mut self, key: K) {
+        pub fn key(&mut self, key: K) {
             for pressed in [true, false] {
                 self.step(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
             }
         }
-        fn id(&self, name: &str) -> u32 {
+        pub fn id(&self, name: &str) -> u32 {
             let t = &self.app.data.as_ref().unwrap().tree;
             (0..t.nodes.len() as u32).find(|&i| t.exists(i) && t.name(i) == name).unwrap()
         }
@@ -2023,7 +2182,7 @@ mod tests {
         let gross = s.id("gross");
         s.app.sel = Some(gross);
         s.key(K::Delete);
-        assert_eq!(s.app.ask, Some((gross, false)));
+        assert_eq!(s.app.ask, Some(Ask { ids: vec![gross], forever: false, tidy: false }));
         s.key(K::Escape);
         assert_eq!(s.app.ask, None);
         assert!(s.dir.join("gross").exists());
@@ -2038,7 +2197,7 @@ mod tests {
     }
 
     /// Löschen und danach wieder Ruhe abwarten.
-    fn finish_delete(s: &mut Stage) {
+    pub fn finish_delete(s: &mut Stage) {
         for _ in 0..1000 {
             s.step(vec![]);
             if s.app.bin.is_none() {
@@ -2058,13 +2217,13 @@ mod tests {
         s.step(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Cut]);
         assert_eq!(s.app.ask, None);
         s.step(vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::Cut]);
-        assert_eq!(s.app.ask, Some((gross, true)));
+        assert_eq!(s.app.ask, Some(Ask { ids: vec![gross], forever: true, tidy: false }));
         s.step(vec![Event::ModifiersChanged(Modifiers::NONE)]);
         s.key(K::Enter); // der Fokus liegt auf Abbrechen
         assert_eq!(s.app.ask, None);
         assert!(s.dir.join("gross").exists());
 
-        s.app.act(&s.ctx.clone(), Act::Delete(gross, true));
+        s.app.act(&s.ctx.clone(), Act::Delete(Ask { ids: vec![gross], forever: true, tidy: false }));
         finish_delete(&mut s);
         assert!(!s.dir.join("gross").exists() && s.dir.join("klein/text.txt").exists());
         let t = &s.app.data.as_ref().unwrap().tree;
@@ -2115,7 +2274,7 @@ mod tests {
         let film = s.dir.join("gross/innen/film.mp4");
         let hold = std::fs::OpenOptions::new().read(true).share_mode(1).open(&film).unwrap();
         let gross = s.id("gross");
-        s.app.act(&s.ctx.clone(), Act::Delete(gross, true));
+        s.app.act(&s.ctx.clone(), Act::Delete(Ask { ids: vec![gross], forever: true, tidy: false }));
         finish_delete(&mut s);
         let t = &s.app.stuck.as_ref().expect("muss erklärt werden").trouble;
         assert!(t.path.ends_with("film.mp4") && !t.users.is_empty());

@@ -180,8 +180,9 @@ const FOREIGN: [&str; 14] = [
     "steamapps", "XboxGames", "Epic Games", "Riot Games",
 ];
 
-/// Gehört das zu einem Programm oder zu Windows? Auch alles in versteckten Ordnern wie `.vscode`.
-pub fn foreign(t: &Tree, mut i: u32) -> bool {
+/// Gehört das zu einem Programm oder zu Windows? Auch alles in versteckten Ordnern wie `.vscode` und
+/// in den Ordnern `also`.
+pub fn foreign(t: &Tree, mut i: u32, also: &HashSet<u32>) -> bool {
     if t.root_path.components().any(|c| c.as_os_str().to_str().is_some_and(|n| FOREIGN.iter().any(|f| same(f, n)))) {
         return true;
     }
@@ -191,7 +192,7 @@ pub fn foreign(t: &Tree, mut i: u32) -> bool {
             return true;
         }
         i = t.nodes[i as usize].parent;
-        if i != t.root && t.name(i).starts_with('.') {
+        if i != t.root && t.name(i).starts_with('.') || also.contains(&i) {
             return true;
         }
     }
@@ -215,7 +216,7 @@ fn project(t: &Tree, i: u32) -> Option<usize> {
         "Library" if beside(&["ProjectSettings"]) && beside(&["Assets"]) => 1,
         _ => return None,
     };
-    (!foreign(t, i)).then_some(kind)
+    (!foreign(t, i, &HashSet::new())).then_some(kind)
 }
 
 const PROJECTS: [(&str, &str); 3] = [

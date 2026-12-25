@@ -199,6 +199,26 @@ pub fn meter(ui: &Ui, r: Rect, share: f32, c: Color32, rim_color: Color32, back:
     rim(ui.painter(), r, rim_color, rim_color);
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tick {
+    Off,
+    /// nur ein Teil davon
+    Some,
+    On,
+}
+
+/// Kästchen zum Ankreuzen.
+pub fn tick(ui: &Ui, th: &Theme, at: egui::Pos2, state: Tick) {
+    let r = Rect::from_center_size(at.round(), vec2(14.0, 14.0));
+    ui.painter().rect_filled(r, 0, th.mute);
+    ui.painter().rect_filled(r.shrink(1.0), 0, th.well);
+    match state {
+        Tick::Off => {}
+        Tick::Some => _ = ui.painter().rect_filled(r.shrink(4.0), 0, th.accent),
+        Tick::On => Sign::Check.paint(ui.painter(), r.center(), 13.0, th.text),
+    }
+}
+
 /// Farbfeld einer Dateiart.
 pub fn chip(ui: &Ui, x: f32, y: f32, c: Color32) {
     let r = Rect::from_center_size(pos2(x.round(), y.round()), vec2(11.0, 11.0));

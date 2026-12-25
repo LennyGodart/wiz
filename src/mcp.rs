@@ -8,8 +8,10 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use wiz::clean;
 use wiz::remote::{self, Target};
 use wiz::search::{self, Pattern, Wanted};
+use wiz::twins::Search;
 use wiz::{human, report, scan, Progress, Tree};
 
 #[cfg(windows)]
@@ -20,12 +22,17 @@ const SCAN: &str = "Scan a folder, a whole drive or a server and report what tak
 const SERVERS: &str = " Servers are measured through the wiz plugin in Shellport, with sudo, so it sees everything; unless the person allowed it for good, Shellport asks them first, which can take a while. Other drives mounted below the path are listed but not counted; scan them on their own. File types are not listed for servers.";
 const LOCAL: &str = " Stays on the file system of the given folder; folders the current user may not read are counted as unreadable.";
 const FIND: &str = "Find files or folders below a path by name, size and age, biggest first, with the number and total size of all matches. Read-only. Good for questions like 'which videos over 1 GB', 'what has not been touched for a year' or 'how much do all node_modules folders take' (kind 'folder'; a match inside another match is not counted twice). Uses the kept scan if the path lies in it, otherwise scans first. On servers only the biggest files are known by name, small ones are missing here.";
+const TIDY: &str = "List what usually can go on this computer, grouped and biggest first: recycle bin, old temporary files, caches of browsers, programs and package managers, build output and node_modules of projects, crash dumps, old installers. Says for each group what happens afterwards. Read-only: deletes nothing. Show the person the list and let them decide before you delete anything.";
+const TWINS: &str = "Find files of 1 MB and more with exactly the same content, compared byte by byte, sorted by wasted space. Folders of installed programs, games and Windows are left out, files that are only in the cloud are not touched. Read-only. Has to read the candidates from the disk, so a whole drive can take minutes. Copies inside projects or game folders are often there on purpose: ask before you delete one, and always keep one copy.";
 const DRIVES: &str = "List the drives of this computer with file system, free and total space. Reads no files, answers at once. Servers are not included.";
 
 /// So lange gilt eine Messung für weitere Fragen. Danach gibt wiz ihren Arbeitsspeicher frei.
 const FRESH: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 * 60 });
 /// So viele Messungen bleiben höchstens liegen.
 const KEPT: usize = 2;
+
+/// Jünger als das gilt eine Messung ohne Nachsehen, bei mehreren Fragen direkt hintereinander.
+const JUST: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 
 /// Eine Messung, die noch für weitere Fragen gilt.
 struct Seen {
@@ -123,8 +130,15 @@ impl Server {
             remote::find(path)?.unwrap_or_else(|| Target { host: String::new(), path: path.into() })
         };
         self.forget();
-        if args["fresh"] != true {
-            if let Some((i, id)) = self.seen.iter().enumerate().find_map(|(i, s)| Some((i, s.folder(&place)?))) {
+        if let Some(i) = self.seen.iter().position(|s| s.folder(&place).is_some()) {
+            // Nur das Geänderte nachzulesen dauert einen Augenblick, also gleich immer
+            let s = &mut self.seen[i];
+            let quick = s.tree.trail.is_some() || s.tree.mark.is_some();
+            if quick && (args["fresh"] == true || s.at.elapsed() >= JUST) {
+                s.tree = wiz::rescan(&s.tree, prog)?;
+                s.at = Instant::now();
+            }
+            if let Some(id) = self.seen[i].folder(&place).filter(|_| quick || args["fresh"] != true) {
                 return Ok((&self.seen[i], id));
             }
         }
@@ -187,6 +201,60 @@ impl Server {
         Ok(out + &seen.age())
     }
 
+    fn tidy(&mut self, args: &Value, prog: &Progress) -> Result<String, String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
+        let (seen, id) = self.look(args, prog)?;
+        let t = &seen.tree;
+        if t.is_remote() {
+            return Err("only for this computer, not for servers".into());
+        }
+        let most = number(args, "limit", 10, 500) as usize;
+        let mut out = String::new();
+        for g in clean::find(t, now) {
+            let ids: Vec<u32> = g.ids.into_iter().filter(|&i| t.is_under(i, id)).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "{}, {} in {} Einträgen\n  {}", g.name, human(ids.iter().map(|&i| t.alloc(i)).sum()), ids.len(), g.hint);
+            for &i in ids.iter().take(most) {
+                let _ = writeln!(out, "{:>12}  {}", human(t.alloc(i)), t.label(i));
+            }
+            if ids.len() > most {
+                let _ = writeln!(out, "              … {} weitere", ids.len() - most);
+            }
+        }
+        Ok(if out.is_empty() { "Nichts gefunden, was sich üblicherweise löschen lässt\n".into() } else { out } + &seen.age())
+    }
+
+    fn twins(&mut self, args: &Value, prog: &Progress) -> Result<String, String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
+        let (seen, id) = self.look(args, prog)?;
+        let t = &seen.tree;
+        if t.is_remote() {
+            return Err("only for this computer, not for servers".into());
+        }
+        let search = Search::new(t, id, now);
+        for n in [&prog.done, &prog.total] {
+            n.store(0, Relaxed);
+        }
+        let found = search.run(prog)?;
+        let most = number(args, "limit", 20, 500) as usize;
+        let mut out = format!("{} Dateien gibt es mehrfach, {} zu viel\n\n", found.sets.len(), human(found.sets.iter().map(|s| s.spare()).sum()));
+        for s in found.sets.iter().take(most) {
+            let _ = writeln!(out, "{:>10} zu viel, {} mal {}", human(s.spare()), s.files.len(), human(s.size));
+            for f in &s.files {
+                let _ = writeln!(out, "            {}", t.label(f.0));
+            }
+        }
+        if found.sets.len() > most {
+            let _ = writeln!(out, "… {} weitere", found.sets.len() - most);
+        }
+        if found.skipped > 0 {
+            let _ = writeln!(out, "({} Dateien ließen sich nicht lesen)", found.skipped);
+        }
+        Ok(out)
+    }
+
     fn answer(&mut self, method: &str, params: &Value) -> Result<Value, Refused> {
         match method {
             "initialize" => Ok(json!({
@@ -201,6 +269,8 @@ impl Server {
                 let done = match params["name"].as_str().unwrap_or_default() {
                     "scan_disk" => self.measure(args, &prog),
                     "find_files" => self.find(args, &prog),
+                    "cleanup_ideas" => self.tidy(args, &prog),
+                    "find_duplicates" => self.twins(args, &prog),
                     "list_drives" => Ok(drives()),
                     other => return Err(Refused(-32602, format!("unknown tool {other}"))),
                 };
@@ -243,7 +313,8 @@ impl Server {
 fn tools() -> Value {
     let number = |about: &str| json!({"type": "integer", "minimum": 0, "description": about});
     let path = json!({"type": "string", "description": PATH});
-    let fresh = json!({"type": "boolean", "description": "Measure again instead of using the kept scan, e.g. after something was deleted"});
+    let here = json!({"type": "string", "description": if cfg!(windows) { "Folder or drive of this computer, e.g. 'C:' or 'D:\\Data'" } else { "Folder, e.g. '/' or '/home'" }});
+    let fresh = json!({"type": "boolean", "description": if cfg!(windows) { "Measure again instead of using the kept scan. Only needed for servers and drives without NTFS, elsewhere every answer already includes the latest changes" } else { "Measure again instead of using the kept scan, e.g. after something was deleted" }});
     let tool = |name: &str, about: String, needs: Value, fields: Value| {
         json!({"name": name, "description": about, "annotations": {"readOnlyHint": true}, "inputSchema": {"type": "object", "required": needs, "properties": fields}})
     };
@@ -264,6 +335,16 @@ fn tools() -> Value {
             "older_than_days": number("Last changed at least this many days ago. For a folder the newest file in it counts"),
             "newer_than_days": number("Last changed within this many days"),
             "limit": number("How many matches to list (default 30)"),
+            "fresh": fresh,
+        })),
+        tool("cleanup_ideas", TIDY.into(), json!(["path"]), json!({
+            "path": here,
+            "limit": number("Entries listed per group (default 10)"),
+            "fresh": fresh,
+        })),
+        tool("find_duplicates", TWINS.into(), json!(["path"]), json!({
+            "path": here,
+            "limit": number("How many groups of equal files to list (default 20)"),
             "fresh": fresh,
         })),
         tool("list_drives", DRIVES.into(), json!([]), json!({})),
@@ -352,16 +433,18 @@ mod tests {
         let below = top.join("filme").to_str().unwrap().to_owned();
         let (text, bad) = call(&mut s, "scan_disk", json!({"path": root}));
         assert!(!bad && text.contains("Dateitypen:") && text.contains("mkv  1 Dateien"), "{text}");
-        // der Unterordner kommt aus derselben Messung: die neue Datei fehlt noch
+        // der Unterordner kommt aus derselben Messung; unter Windows holt sie das Neue gleich nach
         std::fs::write(top.join("filme/neu.mkv"), vec![1u8; 3 << 20]).unwrap();
         let (text, _) = call(&mut s, "find_files", json!({"path": below, "name": "*.mkv", "min_mb": 1}));
-        assert!(text.starts_with("1 Treffer") && text.contains("eins.mkv"), "{text}");
+        assert!(text.starts_with(if cfg!(windows) { "2 Treffer" } else { "1 Treffer" }) && text.contains("eins.mkv"), "{text}");
         assert_eq!(s.seen.len(), 1);
         let (text, _) = call(&mut s, "find_files", json!({"path": below, "name": "*.mkv", "fresh": true}));
         assert!(text.starts_with("2 Treffer"), "{text}");
         assert!(call(&mut s, "find_files", json!({"path": root, "kind": "folder", "name": "alt"})).0.starts_with("1 Treffer"));
         assert!(call(&mut s, "find_files", json!({"path": root, "older_than_days": 5})).0.starts_with("0 Treffer"));
         assert!(call(&mut s, "find_files", json!({"path": root, "kind": "x"})).1);
+        assert!(call(&mut s, "cleanup_ideas", json!({"path": below})).0.starts_with("Nichts gefunden"));
+        assert!(call(&mut s, "find_duplicates", json!({"path": root})).0.starts_with("0 Dateien gibt es mehrfach"));
         // nach der Frist ist der Speicher wieder frei
         std::thread::sleep(FRESH + Duration::from_millis(100));
         s.forget();

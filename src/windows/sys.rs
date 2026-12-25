@@ -61,6 +61,11 @@ struct FileOp {
 extern "system" {
     fn ShellExecuteW(window: isize, verb: *const u16, file: *const u16, args: *const u16, dir: *const u16, show: i32) -> isize;
     fn SHFileOperationW(op: *mut FileOp) -> i32;
+}
+
+// steht nicht in der Bibliotheksdatei von Windows, nur in der DLL selbst
+#[link(name = "shell32", kind = "raw-dylib")]
+extern "system" {
     fn SHUpdateRecycleBinIcon() -> i32;
 }
 

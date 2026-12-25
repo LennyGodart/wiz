@@ -1,4 +1,5 @@
 //! Symbole, selbst gezeichnet: Auf eine Symbolschrift im System ist unter Linux kein Verlass.
+use crate::theme::Theme;
 use eframe::egui::{vec2, Color32, Painter, Pos2, Rect, Shape, Stroke};
 use std::f32::consts::TAU;
 
@@ -20,9 +21,21 @@ pub enum Sign {
     Moon,
     Stop,
     Download,
+    Check,
 }
 
 impl Sign {
+    /// Plus oder Minus im Kästchen: klappt auf und zu.
+    pub fn knob(p: &Painter, at: Pos2, th: &Theme, open: bool) {
+        let r = Rect::from_center_size(at.round() + vec2(0.5, 0.5), vec2(9.0, 9.0));
+        p.rect_filled(r, 0, th.mute);
+        p.rect_filled(r.shrink(1.0), 0, th.well);
+        p.rect_filled(Rect::from_min_size(r.min + vec2(2.0, 4.0), vec2(5.0, 1.0)), 0, th.text);
+        if !open {
+            p.rect_filled(Rect::from_min_size(r.min + vec2(4.0, 2.0), vec2(1.0, 5.0)), 0, th.text);
+        }
+    }
+
     /// Mittig um `at`, `size` wie eine Schriftgröße. Auf einem Raster von 16 × 16, Mitte bei (8, 8).
     pub fn paint(self, p: &Painter, at: Pos2, size: f32, c: Color32) {
         let k = size / 16.0;
@@ -85,6 +98,7 @@ impl Sign {
                 path(&[(3.5, 6.5), (8.0, 11.0), (12.5, 6.5)], false);
                 path(&[(2.0, 14.5), (14.0, 14.5)], false);
             }
+            Sign::Check => path(&[(2.0, 8.0), (6.0, 12.5), (14.0, 3.0)], false),
             Sign::Up => {
                 path(&[(8.0, 14.5), (8.0, 2.0)], false);
                 path(&[(2.5, 7.5), (8.0, 2.0), (13.5, 7.5)], false);
@@ -108,8 +122,8 @@ impl Sign {
 
 /// Alle nebeneinander, zum Ansehen.
 #[cfg(test)]
-pub const ALL: [Sign; 13] =
-    [Sign::Folder, Sign::Open, Sign::Search, Sign::Copy, Sign::Trash, Sign::Close, Sign::Right, Sign::Rescan, Sign::Warn, Sign::Up, Sign::Sun, Sign::Moon, Sign::Stop];
+pub const ALL: [Sign; 14] =
+    [Sign::Check, Sign::Folder, Sign::Open, Sign::Search, Sign::Copy, Sign::Trash, Sign::Close, Sign::Right, Sign::Rescan, Sign::Warn, Sign::Up, Sign::Sun, Sign::Moon, Sign::Stop];
 
 #[cfg(test)]
 mod tests {
