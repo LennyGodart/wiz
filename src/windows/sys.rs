@@ -1,5 +1,8 @@
 //! Alles, was wiz unter Windows vom System braucht. Die paar Aufrufe sind von Hand beschrieben,
 //! das spart ein großes Zusatzpaket.
+mod recycle;
+pub use recycle::recycle;
+
 use crate::disk::Overlapped;
 use crate::ntfs::{u32le, u64le, unix};
 use crate::walk::Entry;
@@ -52,23 +55,9 @@ extern "system" {
     fn GetTokenInformation(token: isize, class: u32, out: *mut c_void, len: u32, need: *mut u32) -> i32;
 }
 
-/// SHFILEOPSTRUCTW
-#[repr(C)]
-struct FileOp {
-    window: isize,
-    what: u32,
-    from: *const u16,
-    to: *const u16,
-    flags: u16,
-    aborted: i32,
-    names: *mut c_void,
-    title: *const u16,
-}
-
 #[link(name = "shell32")]
 extern "system" {
     fn ShellExecuteW(window: isize, verb: *const u16, file: *const u16, args: *const u16, dir: *const u16, show: i32) -> isize;
-    fn SHFileOperationW(op: *mut FileOp) -> i32;
 }
 
 // steht nicht in der Bibliotheksdatei von Windows, nur in der DLL selbst
@@ -157,26 +146,6 @@ pub fn refresh_bin() {
 /// so die Datei daneben, und `*` meint alles. Solche Namen kommen von Linux und vom Mac.
 pub fn odd(path: &str) -> bool {
     path.split('\\').any(|n| n.ends_with(['.', ' ']) || n.contains(['*', '?', '<', '>', '|', '"', '/'])) && !path.starts_with(r"\\?\")
-}
-
-/// In den Papierkorb legen. Passt es dort nicht hinein, fragt Windows selbst, ob es ganz weg soll.
-pub fn recycle(path: &str) -> Result<(), String> {
-    const DELETE: u32 = 3;
-    const UNDO: u16 = 0x40;
-    const QUIET: u16 = 0x10; // gefragt hat wiz schon
-    const WARN_IF_GONE: u16 = 0x4000;
-    let mut list = wide(path);
-    list.push(0); // eine Liste von Pfaden endet mit zwei Nullen
-    let mut op = FileOp { window: 0, what: DELETE, from: list.as_ptr(), to: null(), flags: UNDO | QUIET | WARN_IF_GONE, aborted: 0, names: null_mut(), title: null() };
-    let code = unsafe { SHFileOperationW(&mut op) };
-    match code {
-        0 if op.aborted == 0 => Ok(()),
-        // im Fenster von Windows abgebrochen: kein Fehler, also kein Text
-        0 | 0x4C7 | 0x75 => Err(String::new()),
-        0x20 | 0x21 => Err("wird gerade benutzt".into()),
-        5 | 0x78 => Err("Windows erlaubt das Löschen nicht".into()),
-        _ => Err(format!("Windows meldet Fehler {code:#x}")),
-    }
 }
 
 /// Ein Programm, das eine Datei offen hat.

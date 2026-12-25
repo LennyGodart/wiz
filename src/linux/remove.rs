@@ -1,6 +1,6 @@
 //! Löschen unter Linux. Jeder Schritt geht vom schon geöffneten Ordner aus, deshalb kann niemand
 //! zwischendurch einen Ordner gegen eine Verknüpfung tauschen. Eingehängte Laufwerke sind tabu.
-use super::{Job, Trouble};
+use super::{Job, Trouble, NO_BIN};
 use crate::sys;
 use rayon::prelude::*;
 use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, CWD};
@@ -239,7 +239,7 @@ fn bin(path: &str) -> Result<(), String> {
                 let _ = fs::remove_file(&info);
                 match e {
                     Errno::EXIST | Errno::NOTEMPTY => continue,
-                    Errno::XDEV => return Err("für diesen Ort gibt es keinen Papierkorb".into()),
+                    Errno::XDEV => return Err(format!("{NO_BIN}, an diesem Ort gibt es keinen")),
                     e => return Err(words(e)),
                 }
             }
@@ -248,7 +248,7 @@ fn bin(path: &str) -> Result<(), String> {
     Err("der Papierkorb ist voll mit gleichen Namen".into())
 }
 
-pub fn to_bin(path: &str) -> Result<(), Trouble> {
+pub fn to_bin(path: &str, _size: u64) -> Result<(), Trouble> {
     if !ready(path)? {
         return Ok(());
     }
@@ -348,7 +348,7 @@ mod tests {
             fs::set_permissions(&zu, fs::Permissions::from_mode(0o700)).unwrap();
         }
         // Grundordner mit eingehängten Laufwerken bleiben unberührt
-        assert!(forever("/", &Job::default()).is_err() && to_bin("/proc").is_err());
+        assert!(forever("/", &Job::default()).is_err() && to_bin("/proc", 0).is_err());
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -364,7 +364,7 @@ mod tests {
         fs::write(m.join("wichtig"), "da").unwrap();
         let a = d.join("a");
         // die Vorprüfung lehnt ab, bevor irgendetwas verschwindet
-        assert!(forever(a.to_str().unwrap(), &Job::default()).is_err() && to_bin(a.to_str().unwrap()).is_err());
+        assert!(forever(a.to_str().unwrap(), &Job::default()).is_err() && to_bin(a.to_str().unwrap(), 0).is_err());
         assert!(a.join("daneben").exists() && m.join("wichtig").exists());
         // und selbst ohne sie geht das Löschen dort nicht hinein
         let job = Job::default();
@@ -390,7 +390,7 @@ mod tests {
             // die Uhr für Dateizeiten tickt nur alle paar Millisekunden
             std::thread::sleep(std::time::Duration::from_millis(30));
             fs::write(&f, text).unwrap();
-            assert_eq!(to_bin(f.to_str().unwrap()), Ok(()));
+            assert_eq!(to_bin(f.to_str().unwrap(), 0), Ok(()));
             assert!(!f.exists());
         }
         // rückgängig holt das zuletzt Gelöschte und überschreibt nichts
@@ -399,12 +399,12 @@ mod tests {
         assert_eq!(fs::read_to_string(&f).unwrap(), "zwei");
         let (n, why) = undo();
         assert!(n == 0 && why.is_some_and(|w| w.contains("schon etwas")) && fs::read_to_string(&f).unwrap() == "zwei");
-        assert_eq!(to_bin(f.to_str().unwrap()), Ok(()));
+        assert_eq!(to_bin(f.to_str().unwrap(), 0), Ok(()));
         // auch wenn der Ordner darüber inzwischen weg ist
         fs::remove_dir(&d).unwrap();
         assert_eq!(undo(), (1, None));
         std::thread::sleep(std::time::Duration::from_millis(30));
-        assert_eq!(to_bin(f.to_str().unwrap()), Ok(()));
+        assert_eq!(to_bin(f.to_str().unwrap(), 0), Ok(()));
         let mut found: Vec<String> = Vec::new();
         for e in fs::read_dir(bin.join("info")).unwrap().flatten() {
             let t = fs::read_to_string(e.path()).unwrap();

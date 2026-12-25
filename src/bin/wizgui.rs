@@ -338,6 +338,7 @@ impl Ask {
 struct Target {
     path: String,
     files: u64,
+    size: u64,
     /// nur den Inhalt, der Ordner bleibt
     inside: bool,
     /// Doppelte Datei: Größe und Änderung, dazu Pfad und Änderung der anderen, die bleibt
@@ -379,7 +380,7 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
         } else if job.stop.load(Relaxed) {
             Err(Trouble { stopped: true, ..Default::default() })
         } else {
-            remove::to_bin(&x.path).map(|()| _ = job.done.fetch_add(x.files, Relaxed))
+            remove::to_bin(&x.path, x.size).map(|()| _ = job.done.fetch_add(x.files, Relaxed))
         };
         match res {
             Ok(()) => gone += 1,
@@ -539,7 +540,7 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
         item(ui, (Sign::Open, th.soft), "Datei öffnen", "", near, Act::Open(id));
     }
     item(ui, (Sign::Folder, th.folder), SHOW, "", near, Act::Explorer(id));
-    item(ui, (Sign::Copy, th.soft), "Pfad kopieren", "", true, Act::Copy(vec![id]));
+    item(ui, (Sign::Copy, th.soft), "Pfad kopieren", "Strg+C", true, Act::Copy(vec![id]));
     rule(ui, th);
     let can = removable(t, id);
     if cfg!(windows) {
@@ -571,7 +572,7 @@ const EXAMPLES: [(Sign, &str, &str); 8] = [
 /// Dasselbe für mehrere ausgewählte Einträge.
 fn menu_all(ui: &mut Ui, th: &Theme, t: &Tree, ids: &[u32], acts: &mut Vec<Act>) {
     ui.spacing_mut().item_spacing.y = 0.0;
-    if entry(ui, th, (Sign::Copy, th.soft), &format!("{} Pfade kopieren", num(ids.len() as u64)), "", true) {
+    if entry(ui, th, (Sign::Copy, th.soft), &format!("{} Pfade kopieren", num(ids.len() as u64)), "Strg+C", true) {
         acts.push(Act::Copy(ids.to_vec()));
     }
     rule(ui, th);
@@ -1270,7 +1271,7 @@ impl App {
             Act::Ask(mut a) => {
                 // was schon im Papierkorb liegt, kann nur noch ganz weg
                 a.forever |= self.data.as_ref().is_some_and(|d| a.ids.iter().any(|&i| d.tree.exists(i) && clean::note(&d.tree, i).is_some()));
-                self.ask = Some(a);
+                (self.ask, self.stuck) = (Some(a), None);
             }
             Act::Delete(Ask { mut ids, forever, tidy }) => {
                 let Some(d) = self.data.clone() else { return };
@@ -1283,6 +1284,7 @@ impl App {
                     list.push(Target {
                         path: t.label(i),
                         files: t.dir(i).map_or(1, |x| x.files as u64),
+                        size: t.alloc(i),
                         inside: tidy && self.tidy.inside(i),
                         twin: twin.map(|(size, me, keep)| (size, me.mtime, t.label(keep.id), keep.mtime)),
                         note: clean::note(t, i),
@@ -2528,11 +2530,19 @@ impl App {
     fn explain(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let Some(s) = &self.stuck else { return };
         let th = self.th;
+        // Dorthin geht es nur ganz weg, und das soll niemand aus Versehen tun
+        let only = (s.trouble.no_bin() && s.wish.version == self.version).then(|| s.wish.ids[0]);
         let names = who(&s.trouble.users);
         let can = !names.is_empty() && s.trouble.users.iter().all(|u| u.closable);
         let body = |ui: &mut Ui| {
             ui.add(egui::Label::new(egui::RichText::new(&s.trouble.path).font(strong(13.0))).wrap_mode(egui::TextWrapMode::Wrap));
-            let mut text = if names.is_empty() { format!("Grund: {}.", s.trouble.why) } else { format!("Geöffnet in: {names}.") };
+            let mut text = if s.trouble.no_bin() {
+                format!("Das {}. Es liegt noch an seinem Platz.", s.trouble.why)
+            } else if names.is_empty() {
+                format!("Grund: {}.", s.trouble.why)
+            } else {
+                format!("Geöffnet in: {names}.")
+            };
             if s.trouble.left > 1 {
                 text += &format!(" Insgesamt blieben {} Einträge übrig.", num(s.trouble.left));
             }
@@ -2542,7 +2552,11 @@ impl App {
             ui.label(egui::RichText::new(text).color(th.soft));
         };
         let close = dialog(ctx, &th, if names.is_empty() { "Nicht alles ließ sich löschen" } else { "Datei ist noch geöffnet" }, body, |ui, _| {
-            if (Button { text: "Nochmal versuchen", ..Default::default() }).show(ui, &th).clicked() {
+            if let Some(id) = only {
+                if (Button { text: "Endgültig löschen …", ..Default::default() }).show(ui, &th).clicked() {
+                    acts.push(Ask::one(id, true));
+                }
+            } else if (Button { text: "Nochmal versuchen", ..Default::default() }).show(ui, &th).clicked() {
                 acts.push(Act::Again(false));
             }
             if can && (Button { text: "Beenden und löschen", fill: Some(FINAL), ..Default::default() }).show(ui, &th).clicked() {
@@ -2611,12 +2625,12 @@ impl App {
             self.bin = Some(Deleting { wish: w, since, job, rx });
             return;
         }
-        let path = w.list[0].path.clone();
+        let (path, size) = (w.list[0].path.clone(), w.list[0].size);
         std::thread::spawn(move || {
             let closed = close.map_or(Ok(()), |t| {
                 sys::close_users(&t.path, &t.users).map_err(|why| Trouble { why, users: sys::users(&t.path), ..t })
             });
-            let res = closed.and_then(|()| if forever { remove::forever(&path, &j) } else { remove::to_bin(&path) });
+            let res = closed.and_then(|()| if forever { remove::forever(&path, &j) } else { remove::to_bin(&path, size) });
             let gone = res.is_ok() as usize;
             let _ = tx.send(Report { res, kept: 0, gone });
             c.request_repaint();
@@ -2649,10 +2663,10 @@ impl App {
             if self.sel.iter().chain(&self.more).any(|i| w.ids.contains(i)) {
                 self.pick(None);
             }
-            let left = match res {
-                Ok(()) => 0,
+            let (left, nobin) = match res {
+                Ok(()) => (0, None),
                 Err(t) if t.stopped => return self.say("Löschen abgebrochen", false),
-                Err(t) => t.left,
+                Err(t) => (t.left, t.no_bin().then_some(t.why)),
             };
             let what = if w.forever { "gelöscht" } else { "im Papierkorb" };
             let mut s = match (kept, left) {
@@ -2664,7 +2678,9 @@ impl App {
             if kept > 0 {
                 s += &format!(". Von {} hat sich die andere Kopie geändert, darum bleiben sie", files(kept));
             }
-            if left > 0 {
+            if let Some(why) = nobin {
+                s += &if left == 1 { format!(". 1 Eintrag bleibt: {why}") } else { format!(". {} Einträge bleiben: {why}", num(left)) };
+            } else if left > 0 {
                 s += &if left == 1 { ". 1 Datei ist in Benutzung oder gesperrt und bleibt".into() } else { format!(". {} sind in Benutzung oder gesperrt und bleiben", files(left)) };
             }
             return self.say(s, false);
@@ -4267,6 +4283,35 @@ mod tests {
         assert!(updates::has_offer(&s.app.updates));
         s.key(K::Escape); // heißt „Später“
         assert!(!updates::has_offer(&s.app.updates));
+    }
+
+    /// Wo es keinen Papierkorb gibt, bleibt es liegen. Endgültig geht es nur nach einer neuen Frage.
+    #[test]
+    fn ohne_papierkorb_neu_fragen() {
+        let mut s = Stage::new("ohnekorb");
+        let id = s.id("gross");
+        let target = Target { path: s.dir.join("gross").display().to_string(), files: 2, size: 1_200_000, inside: false, twin: None, note: None };
+        let wish = |s: &Stage, list: Vec<Target>| Wish { ids: vec![id; list.len()], version: s.app.version, list, name: "gross".into(), dir: true, files: 2, size: 1_200_000, forever: false, tidy: false };
+        let no = || Report { res: Err(Trouble { why: format!("{}, an diesem Ort gibt es keinen", remove::NO_BIN), left: 1, ..Default::default() }), kept: 0, gone: 0 };
+        let w = wish(&s, vec![target.clone()]);
+        s.app.removed(w, no(), 0);
+        s.step(vec![]);
+        let out = s.step(vec![]);
+        let said = texts(&out);
+        assert!(said.contains("Das geht nicht in den Papierkorb, an diesem Ort gibt es keinen. Es liegt noch an seinem Platz."), "{said}");
+        assert!(!said.contains("Nochmal versuchen"));
+        let at = out.shapes.iter().find_map(|x| match &x.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Endgültig löschen …" => Some(t.pos + t.galley.size() / 2.0),
+            _ => None,
+        });
+        s.click(at.expect("Knopf fehlt"), 1);
+        assert!(s.app.stuck.is_none() && s.app.ask.as_ref().is_some_and(|a| a.forever && a.ids == [id]));
+        assert!(s.dir.join("gross").exists(), "noch ist nichts gelöscht");
+        s.key(K::Escape);
+        assert!(s.app.ask.is_none());
+        let w = wish(&s, vec![target.clone(), target]);
+        s.app.removed(w, no(), 1);
+        assert!(s.app.note.as_ref().is_some_and(|n| n.0.contains("1 Eintrag bleibt: geht nicht in den Papierkorb")), "{:?}", s.app.note.as_ref().map(|n| &n.0));
     }
 
     #[cfg(windows)]

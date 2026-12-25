@@ -179,12 +179,9 @@ pub fn forever(path: &str, job: &Job) -> Result<(), Trouble> {
     }
 }
 
-/// In den Papierkorb. Ist eine Datei offen, meldet wiz das selbst, statt Windows fragen zu lassen.
-pub fn to_bin(path: &str) -> Result<(), Trouble> {
+/// In den Papierkorb, `size` Bytes groß. Ist eine Datei offen, meldet wiz das selbst, statt Windows fragen zu lassen.
+pub fn to_bin(path: &str, size: u64) -> Result<(), Trouble> {
     let trouble = |why: &str| Trouble { path: path.into(), why: why.into(), left: 1, ..Default::default() };
-    if sys::odd(path) {
-        return Err(trouble("der Papierkorb kommt mit diesem Namen nicht zurecht, endgültig löschen geht"));
-    }
     let p = raw(path);
     if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
         for round in 0..6 {
@@ -196,7 +193,7 @@ pub fn to_bin(path: &str) -> Result<(), Trouble> {
             }
         }
     }
-    sys::recycle(path).map_err(|why| Trouble { stopped: why.is_empty(), ..trouble(&why) })?;
+    sys::recycle(path, size).map_err(|why| Trouble { stopped: why.is_empty(), ..trouble(&why) })?;
     if fs::symlink_metadata(&p).is_ok() { Err(trouble("Windows hat es liegen lassen")) } else { Ok(()) }
 }
 
@@ -237,6 +234,7 @@ pub fn restore(note: &Path, to: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::NO_BIN;
     use super::*;
 
     fn place(tag: &str) -> PathBuf {
@@ -306,7 +304,7 @@ mod tests {
         fs::create_dir(raw(&at("ordner."))).unwrap();
         fs::write(raw(&at(r"ordner.\x")), "x").unwrap();
         for n in ["bericht.", "bericht ", r"ordner.\x", "*"] {
-            assert!(to_bin(&at(n)).unwrap_err().why.contains("Papierkorb"), "{n}");
+            assert!(to_bin(&at(n), 1).unwrap_err().no_bin(), "{n}");
         }
         assert!(!sys::odd(&at("bericht")) && !sys::odd(r"\\nas\freigabe\.config\a b..c"));
         // endgültig trifft es die richtige
@@ -315,6 +313,25 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(at("bericht")).unwrap(), "bericht");
         assert_eq!(fs::read_dir(&d).unwrap().count(), 2);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Über das Netz und für Riesen gibt es keinen Papierkorb. Dann muss alles bleiben, wo es ist.
+    #[test]
+    fn nie_endgueltig_statt_papierkorb() {
+        let d = place("netz");
+        fs::write(d.join("a.txt"), "wichtig").unwrap();
+        fs::create_dir(d.join("ordner")).unwrap();
+        fs::write(d.join("ordner/b.txt"), "auch").unwrap();
+        let local = d.display().to_string();
+        let far = format!(r"\\localhost\{}${}", &local[..1], &local[2..]);
+        for p in ["a.txt", "ordner"].iter().filter(|_| Path::new(&far).is_dir()) {
+            let t = to_bin(&format!(r"{far}\{p}"), 7).unwrap_err();
+            assert!(t.no_bin() && !t.stopped, "{t:?}");
+        }
+        let big = sys::recycle(&format!(r"{local}\a.txt"), u64::MAX);
+        assert!(big.is_err_and(|e| e.starts_with(NO_BIN) && e.contains("GB")));
+        assert_eq!(["a.txt", "ordner/b.txt"].map(|p| fs::read_to_string(d.join(p)).unwrap()), ["wichtig", "auch"]);
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -330,7 +347,7 @@ mod tests {
         fs::write(d.join("ohne"), "c").unwrap();
         let paths: Vec<String> = ["Ordner mit ü", "datei ß.txt", "ohne"].iter().map(|p| d.join(p).display().to_string()).collect();
         for p in &paths {
-            assert_eq!(to_bin(p), Ok(()));
+            assert_eq!(to_bin(p, 1), Ok(()));
             assert!(!Path::new(p).exists());
         }
         let t = std::time::Instant::now();
@@ -338,7 +355,16 @@ mod tests {
         println!("zurückgeholt in {:?}", t.elapsed());
         assert_eq!(["Ordner mit ü/unter/a.txt", "datei ß.txt", "ohne"].map(|p| fs::read_to_string(d.join(p)).unwrap()), ["a", "b", "c"]);
         assert!(super::super::undo(&paths[..1], since).1.is_none(), "nichts mehr zu tun");
-        fs::remove_dir_all(d).unwrap();
+        // sehr langer Pfad
+        let deep = format!(r"{}\{}", d.display(), vec!["lang".repeat(20); 4].join(r"\"));
+        fs::create_dir_all(raw(&deep)).unwrap();
+        let long = format!(r"{deep}\tief.txt");
+        fs::write(raw(&long), "tief").unwrap();
+        assert_eq!(to_bin(&long, 4), Ok(()));
+        assert!(!raw(&long).exists());
+        assert_eq!(super::super::undo(std::slice::from_ref(&long), since), (1, None));
+        assert_eq!(fs::read_to_string(raw(&long)).unwrap(), "tief");
+        fs::remove_dir_all(raw(&d.display().to_string())).unwrap();
     }
 
     #[test]
@@ -391,7 +417,7 @@ mod tests {
         assert!(t.users.iter().any(|u| u.pid == std::process::id() && !u.closable), "{t:?}");
         assert!(!d.join("frei.txt").exists() && f.exists());
         // auch der Papierkorb fragt nicht erst Windows
-        let t = to_bin(&f.display().to_string()).unwrap_err();
+        let t = to_bin(&f.display().to_string(), 1).unwrap_err();
         assert!(!t.users.is_empty() && f.exists());
         // eine kurze Sperre wartet es ab
         let (p, wait) = (d.display().to_string(), std::thread::spawn(move || {

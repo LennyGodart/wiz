@@ -34,7 +34,14 @@ pub struct Trouble {
     pub stopped: bool,
 }
 
+/// So fängt `Trouble::why` an, wenn es an diesem Ort nur endgültig geht.
+pub const NO_BIN: &str = "geht nicht in den Papierkorb";
+
 impl Trouble {
+    pub fn no_bin(&self) -> bool {
+        self.why.starts_with(NO_BIN)
+    }
+
     /// Zu dem, was vorher schon nicht ging, dazuzählen.
     pub fn after(self, first: Option<Trouble>) -> Trouble {
         match first {

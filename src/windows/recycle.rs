@@ -1,0 +1,193 @@
+//! Der Papierkorb von Windows, über `IFileOperation`. Nur dort erfährt wiz vor dem Löschen, ob etwas
+//! wirklich im Papierkorb landet: Auf Netzlaufwerken, mit abgeschaltetem Papierkorb oder wenn etwas zu groß
+//! für ihn ist, würde Windows es sonst sofort und endgültig löschen, teils ohne zu fragen.
+//! Reihenfolge der Funktionen und alle Zahlen stehen in `shobjidl_core.h` und `sherrors.h`.
+use super::{odd, wide};
+use crate::remove::NO_BIN;
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
+
+type Any = *mut c_void;
+
+#[repr(C)]
+#[derive(PartialEq)]
+struct Guid(u32, u16, u16, [u8; 8]);
+const FILE_OPERATION: Guid = Guid(0x3ad0_5575, 0x8857, 0x4850, [0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09]);
+const I_FILE_OPERATION: Guid = Guid(0x947a_ab5f, 0x0a5c, 0x4c13, [0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8]);
+const I_SHELL_ITEM: Guid = Guid(0x4382_6d1e, 0xe718, 0x42ee, [0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe]);
+const I_PROGRESS_SINK: Guid = Guid(0x04b0_f1a7, 0x9490, 0x44bc, [0x96, 0xe1, 0x42, 0x96, 0xa3, 0x12, 0x52, 0xe2]);
+const I_UNKNOWN: Guid = Guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(reserved: *const c_void, how: u32) -> i32;
+    fn CoUninitialize();
+    fn CoCreateInstance(class: *const Guid, outer: Any, place: u32, kind: *const Guid, out: *mut Any) -> i32;
+}
+#[link(name = "shell32")]
+extern "system" {
+    fn SHCreateItemFromParsingName(path: *const u16, bind: Any, kind: *const Guid, out: *mut Any) -> i32;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetVolumePathNameW(path: *const u16, out: *mut u16, len: u32) -> i32;
+    fn GetVolumeNameForVolumeMountPointW(root: *const u16, out: *mut u16, len: u32) -> i32;
+}
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegGetValueW(root: isize, key: *const u16, name: *const u16, kind: u32, found: *mut u32, out: *mut c_void, len: *mut u32) -> i32;
+}
+
+/// Ein Objekt von Windows: Es beginnt mit dem Zeiger auf die Liste seiner Funktionen.
+struct Object(Any);
+
+impl Object {
+    /// Funktion Nummer `n`, umzuwandeln in ihren richtigen Typ.
+    unsafe fn at(&self, n: usize) -> *const c_void {
+        unsafe { *(*self.0.cast::<*const *const c_void>()).add(n) }
+    }
+}
+impl Drop for Object {
+    fn drop(&mut self) {
+        unsafe { std::mem::transmute::<*const c_void, unsafe extern "system" fn(Any) -> u32>(self.at(2))(self.0) };
+    }
+}
+
+/// Solange es das gibt, darf dieser Thread solche Objekte benutzen.
+struct Room;
+impl Drop for Room {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// Hört bei der Arbeit von Windows zu. Liegt auf dem Stapel und lebt länger als der Auftrag.
+#[repr(C)]
+struct Ear {
+    list: *const [*const c_void; 19],
+    /// wäre endgültig weg gewesen und wurde deshalb aufgehalten
+    refused: Cell<bool>,
+    /// ist gelöscht, liegt aber nicht im Papierkorb
+    lost: Cell<bool>,
+    /// womit das Löschen endete
+    code: Cell<i32>,
+}
+
+/// TSF_DELETE_RECYCLE_IF_POSSIBLE
+const TO_BIN: u32 = 0x80;
+const ABORT: i32 = 0x8000_4004_u32 as i32;
+
+unsafe extern "system" fn ask(this: Any, kind: *const Guid, out: *mut Any) -> i32 {
+    let known = unsafe { *kind == I_UNKNOWN || *kind == I_PROGRESS_SINK };
+    unsafe { *out = if known { this } else { null_mut() } };
+    if known { 0 } else { 0x8000_4002_u32 as i32 }
+}
+/// Gezählt wird nicht, `Ear` gehört wiz.
+unsafe extern "system" fn count(_: Any) -> u32 {
+    1
+}
+unsafe extern "system" fn done(_: Any, _: i32) -> i32 {
+    0
+}
+unsafe extern "system" fn quiet(_: Any) -> i32 {
+    0
+}
+unsafe extern "system" fn work(_: Any, _: u32, _: u32) -> i32 {
+    0
+}
+/// Umbenennen, Verschieben, Kopieren und Anlegen kommen hier nicht vor.
+unsafe extern "system" fn other() -> i32 {
+    ABORT
+}
+unsafe extern "system" fn before(this: Any, flags: u32, _: Any) -> i32 {
+    let ear = unsafe { &*this.cast::<Ear>() };
+    ear.refused.set(flags & TO_BIN == 0);
+    if ear.refused.get() { ABORT } else { 0 }
+}
+unsafe extern "system" fn after(this: Any, _: u32, _: Any, code: i32, new: Any) -> i32 {
+    let ear = unsafe { &*this.cast::<Ear>() };
+    ear.code.set(code);
+    ear.lost.set(ear.lost.get() || code >= 0 && new.is_null());
+    0
+}
+
+/// So viele MB fasst der Papierkorb für diesen Ort höchstens, wie in seinen Eigenschaften eingestellt.
+fn limit(path: &str) -> Option<u64> {
+    const USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const NUMBER: u32 = 0x10;
+    let (mut root, mut volume, mut mb, mut len) = ([0u16; 300], [0u16; 64], 0u32, 4u32);
+    unsafe {
+        if GetVolumePathNameW(wide(path).as_ptr(), root.as_mut_ptr(), 300) == 0 || GetVolumeNameForVolumeMountPointW(root.as_ptr(), volume.as_mut_ptr(), 64) == 0 {
+            return None;
+        }
+        let volume = String::from_utf16_lossy(&volume);
+        let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}", &volume[volume.find('{')?..=volume.find('}')?]);
+        let ok = RegGetValueW(USER, wide(&key).as_ptr(), wide("MaxCapacity").as_ptr(), NUMBER, null_mut(), (&raw mut mb).cast(), &mut len) == 0;
+        ok.then_some(mb as u64)
+    }
+}
+
+/// In den Papierkorb legen, `size` Bytes groß. Geht das nicht, bleibt es liegen, und die Erklärung beginnt
+/// mit `NO_BIN`. Ein leerer Text heißt: im Fenster von Windows abgebrochen.
+pub fn recycle(path: &str, size: u64) -> Result<(), String> {
+    const FLAGS: u32 = 0x40 // rückgängig machen können
+        | 0x10 // nicht fragen, das hat wiz schon
+        | 0x4000 // außer, etwas wäre endgültig weg
+        | 0x8_0000; // in den Papierkorb
+    if odd(path) {
+        return Err(format!("{NO_BIN}, Windows kommt mit dem Namen nicht zurecht"));
+    }
+    // Das merkt Windows erst beim Löschen
+    if let Some(mb) = limit(path).filter(|mb| size >> 20 >= *mb) {
+        return Err(format!("{NO_BIN}, der fasst hier höchstens {}", if mb < 1024 { format!("{mb} MB") } else { format!("{} GB", mb / 1024) }));
+    }
+    let list: [*const c_void; 19] = [
+        ask as _, count as _, count as _, quiet as _, done as _, // Anfang und Ende
+        other as _, other as _, other as _, other as _, other as _, other as _, // umbenennen, verschieben, kopieren
+        before as _, after as _, other as _, other as _, // löschen, anlegen
+        work as _, quiet as _, quiet as _, quiet as _,
+    ];
+    let ear = Ear { list: &list, refused: Cell::new(false), lost: Cell::new(false), code: Cell::new(0) };
+    let step = |code: i32| if code < 0 { Err(words(code)) } else { Ok(()) };
+    unsafe {
+        step(CoInitializeEx(null(), 2 | 4))?;
+        let _room = Room;
+        let mut p: Any = null_mut();
+        step(CoCreateInstance(&FILE_OPERATION, null_mut(), 0x17, &I_FILE_OPERATION, &mut p))?;
+        let op = Object(p);
+        step(SHCreateItemFromParsingName(wide(path).as_ptr(), null_mut(), &I_SHELL_ITEM, &mut p))?;
+        let item = Object(p);
+        let set: unsafe extern "system" fn(Any, u32) -> i32 = std::mem::transmute(op.at(5));
+        let delete: unsafe extern "system" fn(Any, Any, *const Ear) -> i32 = std::mem::transmute(op.at(18));
+        let go: unsafe extern "system" fn(Any) -> i32 = std::mem::transmute(op.at(21));
+        let stopped: unsafe extern "system" fn(Any, *mut i32) -> i32 = std::mem::transmute(op.at(22));
+        step(set(op.0, FLAGS))?;
+        step(delete(op.0, item.0, &ear))?;
+        let end = go(op.0);
+        let mut halt = 0;
+        stopped(op.0, &mut halt);
+        if ear.refused.get() {
+            return Err(format!("{NO_BIN}, an diesem Ort gibt es keinen"));
+        }
+        step(ear.code.get())?;
+        step(end)?;
+        if halt != 0 {
+            return Err(String::new());
+        }
+    }
+    if ear.lost.get() { Err("Windows hat es endgültig gelöscht statt in den Papierkorb gelegt".into()) } else { Ok(()) }
+}
+
+fn words(code: i32) -> String {
+    match code as u32 {
+        // abgebrochen, zuletzt „Nein“ auf eine Frage von Windows
+        0x8027_0000 | 0x8007_04C7 | 0x8000_4004 => String::new(),
+        0x8027_0027 | 0x8027_0028 | 0x8007_0020 | 0x8007_0021 => "wird gerade benutzt".into(),
+        0x8027_0002 | 0x8027_0021 | 0x8027_0022 | 0x8027_003F | 0x8007_0005 => "Windows erlaubt das Löschen nicht".into(),
+        0x8027_0035..=0x8027_003A => NO_BIN.into(),
+        0x8027_001D | 0x8027_001E | 0x8007_00CE => format!("{NO_BIN}, der Pfad ist zu lang"),
+        0x8007_0002 | 0x8007_0003 | 0x8027_0023 => "gibt es nicht mehr, oder der Pfad ist zu lang".into(),
+        x => format!("Windows meldet Fehler {x:#x}"),
+    }
+}

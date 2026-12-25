@@ -408,7 +408,13 @@ fn parse(b: &[u8]) -> Option<(String, u32)> {
         _ => return None,
     };
     let path: Vec<u16> = b.get(from..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
-    (!path.is_empty()).then_some((String::from_utf16_lossy(&path), (long(16)? / 10_000_000).saturating_sub(11_644_473_600) as u32))
+    let path = String::from_utf16_lossy(&path);
+    // lange Pfade merkt sich Windows in dieser Schreibweise
+    let path = match path.strip_prefix(r"\\?\") {
+        Some(p) => p.strip_prefix(r"UNC\").map_or_else(|| p.to_owned(), |p| format!(r"\\{p}")),
+        None => path,
+    };
+    (!path.is_empty()).then_some((path, (long(16)? / 10_000_000).saturating_sub(11_644_473_600) as u32))
 }
 
 #[cfg(test)]
@@ -450,6 +456,10 @@ mod tests {
         let want = Some(("C:\\Fotos\\Käse.jpg".to_owned(), 1_704_067_200));
         assert_eq!(parse(&[head(1), path.clone(), vec![0; 100]].concat()), want);
         assert_eq!(parse(&[head(2), vec![18, 0, 0, 0], path].concat()), want);
+        for (was, want) in [(r"\\?\C:\lang\x", r"C:\lang\x"), (r"\\?\UNC\nas\d\x", r"\\nas\d\x")] {
+            let path: Vec<u8> = was.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            assert_eq!(parse(&[head(2), vec![9, 0, 0, 0], path].concat()).unwrap().0, want);
+        }
         for bad in [vec![], vec![2; 7], head(2), head(3), [head(2), vec![0; 9]].concat()] {
             assert_eq!(parse(&bad), None);
         }
