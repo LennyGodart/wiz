@@ -11,6 +11,7 @@ pub enum Sign {
     Open,
     Search,
     Copy,
+    Cut,
     Trash,
     Close,
     Right,
@@ -73,6 +74,12 @@ impl Sign {
                 path(&[(5.0, 11.0), (5.0, 1.5), (14.0, 1.5), (14.0, 11.0)], true);
                 path(&[(5.0, 5.0), (2.0, 5.0), (2.0, 14.5), (11.0, 14.5), (11.0, 11.0)], false);
             }
+            Sign::Cut => {
+                path(&arc(4.0, 12.0, 2.3, 0.0, 1.0), true);
+                path(&arc(12.0, 12.0, 2.3, 0.0, 1.0), true);
+                path(&[(5.2, 10.0), (11.5, 1.0)], false);
+                path(&[(10.8, 10.0), (4.5, 1.0)], false);
+            }
             Sign::Trash => {
                 path(&[(1.5, 4.0), (14.5, 4.0)], false);
                 path(&[(5.5, 4.0), (5.5, 1.5), (10.5, 1.5), (10.5, 4.0)], false);
@@ -124,8 +131,8 @@ impl Sign {
 
 /// Alle nebeneinander, zum Ansehen.
 #[cfg(test)]
-pub const ALL: [Sign; 16] =
-    [Sign::Check, Sign::Folder, Sign::Open, Sign::Search, Sign::Copy, Sign::Trash, Sign::Close, Sign::Right, Sign::Down, Sign::Rescan, Sign::Warn, Sign::Up, Sign::Sun, Sign::Moon, Sign::Stop, Sign::Download];
+pub const ALL: [Sign; 17] =
+    [Sign::Check, Sign::Folder, Sign::Open, Sign::Search, Sign::Copy, Sign::Cut, Sign::Trash, Sign::Close, Sign::Right, Sign::Down, Sign::Rescan, Sign::Warn, Sign::Up, Sign::Sun, Sign::Moon, Sign::Stop, Sign::Download];
 
 #[cfg(test)]
 mod tests {

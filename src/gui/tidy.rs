@@ -446,8 +446,9 @@ impl App {
         right(ui, end, if v.size.is_some() { y2 } else { y1 }, &v.side, font(if v.size.is_some() { 11.0 } else { 12.0 }), mute);
         let room = end - wide - x - 8.0;
         left(ui, x, y1, &v.name, if v.level == 0.0 { strong(13.0) } else { font(13.0) }, text, room);
-        let cut = fit(ui, &v.below, font(11.0), mute, room).elided;
-        left(ui, x, y2, &v.below, font(11.0), mute, room);
+        let below = if v.id.is_some() { shorten(ui, &v.below, font(11.0), room) } else { v.below.clone() };
+        let cut = below != v.below || fit(ui, &below, font(11.0), mute, room).elided;
+        left(ui, x, y2, &below, font(11.0), mute, room);
         if let (Line::Twins, Some((p, _))) = (l, &self.tidy.job) {
             // zwei Schritte auf einem Balken, damit er nicht zurückspringt
             let part = p.done.load(Relaxed) as f32 / p.total.load(Relaxed).max(1) as f32;

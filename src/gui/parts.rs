@@ -13,6 +13,25 @@ pub fn fit(ui: &Ui, text: &str, f: FontId, c: Color32, width: f32) -> Arc<egui::
     ui.painter().layout_job(job)
 }
 
+/// Ein langer Pfad verliert etwas in der Mitte, nicht hinten: „C:\…\schere\von“.
+pub fn shorten(ui: &Ui, path: &str, f: FontId, width: f32) -> String {
+    let fits = |s: &str| ui.painter().layout_no_wrap(s.to_owned(), f.clone(), Color32::PLACEHOLDER).size().x <= width;
+    if fits(path) {
+        return path.into();
+    }
+    let mut cuts = path.char_indices().filter(|x| matches!(x.1, '\\' | '/')).map(|x| x.0);
+    // bei „\\nas\daten“ gibt es vorn nichts Kurzes, das man stehen lassen könnte
+    let start = if path.starts_with("\\\\") { "" } else { cuts.next().map_or("", |i| &path[..=i]) };
+    let mut last = path.to_owned();
+    for i in cuts.filter(|&i| i > 1) {
+        last = format!("{start}…{}", &path[i..]);
+        if fits(&last) {
+            break;
+        }
+    }
+    last
+}
+
 /// Text links an `x`, senkrecht mittig auf `y`.
 pub fn left(ui: &Ui, x: f32, y: f32, text: &str, f: FontId, c: Color32, width: f32) -> f32 {
     let g = fit(ui, text, f, c, width);

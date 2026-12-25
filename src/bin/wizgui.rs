@@ -16,7 +16,7 @@ mod updates;
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Key as K, Layout, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 use map::{Focus, Map};
-use parts::{bevel, chip, dialog, entry, field, fit, focus_ring, gap, left, meter, progress, right, rule, sunk, tabs, tick, title_bar, whole, Button, Tick, BUTTON};
+use parts::{bevel, chip, dialog, entry, field, fit, focus_ring, gap, left, meter, progress, right, rule, shorten, sunk, tabs, tick, title_bar, whole, Button, Tick, BUTTON};
 use rayon::prelude::*;
 use signs::Sign;
 use std::collections::{HashMap, HashSet};
@@ -241,6 +241,8 @@ enum Act {
     Open(u32),
     Explorer(u32),
     Copy(Vec<u32>),
+    /// zum Verschieben: im Explorer am neuen Ort einfügen
+    Cut(Vec<u32>),
     Ask(Ask),
     Delete(Ask),
     /// gescheitertes Löschen wiederholen; `true` beendet vorher die genannten Programme
@@ -427,6 +429,10 @@ struct App {
     title: String,
     /// seit wann etwas läuft
     busy: Option<Instant>,
+    /// zuletzt ausgeschnitten: das gescannte Ziel und die Pfade darin
+    cut: (String, Vec<String>),
+    /// war das Fenster eben noch im Vordergrund?
+    front: bool,
 }
 
 // ---------- Bausteine ----------
@@ -452,6 +458,9 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
     item(ui, (Sign::Copy, th.soft), "Pfad kopieren", "", true, Act::Copy(vec![id]));
     rule(ui, th);
     let can = removable(t, id);
+    if cfg!(windows) {
+        item(ui, (Sign::Cut, th.soft), "Ausschneiden", "Strg+X", movable(t, id), Act::Cut(vec![id]));
+    }
     item(ui, (Sign::Trash, th.soft), "In den Papierkorb …", "Entf", can, Ask::one(id, false));
     item(ui, (Sign::Close, th.danger), "Endgültig löschen …", "Umschalt+Entf", can, Ask::one(id, true));
 }
@@ -474,6 +483,9 @@ fn menu_all(ui: &mut Ui, th: &Theme, t: &Tree, ids: &[u32], acts: &mut Vec<Act>)
         acts.push(Act::Copy(ids.to_vec()));
     }
     rule(ui, th);
+    if cfg!(windows) && entry(ui, th, (Sign::Cut, th.soft), "Alle ausschneiden", "Strg+X", ids.iter().any(|&i| movable(t, i))) {
+        acts.push(Act::Cut(ids.to_vec()));
+    }
     let can = ids.iter().any(|&i| removable(t, i));
     for (icon, label, key, forever) in [((Sign::Trash, th.soft), "Alle in den Papierkorb …", "Entf", false), ((Sign::Close, th.danger), "Alle endgültig löschen …", "Umschalt+Entf", true)] {
         if entry(ui, th, icon, label, key, can) {
@@ -488,6 +500,15 @@ fn removable(t: &Tree, id: u32) -> bool {
         return false;
     }
     !sys::protected(&t.label(id))
+}
+
+fn files(n: u64) -> String {
+    if n == 1 { "1 Datei".into() } else { format!("{} Dateien", num(n)) }
+}
+
+/// Im Papierkorb heißen die Dateien anders, von dort holt sie nur Windows richtig zurück.
+fn movable(t: &Tree, id: u32) -> bool {
+    removable(t, id) && clean::note(t, id).is_none()
 }
 
 /// „VLC, Runtime Broker (gehört zu Windows)“
@@ -599,6 +620,8 @@ impl App {
             updates: updates::Updater::idle(),
             title: String::new(),
             busy: None,
+            cut: Default::default(),
+            front: false,
         }
     }
 
@@ -625,6 +648,22 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(500));
         } else if self.busy.take().is_some_and(|t| t.elapsed() > Duration::from_secs(5)) && ctx.input(|i| i.viewport().focused) != Some(true) {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+    }
+
+    /// Zurück aus dem Explorer: Ist das Ausgeschnittene dort eingefügt worden, holt wiz die Änderungen von selbst.
+    fn pasted(&mut self, ctx: &egui::Context) {
+        if self.run.is_some() || self.bin.is_some() {
+            return;
+        }
+        let front = ctx.input(|i| i.viewport().focused) == Some(true);
+        let back = !std::mem::replace(&mut self.front, front) && front;
+        let Some(d) = self.data.as_ref().filter(|d| back && d.path == self.cut.0) else { return };
+        let gone = |p: &String| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if self.cut.1.iter().take(100).any(gone) {
+            let path = d.path.clone();
+            self.cut = Default::default();
+            self.act(ctx, Act::Scan(path));
         }
     }
 
@@ -973,6 +1012,22 @@ impl App {
                 ctx.copy_text(ids.iter().map(|&i| path(self, i)).collect::<Vec<_>>().join("\n"));
                 self.say(if ids.len() == 1 { "Pfad kopiert".into() } else { format!("{} Pfade kopiert", num(ids.len() as u64)) }, false);
             }
+            Act::Cut(mut ids) => {
+                let Some(d) = self.data.clone() else { return };
+                ids.retain(|&i| d.tree.exists(i) && movable(&d.tree, i));
+                let paths: Vec<String> = ids.iter().map(|&i| d.tree.label(i)).collect();
+                let what = match ids[..] {
+                    [] => return,
+                    [one] => d.tree.name(one).to_owned(),
+                    _ => format!("{} Einträge", num(ids.len() as u64)),
+                };
+                #[cfg(all(windows, not(test)))]
+                if !sys::cut(&paths) {
+                    return self.say("Die Zwischenablage ist gerade belegt", true);
+                }
+                self.cut = (d.path.clone(), paths);
+                self.say(format!("{what} ausgeschnitten, jetzt im Explorer am neuen Ort einfügen"), false);
+            }
             Act::Ask(mut a) => {
                 // was schon im Papierkorb liegt, kann nur noch ganz weg
                 a.forever |= self.data.as_ref().is_some_and(|d| a.ids.iter().any(|&i| d.tree.exists(i) && clean::note(&d.tree, i).is_some()));
@@ -1212,7 +1267,7 @@ impl App {
             let tip = d.filter(|_| !busy).map_or("So lange läuft der Scan schon".into(), |d| {
                 let t = &d.tree;
                 let all = t.dir(t.root).map_or((0, 0), |r| (r.files as u64, r.folders as u64));
-                format!("So lange hat der letzte Scan gedauert\n{}\n{} Dateien, {} Ordner\n{} nicht lesbar", t.method, num(all.0), num(all.1), num(t.errors))
+                format!("So lange hat der letzte Scan gedauert\n{}\n{}, {} Ordner\n{} nicht lesbar", t.method, files(all.0), num(all.1), num(t.errors))
             });
             resp.on_hover_text(tip);
 
@@ -1588,8 +1643,8 @@ impl App {
                 } else {
                     chip(ui, x + 24.0, y, self.color(d, id));
                 }
-                let name = if id == t.root { d.path.as_str().into() } else { self.title(t, id) };
                 let room = r.max.x - fixed - x - 40.0;
+                let name = if id == t.root { shorten(ui, &d.path, font(13.0), room).into() } else { self.title(t, id) };
                 let w0 = left(ui, x + 36.0, y, &name, font(13.0), text, room);
                 if t.elsewhere(id) {
                     left(ui, x + 46.0 + w0, y, "eigenes Laufwerk, Doppelklick misst es", font(12.0), mute, room - w0 - 10.0);
@@ -1668,7 +1723,8 @@ impl App {
                     chip(ui, r.min.x + 15.0, y1, self.color(d, id));
                 }
                 left(ui, r.min.x + 28.0, y1, &self.title(t, id), font(13.0), text, r.width() - 28.0 - 168.0);
-                left(ui, r.min.x + 28.0, y2, &t.label(t.nodes[id as usize].parent), font(11.0), mute, r.width() - 36.0);
+                let place = shorten(ui, &t.label(t.nodes[id as usize].parent), font(11.0), r.width() - 36.0);
+                left(ui, r.min.x + 28.0, y2, &place, font(11.0), mute, r.width() - 36.0);
                 right(ui, r.max.x - 8.0, y1, &bytes(t.weight(id)), font(13.0), text);
                 right(ui, r.max.x - 80.0, y1, sys::fmt_time(t.mtime(id)).get(..10).unwrap_or(""), font(12.0), mute);
                 if resp.clicked() {
@@ -1747,6 +1803,8 @@ impl App {
     // ---------- Karte ----------
 
     fn chart(&mut self, ui: &mut Ui, d: &Data, acts: &mut Vec<Act>) {
+        /// So breit darf ein Name im Weg höchstens sein.
+        const STEP: f32 = 260.0;
         let th = self.th;
         let t = &d.tree;
         let (all, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -1770,7 +1828,20 @@ impl App {
                 way.push(t.nodes[l as usize].parent);
             }
             way.reverse();
-            let cut = if way.len() > 5 { way.len() - 4 } else { 1 };
+            // Wird es eng, fallen die mittleren Ebenen weg: Anfang und Ende sagen am meisten
+            let room = end - ui.cursor().min.x - 24.0;
+            let base = shorten(ui, &d.path, font(13.0), if way.len() == 1 { room } else { room / 2.0 });
+            let name = |id: u32| if id == t.root { base.as_str().into() } else { self.title(t, id) };
+            let wide = |ui: &Ui, id: u32| fit(ui, &name(id), font(13.0), th.soft, STEP).size().x.ceil() + 22.0;
+            let mut free = room - wide(ui, t.root);
+            let mut cut = way.len();
+            while cut > 1 {
+                free -= wide(ui, way[cut - 1]);
+                if free < 0.0 && cut < way.len() {
+                    break;
+                }
+                cut -= 1;
+            }
             for (i, &id) in way.iter().enumerate() {
                 if i > 0 && i < cut {
                     if i == 1 {
@@ -1788,8 +1859,8 @@ impl App {
                     Sign::Right.paint(ui.painter(), r.center(), 8.0, th.mute);
                 }
                 let last = i + 1 == way.len();
-                let name = if id == t.root { d.path.as_str().into() } else { self.title(t, id) };
-                let g = fit(ui, &name, font(13.0), if last { th.text } else { th.soft }, (end - x - 24.0).min(180.0));
+                let name = name(id);
+                let g = fit(ui, &name, font(13.0), if last { th.text } else { th.soft }, (end - x - 24.0).min(if i == 0 { room } else { STEP }));
                 let (r, resp) = ui.allocate_exact_size(vec2(g.size().x.ceil() + 10.0, 20.0), if last { Sense::hover() } else { Sense::click() });
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, !last, &*name));
                 if resp.hovered() && !last {
@@ -1925,10 +1996,10 @@ impl App {
             let (w, done) = (&b.wish, b.job.done.load(Relaxed));
             let is = if w.ids.len() > 1 { "werden" } else { "wird" };
             let s = match (w.forever, w.dir) {
-                (false, _) if w.several() => format!("{} {is} in den Papierkorb gelegt: {} von {} Dateien", w.name, num(done), num(w.files)),
+                (false, _) if w.several() => format!("{} {is} in den Papierkorb gelegt: {} von {}", w.name, num(done), files(w.files)),
                 (false, _) => format!("{} {is} in den Papierkorb gelegt", w.name),
                 (true, false) => format!("{} {is} gelöscht", w.name),
-                (true, true) => format!("{} {is} gelöscht: {} von {} Dateien", w.name, num(done), num(w.files)),
+                (true, true) => format!("{} {is} gelöscht: {} von {}", w.name, num(done), files(w.files)),
             };
             if w.forever && w.dir || w.several() {
                 let place = Rect::from_min_max(pos2(end - 90.0, r.min.y), r.max);
@@ -1964,9 +2035,9 @@ impl App {
         }
         let ids = t.filter(|_| self.hover.is_none() && !self.more.is_empty()).map_or(vec![], |t| self.picked(t));
         if let Some(t) = t.filter(|_| ids.len() > 1) {
-            let files: u64 = ids.iter().map(|&i| t.dir(i).map_or(1, |x| x.files as u64)).sum();
+            let count: u64 = ids.iter().map(|&i| t.dir(i).map_or(1, |x| x.files as u64)).sum();
             let (x, y, w) = cell(ui, r.min.x, end);
-            left(ui, x, y, &format!("{} Einträge ausgewählt, zusammen {} in {} Dateien", num(ids.len() as u64), bytes(ids.iter().map(|&i| t.weight(i)).sum()), num(files)), font(13.0), th.text, w);
+            left(ui, x, y, &format!("{} Einträge ausgewählt, zusammen {} in {}", num(ids.len() as u64), bytes(ids.iter().map(|&i| t.weight(i)).sum()), files(count)), font(13.0), th.text, w);
             return;
         }
         let Some((t, id)) = t.and_then(|t| Some((t, self.hover.or(self.sel).filter(|&i| t.exists(i))?))) else {
@@ -1980,9 +2051,9 @@ impl App {
         if a.abs_diff(b) > b / 20 + (1 << 20) {
             size = format!("{} belegt, {} groß", bytes(a), bytes(b));
         }
-        let files = t.dir(id).map_or(String::new(), |x| format!("{} Dateien", num(x.files as u64)));
+        let count = t.dir(id).map_or(String::new(), |x| files(x.files as u64));
         let when = if t.mtime(id) > 0 { format!("geändert {}", sys::fmt_time(t.mtime(id))) } else { String::new() };
-        for (s, min) in [(when, 178.0), (files, 124.0), (size, 84.0)] {
+        for (s, min) in [(when, 178.0), (count, 124.0), (size, 84.0)] {
             let g = fit(ui, &s, font(13.0), th.soft, 260.0);
             let x0 = end - (g.size().x + 14.0).max(min);
             let (x, y, _) = cell(ui, x0, end);
@@ -1991,7 +2062,7 @@ impl App {
             end = x0.round() - 2.0;
         }
         let (x, y, w) = cell(ui, r.min.x, end);
-        let label = self.origin(t, id).map_or_else(|| t.label(id), |o| format!("Im Papierkorb: {}", o.0));
+        let label = self.origin(t, id).map_or_else(|| shorten(ui, &t.label(id), font(13.0), w), |o| format!("Im Papierkorb: {}", o.0));
         left(ui, x, y, &label, font(13.0), th.text, w);
     }
 
@@ -2068,7 +2139,7 @@ impl App {
             ui.add(egui::Label::new(egui::RichText::new(t.label(id)).font(strong(13.0))).wrap_mode(egui::TextWrapMode::Wrap));
             let mut s = bytes(t.alloc(id));
             if let Some(x) = t.dir(id) {
-                s += &format!(" in {} Dateien", num(x.files as u64));
+                s += &format!(" in {}", files(x.files as u64));
             }
             s += if forever { ". Das lässt sich nicht rückgängig machen." } else { ". Platz wird erst frei, wenn der Papierkorb geleert ist." };
             ui.label(egui::RichText::new(s).color(th.soft));
@@ -2250,10 +2321,10 @@ impl App {
                 _ => format!("{} von {} Einträgen {what}", num(w.ids.len() as u64 - kept), num(w.ids.len() as u64)),
             };
             if kept > 0 {
-                s += &format!(". Von {} hat sich die andere Kopie geändert, darum bleiben sie", if kept == 1 { "1 Datei".into() } else { format!("{} Dateien", num(kept)) });
+                s += &format!(". Von {} hat sich die andere Kopie geändert, darum bleiben sie", files(kept));
             }
             if left > 0 {
-                s += &format!(". {} Dateien sind in Benutzung oder gesperrt und bleiben", num(left));
+                s += &if left == 1 { ". 1 Datei ist in Benutzung oder gesperrt und bleibt".into() } else { format!(". {} sind in Benutzung oder gesperrt und bleiben", files(left)) };
             }
             return self.say(s, false);
         }
@@ -2367,6 +2438,9 @@ impl App {
                 acts.push(Act::Ask(Ask { ids, forever: shift, tidy: false }));
             }
         }
+        if cut && !shift && cfg!(windows) {
+            acts.push(Act::Cut(self.picked(t)));
+        }
         if ctx.input(|i| i.events.contains(&egui::Event::Copy)) {
             acts.push(Act::Copy(self.picked(t)));
         }
@@ -2390,6 +2464,7 @@ impl eframe::App for App {
     /// Läuft auch, wenn das Fenster nicht zu sehen ist.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
+        self.pasted(ctx);
         self.announce(ctx);
         #[cfg(windows)]
         self.rest(ctx);
@@ -2442,7 +2517,8 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
                     Sign::Warn.paint(ui.painter(), r.center(), 15.0, th.text);
-                    ui.label(format!("Scan vorzeitig beendet: {} Ordner sind noch nicht gelesen und fehlen in den Größen", num(missing)));
+                    let what = if missing == 1 { "1 Ordner ist noch nicht gelesen und fehlt".into() } else { format!("{} Ordner sind noch nicht gelesen und fehlen", num(missing)) };
+                    ui.label(format!("Scan vorzeitig beendet: {what} in den Größen"));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if (Button { icon: Sign::Rescan, text: "Ganz scannen", ..Default::default() }).show(ui, &th).clicked() {
                             acts.push(Act::Full(d.as_ref().unwrap().path.clone()));
@@ -2858,6 +2934,63 @@ mod tests {
         assert!(!look(&mut s, false).1, "nur einmal");
         long(&mut s, true); // wer zusieht, braucht kein Blinken
         assert!(!look(&mut s, true).1);
+    }
+
+    /// Ausschneiden, im Explorer einfügen, zurück zu wiz: Der neue Stand kommt von selbst.
+    #[cfg(windows)]
+    #[test]
+    fn ausschneiden() {
+        let mut s = Stage::new("schere");
+        let front = |s: &mut Stage, focused: bool| {
+            let mut raw = egui::RawInput::default();
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
+            s.ctx.run_ui(raw, |ui| s.app.pasted(ui.ctx())).textures_delta.clear();
+        };
+        front(&mut s, true);
+        s.step(vec![Event::Cut]);
+        assert!(s.app.cut.1.is_empty(), "nichts ausgewählt");
+        let klein = s.id("klein");
+        s.app.pick(Some(klein));
+        s.step(vec![Event::Cut]);
+        let from = s.dir.join("klein");
+        assert_eq!(s.app.cut.1, [from.display().to_string()]);
+        assert!(s.app.ask.is_none() && from.exists());
+        // noch nicht eingefügt
+        front(&mut s, false);
+        front(&mut s, true);
+        assert!(s.app.run.is_none());
+        front(&mut s, false);
+        std::fs::remove_dir_all(&from).unwrap();
+        assert!(s.app.run.is_none());
+        front(&mut s, true);
+        assert!(s.app.run.is_some() && s.app.cut.1.is_empty());
+        s.settle();
+        assert!(!s.app.data.as_ref().unwrap().tree.exists(klein));
+        // Umschalt+Entf kommt als dasselbe Ereignis an und bleibt eine Rückfrage
+        let gross = s.id("gross");
+        s.app.pick(Some(gross));
+        s.step(vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::Cut]);
+        assert!(s.app.ask.as_ref().is_some_and(|a| a.forever) && s.app.cut.1.is_empty());
+    }
+
+    #[test]
+    fn lange_pfade() {
+        let ctx = egui::Context::default();
+        theme::fonts(&ctx);
+        ctx.run_ui(Default::default(), |ui| {
+            let wide = |s: &str| fit(ui, s, font(13.0), Color32::WHITE, 9999.0).size().x;
+            let cut = |s: &str, like: &str| shorten(ui, s, font(13.0), wide(like) + 1.0);
+            assert_eq!(cut(r"C:\Users\ich\Videos\alt", r"C:\Users\ich\Videos\alt"), r"C:\Users\ich\Videos\alt");
+            assert_eq!(cut(r"C:\Users\ich\Videos\alt", r"C:\…\Videos\alt"), r"C:\…\Videos\alt");
+            assert_eq!(cut(r"C:\Users\ich\Videos\alt", "C"), r"C:\…\alt");
+            assert_eq!(cut("/home/ich/Videos/alt", "/…/Videos/alt"), "/…/Videos/alt");
+            assert_eq!(cut(r"\\nas\daten\Videos\alt", r"…\Videos\alt"), r"…\Videos\alt");
+            for s in ["", "C:", r"C:\", "/", "nas:/", r"\\nas"] {
+                assert_eq!(cut(s, ""), s);
+            }
+        })
+        .textures_delta
+        .clear();
     }
 
     #[test]

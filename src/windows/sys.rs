@@ -25,6 +25,10 @@ extern "system" {
     fn CloseHandle(h: isize) -> i32;
     fn GetFileInformationByHandleEx(h: isize, class: u32, out: *mut c_void, len: u32) -> i32;
     fn GetLastError() -> u32;
+    fn GlobalAlloc(flags: u32, len: usize) -> isize;
+    fn GlobalLock(h: isize) -> *mut c_void;
+    fn GlobalUnlock(h: isize) -> i32;
+    fn GlobalFree(h: isize) -> isize;
     fn GetLogicalDriveStringsW(len: u32, out: *mut u16) -> u32;
     fn GetDiskFreeSpaceExW(root: *const u16, mine: *mut u64, total: *mut u64, free: *mut u64) -> i32;
     fn GetVolumeInformationW(root: *const u16, name: *mut u16, nlen: u32, serial: *mut u32, maxc: *mut u32, flags: *mut u32, fs: *mut u16, fslen: u32) -> i32;
@@ -81,6 +85,56 @@ pub fn ioctl(h: isize, code: u32, input: &[u64], out: &mut [u64]) -> std::io::Re
     let mut got = 0;
     let ok = unsafe { DeviceIoControl(h, code, input.as_ptr().cast(), size_of_val(input) as u32, out.as_mut_ptr().cast(), size_of_val(out) as u32, &mut got, null_mut()) };
     if ok != 0 { Ok(got as usize) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn OpenClipboard(window: isize) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(kind: u32, data: isize) -> isize;
+    fn CloseClipboard() -> i32;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
+}
+
+/// So liegen Dateien in der Zwischenablage (DROPFILES): ein Kopf, dann alle Pfade, am Ende eine Null mehr.
+fn drop_list(paths: &[String]) -> Vec<u8> {
+    let head = [20u32, 0, 0, 0, 1]; // Pfade ab Byte 20, in UTF-16
+    head.iter().flat_map(|x| x.to_le_bytes()).chain(paths.iter().flat_map(|p| wide(p)).chain([0]).flat_map(u16::to_le_bytes)).collect()
+}
+
+/// Ausschneiden wie im Explorer: Dort eingefügt, verschiebt Windows die Dateien. Hier passiert ihnen noch nichts.
+pub fn cut(paths: &[String]) -> bool {
+    const FILES: u32 = 15;
+    const MOVE: u32 = 2;
+    let put = |kind: u32, bytes: &[u8]| unsafe {
+        let h = GlobalAlloc(2, bytes.len());
+        let to = if h == 0 { null_mut() } else { GlobalLock(h) };
+        if to.is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), to.cast(), bytes.len());
+        GlobalUnlock(h);
+        // ab hier gehört der Speicher Windows, außer es klappt nicht
+        let ok = SetClipboardData(kind, h) != 0;
+        if !ok {
+            GlobalFree(h);
+        }
+        ok
+    };
+    // ein anderes Programm hält sie manchmal kurz fest
+    let open = (0..20).any(|i| {
+        std::thread::sleep(std::time::Duration::from_millis(if i > 0 { 10 } else { 0 }));
+        unsafe { OpenClipboard(0) != 0 }
+    });
+    if !open {
+        return false;
+    }
+    unsafe { EmptyClipboard() };
+    let how = unsafe { RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr()) };
+    // zuerst, dass verschoben wird: Fehlt das, würde der Explorer nur kopieren
+    let ok = put(how, &MOVE.to_le_bytes()) && put(FILES, &drop_list(paths));
+    unsafe { CloseClipboard() };
+    ok
 }
 
 /// Das Bild des Papierkorbs an seinen Inhalt anpassen.
@@ -511,6 +565,14 @@ mod tests {
         want.sort();
         assert!(ours.len() > 1000 && ours == want);
         assert!(!list_dir(r"C:\gibt es nicht", false, |_| ()));
+    }
+
+    #[test]
+    fn ausgeschnitten() {
+        let b = drop_list(&["C:\\Käse".into(), "D:\\b".into()]);
+        assert_eq!(b[..20], [20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        let text: Vec<u16> = b[20..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(String::from_utf16(&text).unwrap(), "C:\\Käse\0D:\\b\0\0");
     }
 
     #[test]
