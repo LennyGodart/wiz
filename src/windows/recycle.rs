@@ -28,9 +28,11 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     fn SHCreateItemFromParsingName(path: *const u16, bind: Any, kind: *const Guid, out: *mut Any) -> i32;
+    fn SHQueryRecycleBinW(root: *const u16, out: *mut Fill) -> i32;
 }
 #[link(name = "kernel32")]
 extern "system" {
+    fn GetDriveTypeW(root: *const u16) -> u32;
     fn GetVolumePathNameW(path: *const u16, out: *mut u16, len: u32) -> i32;
     fn GetVolumeNameForVolumeMountPointW(root: *const u16, out: *mut u16, len: u32) -> i32;
 }
@@ -112,13 +114,41 @@ unsafe extern "system" fn after(this: Any, _: u32, _: Any, code: i32, new: Any) 
     0
 }
 
+/// SHQUERYRBINFO
+#[repr(C)]
+struct Fill {
+    len: u32,
+    size: i64,
+    count: i64,
+}
+
+/// Das Laufwerk, zu dem dieser Pfad gehört, oder die Freigabe.
+fn root(path: &str) -> Option<[u16; 300]> {
+    let mut root = [0u16; 300];
+    (unsafe { GetVolumePathNameW(wide(path).as_ptr(), root.as_mut_ptr(), 300) } != 0).then_some(root)
+}
+
+/// Was der Papierkorb für diesen Ort höchstens fasst und was schon darin liegt, in Bytes. Im Netz gibt es
+/// keinen, dort fasst er 0. Braucht bei vollem Papierkorb spürbar Zeit.
+pub fn bin_room(path: &str) -> Option<(u64, u64)> {
+    const REMOTE: u32 = 4;
+    let at = root(path)?;
+    if unsafe { GetDriveTypeW(at.as_ptr()) } == REMOTE {
+        return Some((0, 0));
+    }
+    let most = limit(path)? << 20;
+    let mut fill = Fill { len: size_of::<Fill>() as u32, size: 0, count: 0 };
+    (unsafe { SHQueryRecycleBinW(at.as_ptr(), &mut fill) } >= 0).then_some((most, fill.size.max(0) as u64))
+}
+
 /// So viele MB fasst der Papierkorb für diesen Ort höchstens, wie in seinen Eigenschaften eingestellt.
 fn limit(path: &str) -> Option<u64> {
     const USER: isize = 0x8000_0001_u32 as i32 as isize;
     const NUMBER: u32 = 0x10;
-    let (mut root, mut volume, mut mb, mut len) = ([0u16; 300], [0u16; 64], 0u32, 4u32);
+    let (mut volume, mut mb, mut len) = ([0u16; 64], 0u32, 4u32);
+    let root = root(path)?;
     unsafe {
-        if GetVolumePathNameW(wide(path).as_ptr(), root.as_mut_ptr(), 300) == 0 || GetVolumeNameForVolumeMountPointW(root.as_ptr(), volume.as_mut_ptr(), 64) == 0 {
+        if GetVolumeNameForVolumeMountPointW(root.as_ptr(), volume.as_mut_ptr(), 64) == 0 {
             return None;
         }
         let volume = String::from_utf16_lossy(&volume);

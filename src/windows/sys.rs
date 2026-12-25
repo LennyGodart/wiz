@@ -1,7 +1,7 @@
 //! Alles, was wiz unter Windows vom System braucht. Die paar Aufrufe sind von Hand beschrieben,
 //! das spart ein großes Zusatzpaket.
 mod recycle;
-pub use recycle::recycle;
+pub use recycle::{bin_room, recycle};
 
 use crate::disk::Overlapped;
 use crate::ntfs::{u32le, u64le, unix};

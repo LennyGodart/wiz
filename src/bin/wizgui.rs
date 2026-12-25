@@ -493,6 +493,8 @@ struct App {
     origins: std::cell::RefCell<HashMap<u32, Option<(String, u32)>>>,
     bin: Option<Deleting>,
     stuck: Option<Stuck>,
+    /// zur offenen Rückfrage: was der Papierkorb dort fasst und was schon darin liegt, sobald bekannt
+    room: Arc<OnceLock<(u64, u64)>>,
     /// Ordner des Plugins, das in Shellport noch fehlt
     plugin: Option<String>,
     /// Meldung unten, ob es ein Fehler ist, seit wann, und ob „Rückgängig“ danebensteht
@@ -745,6 +747,7 @@ impl App {
             origins: Default::default(),
             bin: None,
             stuck: None,
+            room: Default::default(),
             plugin: None,
             note: None,
             gone: Vec::new(),
@@ -1281,6 +1284,17 @@ impl App {
             Act::Ask(mut a) => {
                 // was schon im Papierkorb liegt, kann nur noch ganz weg
                 a.forever |= self.data.as_ref().is_some_and(|d| a.ids.iter().any(|&i| d.tree.exists(i) && clean::note(&d.tree, i).is_some()));
+                self.room = Default::default();
+                #[cfg(all(windows, not(test)))]
+                if let Some(d) = self.data.as_ref().filter(|d| !a.forever && a.ids.first().is_some_and(|&i| d.tree.exists(i))) {
+                    let (path, room, c) = (d.tree.label(a.ids[0]), self.room.clone(), ctx.clone());
+                    std::thread::spawn(move || {
+                        if let Some(x) = sys::bin_room(&path) {
+                            let _ = room.set(x);
+                            c.request_repaint();
+                        }
+                    });
+                }
                 (self.ask, self.stuck) = (Some(a), None);
             }
             Act::Delete(Ask { mut ids, forever, tidy }) => {
@@ -2453,6 +2467,16 @@ impl App {
     }
 
     /// Rückfrage vor dem Löschen.
+    /// Geht so viel in den Papierkorb, und was sollte man vorher wissen?
+    fn bin_says(&self, size: u64) -> (bool, Option<String>) {
+        match self.room.get() {
+            Some((0, _)) => (false, Some("An diesem Ort gibt es keinen Papierkorb, es geht nur endgültig.".into())),
+            Some(&(most, _)) if size >= most => (false, Some(format!("Der Papierkorb fasst hier höchstens {}, es geht nur endgültig.", bytes(most)))),
+            Some(&(most, used)) if used + size > most => (true, Some(format!("Im Papierkorb liegen schon {}, er fasst höchstens {}. Windows wirft dafür das Älteste darin endgültig weg.", bytes(used), bytes(most)))),
+            _ => (true, None),
+        }
+    }
+
     fn confirm(&mut self, ctx: &egui::Context, d: &Data, acts: &mut Vec<Act>) {
         let t = &d.tree;
         let Some(ask) = self.ask.clone().filter(|a| a.ids.iter().any(|&i| t.exists(i))) else { return };
@@ -2461,16 +2485,28 @@ impl App {
             return self.confirm_all(ctx, t, ask, acts);
         }
         let (id, forever) = (ask.ids[0], ask.forever);
+        let (fits, warn) = if forever { (false, None) } else { self.bin_says(t.alloc(id).max(t.size(id))) };
         let what = if t.is_dir(id) { "Ordner" } else { "Datei" };
-        let title = if forever { format!("{what} endgültig löschen") } else { format!("{what} in den Papierkorb legen") };
+        let title = match (forever, fits) {
+            (true, _) => format!("{what} endgültig löschen"),
+            (_, true) => format!("{what} in den Papierkorb legen"),
+            _ => format!("{what} löschen"),
+        };
         let body = |ui: &mut Ui| {
             ui.add(egui::Label::new(egui::RichText::new(t.label(id)).font(strong(13.0))).wrap_mode(egui::TextWrapMode::Wrap));
             let mut s = bytes(t.alloc(id));
             if let Some(x) = t.dir(id) {
                 s += &format!(" in {}", files(x.files as u64));
             }
-            s += if forever { ". Das lässt sich nicht rückgängig machen." } else { ". Platz wird erst frei, wenn der Papierkorb geleert ist." };
+            s += match (forever, fits) {
+                (true, _) => ". Das lässt sich nicht rückgängig machen.",
+                (_, true) => ". Platz wird erst frei, wenn der Papierkorb geleert ist.",
+                _ => ".",
+            };
             ui.label(egui::RichText::new(s).color(th.soft));
+            if let Some(warn) = &warn {
+                ui.label(egui::RichText::new(warn).color(th.danger));
+            }
             if t.partly(id) {
                 ui.label(egui::RichText::new(MORE).color(th.danger));
             }
@@ -2482,7 +2518,7 @@ impl App {
                 }
                 return;
             }
-            if (Button { icon: Sign::Trash, text: "In den Papierkorb", ..Default::default() }).show(ui, &th).clicked() {
+            if fits && (Button { icon: Sign::Trash, text: "In den Papierkorb", ..Default::default() }).show(ui, &th).clicked() {
                 acts.push(Act::Delete(ask.clone()));
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -2502,6 +2538,7 @@ impl App {
         let ids: Vec<u32> = ask.ids.iter().copied().filter(|&i| t.exists(i)).collect();
         // Geleerte Zwischenspeicher im Papierkorb brächten keinen Platz
         let bin = !ids.iter().any(|&i| ask.tidy && self.tidy.inside(i) || clean::note(t, i).is_some());
+        let (fits, warn) = if bin { self.bin_says(ids.iter().map(|&i| t.alloc(i).max(t.size(i))).sum()) } else { (false, None) };
         let twins = ask.tidy && self.tidy.any_twin(&ids);
         let title = if ids.len() == 1 { "1 Eintrag löschen".to_owned() } else { format!("{} Einträge löschen", num(ids.len() as u64)) };
         let body = |ui: &mut Ui| {
@@ -2521,6 +2558,9 @@ impl App {
             }
             s += " Was gerade benutzt wird, bleibt liegen.";
             ui.label(egui::RichText::new(s).color(th.soft));
+            if let Some(warn) = &warn {
+                ui.label(egui::RichText::new(warn).color(th.danger));
+            }
             if ids.iter().any(|&i| t.partly(i)) {
                 ui.label(egui::RichText::new(MORE).color(th.danger));
             }
@@ -2529,7 +2569,7 @@ impl App {
             if (Button { text: "Endgültig löschen", fill: Some(FINAL), ..Default::default() }).show(ui, &th).clicked() {
                 acts.push(Act::Delete(Ask { forever: true, ..ask.clone() }));
             }
-            if bin && (Button { icon: Sign::Trash, text: "In den Papierkorb", ..Default::default() }).show(ui, &th).clicked() {
+            if fits && (Button { icon: Sign::Trash, text: "In den Papierkorb", ..Default::default() }).show(ui, &th).clicked() {
                 acts.push(Act::Delete(Ask { forever: false, ..ask.clone() }));
             }
         });
@@ -4358,6 +4398,22 @@ mod tests {
         assert!(s.dir.join("gross").exists(), "noch ist nichts gelöscht");
         s.key(K::Escape);
         assert!(s.app.ask.is_none());
+        // schon vorher bekannt: im Netz, zu groß, und wenn dafür Altes hinausfliegt
+        let size = { let t = &s.app.data.as_ref().unwrap().tree; t.alloc(id).max(t.size(id)) };
+        for ids in [vec![id], vec![id, s.id("klein")]] {
+            for (room, want, button) in [(None, "", true), (Some((0, 0)), "gibt es keinen Papierkorb", false), (Some((size, 0)), "fasst hier höchstens", false), (Some((size * 3, size * 2 + 1)), "das Älteste", true), (Some((size * 9, size)), "", true)] {
+                s.app.act(&s.ctx.clone(), Act::Ask(Ask { ids: ids.clone(), forever: false, tidy: false }));
+                if let Some(x) = room {
+                    s.app.room.set(x).unwrap();
+                }
+                s.step(vec![]);
+                let said = texts(&s.step(vec![]));
+                assert!(said.contains(want) && said.contains("Endgültig löschen"), "{room:?}: {said}");
+                assert_eq!(said.contains("\nIn den Papierkorb\n"), button, "{room:?}: {said}");
+                assert_eq!(said.contains("endgültig weg.") || said.contains("nur endgültig"), !want.is_empty(), "{room:?}: {said}");
+                s.key(K::Escape);
+            }
+        }
         let w = wish(&s, vec![target.clone(), target]);
         s.app.removed(w, no(), 1);
         assert!(s.app.note.as_ref().is_some_and(|n| n.0.contains("1 Eintrag bleibt: geht nicht in den Papierkorb")), "{:?}", s.app.note.as_ref().map(|n| &n.0));

@@ -329,6 +329,8 @@ mod tests {
             let t = to_bin(&format!(r"{far}\{p}"), 7).unwrap_err();
             assert!(t.no_bin() && !t.stopped, "{t:?}");
         }
+        assert_eq!(sys::bin_room(&far).filter(|_| Path::new(&far).is_dir()).unwrap_or_default(), (0, 0));
+        assert!(sys::bin_room(&local).is_none_or(|(most, _)| most > 0));
         let big = sys::recycle(&format!(r"{local}\a.txt"), u64::MAX);
         assert!(big.is_err_and(|e| e.starts_with(NO_BIN) && e.contains("GB")));
         assert_eq!(["a.txt", "ordner/b.txt"].map(|p| fs::read_to_string(d.join(p)).unwrap()), ["wichtig", "auch"]);
