@@ -322,6 +322,7 @@ pub enum Packed {
     Same,
     Busy,
     Full,
+    Never,
 }
 pub fn pack(_: &str, _: bool) -> Packed {
     Packed::Same

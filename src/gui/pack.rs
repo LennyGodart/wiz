@@ -116,8 +116,10 @@ impl Packer {
         }
         if r.full {
             s += ". Das Laufwerk ist voll";
+        } else if r.never {
+            s += ". Windows kann das auf diesem Laufwerk nicht";
         }
-        Some((s, r.full))
+        Some((s, r.full || r.never))
     }
 
     pub fn show(&mut self, ctx: &egui::Context, th: &Theme) {
@@ -181,7 +183,7 @@ mod tests {
             prog.stop.store(stop, Relaxed);
             prog.done.store(done, Relaxed);
             prog.total.store(10, Relaxed);
-            tx.send(Ok(Report { room: 1 << 30, files, busy: 0, full: false })).unwrap();
+            tx.send(Ok(Report { room: 1 << 30, files, busy: 0, full: false, never: files == 0 && !stop })).unwrap();
             Packer { ask: None, work: Some(Work { name: "Spiel".into(), back, prog, rx }) }.poll().unwrap().0
         };
         assert_eq!(told(false, 10, false, 5), "Spiel gepackt, das spart 1,00 GB");
@@ -189,5 +191,6 @@ mod tests {
         assert_eq!(told(true, 4, false, 5), "Spiel: Packen abgebrochen, das spart bisher 1,00 GB");
         assert_eq!(told(true, 4, true, 5), "Spiel: Auspacken abgebrochen, belegt bisher 1,00 GB mehr");
         assert_eq!(told(true, 4, false, 0), "Spiel: Packen abgebrochen");
+        assert_eq!(told(false, 10, false, 0), "Spiel: nichts gepackt. Windows kann das auf diesem Laufwerk nicht");
     }
 }

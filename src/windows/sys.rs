@@ -576,6 +576,8 @@ pub enum Packed {
     Busy,
     /// kein Platz mehr auf dem Laufwerk
     Full,
+    /// das kann Windows auf diesem Laufwerk nicht
+    Never,
 }
 
 /// Liegt die Datei so da, wie `pack` sie ablegt? Kleiner als ihre Größe sind auch Dateien mit Lücken und solche
@@ -599,6 +601,7 @@ pub fn pack(path: &str, back: bool) -> Packed {
         Ok(_) => Packed::Done(if back { file_size(path).map_or(0, |x| x.1) } else { packed_size(path) }),
         Err(Some(342 | 344)) => Packed::Same, // OBJECT_NOT_EXTERNALLY_BACKED, COMPRESSION_NOT_BENEFICIAL
         Err(Some(112)) => Packed::Full,
+        Err(Some(1 | 50)) => Packed::Never, // INVALID_FUNCTION, NOT_SUPPORTED: hier kennt niemand den Auftrag
         Err(_) => Packed::Busy,
     }
 }

@@ -1733,7 +1733,9 @@ impl App {
             // auch neben der Liste kann es eng werden, wenn jemand alles größer stellt
             let short = tight && !listed || ui.available_width() < 700.0;
             let (label, wide, rest) = if short { ("", 0.0, 490.0) } else { (if busy { "Stoppen" } else if fresh { "Scannen" } else { "Neu scannen" }, 122.0, 584.0) };
-            let width = (ui.available_width() - rest).clamp(72.0, 380.0);
+            // In der Schrift von Windows sind „Belegt“ und „Dateigröße“ zusammen 99 breit, unter Linux oft breiter
+            let words: f32 = ["Belegt", "Dateigröße"].map(|w| fit(ui, w, font(13.0), th.text, 200.0).size().x).iter().sum();
+            let width = (ui.available_width() - rest - (words - 99.0).max(0.0)).clamp(56.0, 380.0);
             let r = field(ui, &mut self.input, egui::Id::unique("ziel"), TARGET.0, width, 7, 7).on_hover_text(TARGET.1);
             if r.lost_focus() && ui.input(|i| i.key_pressed(K::Enter)) {
                 acts.push(Act::Scan(self.input.clone()));
@@ -3864,8 +3866,8 @@ mod tests {
         s.key(K::F5);
         s.settle();
         s.id("dazu.txt");
-        let how = &s.app.data.as_ref().unwrap().tree.method;
-        assert!(cfg!(not(windows)) || how.starts_with("Änderungen"), "{how}");
+        let t = &s.app.data.as_ref().unwrap().tree;
+        assert!(t.trail.is_none() || t.method.starts_with("Änderungen"), "{}", t.method);
         held.join().unwrap();
         let (held, gone) = (hold(&s), s.id("dazu.txt"));
         s.app.forget(gone);
@@ -3989,6 +3991,9 @@ mod tests {
     #[test]
     fn von_selbst_aktuell() {
         let mut s = Stage::set("zurueck", |d| std::fs::write(d.join("gross/weg.zip"), vec![1u8; 3 << 20]).unwrap());
+        if s.app.data.as_ref().unwrap().tree.trail.is_none() {
+            return; // Laufwerk ohne Änderungsjournal: Da geht es nur mit F5
+        }
         let look = |s: &mut Stage, focused: bool| {
             let mut raw = egui::RawInput { time: Some(s.time), ..Default::default() };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
@@ -4190,7 +4195,7 @@ mod tests {
         }
         let area = s.ctx.memory(|m| m.area_rect(egui::Id::unique("hilfe"))).unwrap();
         let cut: Vec<&str> = texts.iter().filter(|t| t.galley.elided && area.contains(t.pos)).map(|t| t.galley.text()).collect();
-        assert!(cut.is_empty() && area.width() < 960.0 && area.height() < 600.0, "{cut:?} {area:?}");
+        assert!(cut.is_empty() && area.width() < 1100.0 && area.height() < 600.0, "{cut:?} {area:?}");
         // Ein Update-Fenster, das noch wartet, sperrt die Tasten nicht
         updates::offer(&mut s.app.updates, wiz::update::Release { version: "9.9.9".into(), notes: String::new(), msi: None, sig: None });
         s.key(K::F1);
@@ -4268,7 +4273,8 @@ mod tests {
         front(&mut s, true);
         assert!(s.app.run.is_some() && s.app.cut.1.is_empty());
         s.settle();
-        assert!(!s.app.data.as_ref().unwrap().tree.exists(klein));
+        let t = &s.app.data.as_ref().unwrap().tree;
+        assert!(t.kids(t.root).iter().all(|&i| t.name(i) != "klein"));
         // Umschalt+Entf kommt als dasselbe Ereignis an und bleibt eine Rückfrage
         let gross = s.id("gross");
         s.app.pick(Some(gross));
@@ -4424,7 +4430,10 @@ mod tests {
         s.app.act(&ctx, Act::Delete(Ask { ids, forever: true, tidy: false }));
         finish_delete(&mut s);
         let t = &s.app.data.as_ref().unwrap().tree;
-        assert_eq!((t.exists(a), t.exists(b), t.exists(c), s.app.more.len()), (false, false, true, 0));
+        // die Nummern können danach andere sein, wenn alles neu gelesen wurde
+        let left: Vec<&str> = t.kids(t.root).iter().map(|&i| t.name(i)).collect();
+        assert_eq!((left, s.app.more.len()), (vec!["drei.txt"], 0));
+        assert_eq!(["gross", "klein", "drei.txt"].map(|n| s.dir.join(n).exists()), [false, false, true]);
     }
 
     /// Auch wenn alles neu gelesen wird und neue Nummern bekommt: Ausschnitt, Auswahl und offene
@@ -4585,7 +4594,8 @@ mod tests {
         names.sort();
         let left: Vec<String> = (10..15).map(|i| format!("alt{i}.txt")).collect();
         assert_eq!(names, left);
-        assert!(!cfg!(windows) || t.follows);
+        // wo Windows ein Änderungsjournal führt, muss es auch darüber gegangen sein
+        assert!(t.trail.is_none() || t.follows);
         // zugeklappt oder in einem anderen Reiter ist nichts mehr heimlich ausgewählt
         let (dir, one, two) = (s.id("gross"), s.id("film.mp4"), s.id("ton.mp3"));
         s.app.pick(Some(one));

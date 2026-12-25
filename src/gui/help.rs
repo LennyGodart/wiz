@@ -37,7 +37,6 @@ const MOUSE: &[(&str, &str)] = &[
 ];
 
 const LINE: f32 = 21.0;
-const WIDE: [f32; 2] = [470.0, 400.0];
 
 fn list(ui: &mut Ui, th: &Theme, title: &str, first: f32, rows: impl Iterator<Item = (&'static str, &'static str)>) {
     let w = ui.available_width();
@@ -57,16 +56,24 @@ pub fn show(ctx: &egui::Context, th: &Theme) -> bool {
     let frame = egui::Frame::new().fill(th.panel).stroke(Stroke::new(1.0, th.edge));
     // Reicht der Platz nicht, kommt alles untereinander, und was nicht hineinpasst, lässt sich rollen.
     let room = ctx.content_rect().size();
-    let beside = room.x > WIDE[0] + WIDE[1] + 48.0;
-    let all = if beside { WIDE[0] + WIDE[1] + 32.0 } else { WIDE[0] + 48.0 };
+    // Unter Linux ist die Schrift eine andere und oft breiter: Jede Spalte bekommt, was ihr längster Text braucht
+    let rest: Vec<_> = MOUSE.iter().copied().chain(crate::EXAMPLES.iter().map(|x| (x.2, x.1))).collect();
+    let need = |rows: &[(&str, &str)], keys: f32, what: f32| {
+        let wide = |s: &str| ctx.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font(13.0), th.text).size().x);
+        rows.iter().fold([keys, what], |w, r| [w[0].max(wide(r.0) + 12.0), w[1].max(wide(r.1) + 4.0)])
+    };
+    let ([k1, w1], [k2, w2]) = (need(KEYS, 200.0, 270.0), need(&rest, 180.0, 220.0));
+    let beside = room.x > k1 + w1 + k2 + w2 + 48.0;
+    let one = k1.max(k2);
+    let all = if beside { k1 + w1 + k2 + w2 + 32.0 } else { (one + w1.max(w2) + 48.0).min((room.x - 16.0).max(0.0)) };
     let m = egui::Modal::new(egui::Id::unique("hilfe")).frame(frame).show(ctx, |ui| {
         ui.set_width(all);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let (bar, _) = ui.allocate_exact_size(vec2(all, 28.0), Sense::hover());
         title_bar(ui, th, bar, concat!("Hilfe zu wiz ", env!("CARGO_PKG_VERSION")));
         egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 16, top: 10, bottom: 16 }).show(ui, |ui| {
-            let keys = |ui: &mut Ui| list(ui, th, "Tasten", 200.0, KEYS.iter().copied());
-            let rest = |ui: &mut Ui, first| {
+            let keys = |ui: &mut Ui| list(ui, th, "Tasten", if beside { k1 } else { one }, KEYS.iter().copied());
+            let more = |ui: &mut Ui, first| {
                 list(ui, th, "Maus", first, MOUSE.iter().copied());
                 ui.add_space(8.0);
                 list(ui, th, "Suche", first, crate::EXAMPLES.iter().map(|x| (x.2, x.1)));
@@ -74,13 +81,13 @@ pub fn show(ctx: &egui::Context, th: &Theme) -> bool {
             egui::ScrollArea::vertical().max_height((room.y - 116.0).max(60.0)).show(ui, |ui| {
                 if beside {
                     ui.horizontal_top(|ui| {
-                        ui.allocate_ui_with_layout(vec2(WIDE[0], 0.0), Layout::top_down(Align::Min), keys);
-                        ui.allocate_ui_with_layout(vec2(WIDE[1], 0.0), Layout::top_down(Align::Min), |ui| rest(ui, 180.0));
+                        ui.allocate_ui_with_layout(vec2(k1 + w1, 0.0), Layout::top_down(Align::Min), keys);
+                        ui.allocate_ui_with_layout(vec2(k2 + w2, 0.0), Layout::top_down(Align::Min), |ui| more(ui, k2));
                     });
                 } else {
                     keys(ui);
                     ui.add_space(8.0);
-                    rest(ui, 200.0);
+                    more(ui, one);
                 }
             });
             ui.add_space(14.0);

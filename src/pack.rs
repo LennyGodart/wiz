@@ -46,6 +46,8 @@ pub struct Report {
     pub busy: u64,
     /// das Laufwerk war voll
     pub full: bool,
+    /// das Laufwerk kann es gar nicht
+    pub never: bool,
 }
 
 /// Geht es hier? Nur auf einem eigenen NTFS-Laufwerk, nie mit dem ganzen Laufwerk oder mit Windows selbst.
@@ -160,13 +162,13 @@ fn worth(i: &Item) -> bool {
 /// Packen, mit `back` wieder normal speichern. `prog` zählt Bytes.
 pub fn run(items: &[Item], back: bool, prog: &Progress) -> Result<Report, String> {
     prog.total.store(items.iter().map(|i| i.size).sum::<u64>().max(1), Relaxed);
-    let (room, files, busy, full) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let [room, files, busy, full, never] = [const { AtomicU64::new(0) }; 5];
     // dieselbe Datei unter einem zweiten Namen nicht noch einmal
     let seen = Mutex::new(HashSet::new());
     let again = |path: &str| sys::file_id(path).is_some_and(|id| !seen.lock().unwrap().insert(id));
     pool(items)?.install(|| {
         items.par_iter().with_max_len(1).for_each(|i| {
-            if prog.go_on().is_err() || full.load(Relaxed) > 0 {
+            if prog.go_on().is_err() || full.load(Relaxed) + never.load(Relaxed) > 0 {
                 return;
             }
             if here(&i.path) && (back || worth(i)) && !again(&i.path) {
@@ -177,13 +179,14 @@ pub fn run(items: &[Item], back: bool, prog: &Progress) -> Result<Report, String
                     }
                     sys::Packed::Same => {}
                     sys::Packed::Full => _ = full.fetch_add(1, Relaxed),
+                    sys::Packed::Never => _ = never.fetch_add(1, Relaxed),
                     sys::Packed::Busy => _ = busy.fetch_add(1, Relaxed),
                 }
             }
             prog.done.fetch_add(i.size, Relaxed);
         })
     });
-    Ok(Report { room: room.into_inner(), files: files.into_inner(), busy: busy.into_inner(), full: full.into_inner() > 0 })
+    Ok(Report { room: room.into_inner(), files: files.into_inner(), busy: busy.into_inner(), full: full.into_inner() > 0, never: never.into_inner() > 0 })
 }
 
 #[cfg(all(test, windows))]

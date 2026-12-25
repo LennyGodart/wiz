@@ -1164,6 +1164,9 @@ mod tests {
             s.step(vec![]);
         }
         s.settle();
+        if s.app.note.as_ref().is_some_and(|n| n.0.contains("auf diesem Laufwerk nicht")) {
+            return; // auf manchen Laufwerken kann es auch Windows nicht
+        }
         assert_eq!(list(&mut s), want(false), "schon gepackt");
     }
 
@@ -1278,6 +1281,9 @@ mod tests {
             }
         });
         search(&mut s);
+        if s.app.data.as_ref().unwrap().tree.trail.is_none() {
+            return; // ohne Änderungsjournal liest F5 alles neu, und die Suche fängt von vorn an
+        }
         // erst nach der Suche: Jetzt lassen sich die Ordner node_modules mitsamt Kopien als Ganzes ankreuzen
         for p in ["a/package.json", "a/package-lock.json", "c/package.json", "c/package-lock.json"] {
             std::fs::write(s.dir.join(p), "{}").unwrap();
