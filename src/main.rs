@@ -97,7 +97,7 @@ fn twins(path: &str, most: usize) -> Result<String, String> {
     let prog = Progress::default();
     let found = search.run(&prog)?;
     wiz::prof(&format!("Doppelte: {} verglichen", human(prog.total.load(std::sync::atomic::Ordering::Relaxed))), start.elapsed());
-    if found.sets.is_empty() && found.zips.is_empty() {
+    if found.sets.is_empty() && found.archives.is_empty() {
         out += "Keine doppelten Dateien ab 1 MB\n";
         if found.skipped > 0 {
             let _ = writeln!(out, "{} Dateien waren nicht lesbar", found.skipped);

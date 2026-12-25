@@ -344,14 +344,14 @@ enum Proof {
     /// Doppelte Datei: Größe und Änderung, dazu Pfad und Änderung der anderen, die bleibt
     Twin(u64, u32, String, u32),
     /// Der Inhalt liegt ausgepackt daneben
-    Zip(twins::zip::Zip),
+    Archive(twins::archive::Archive),
 }
 
 impl Proof {
     fn holds(&self, path: &str) -> bool {
         match self {
             Proof::Twin(size, mine, keep, theirs) => twins::both((path, *mine), (keep, *theirs), *size),
-            Proof::Zip(z) => z.still(path),
+            Proof::Archive(z) => z.still(path),
         }
     }
 }
@@ -396,14 +396,14 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
     let last = |x: &Target| x.proof.as_ref().is_some_and(|p| !p.holds(&x.path));
     // Einzelne Dateien kommen gemeinsam in den Papierkorb, das ist viel schneller. Von zwei gleichen darf dabei
     // nie auch die andere auf der Liste stehen: Geprüft wird ja, bevor eine von beiden weg ist. Aus demselben
-    // Grund geht ein ZIP immer einzeln, nach allem anderen: Sein Inhalt könnte auch auf der Liste stehen
+    // Grund geht ein Archiv immer einzeln, nach allem anderen: Sein Inhalt könnte auch auf der Liste stehen
     let all: HashSet<&str> = if forever { HashSet::new() } else { list.iter().map(|x| x.path.as_str()).collect() };
     let mut quick: HashSet<&str> = HashSet::new();
     for part in list.chunks(100).filter(|part| !forever && part.len() > 1) {
         if job.stop.load(Relaxed) {
             break;
         }
-        let part: Vec<&Target> = part.iter().filter(|x| !x.inside && x.note.is_none() && match &x.proof { None => true, Some(Proof::Twin(_, _, keep, _)) => !all.contains(keep.as_str()), Some(Proof::Zip(_)) => false } && !last(x)).collect();
+        let part: Vec<&Target> = part.iter().filter(|x| !x.inside && x.note.is_none() && match &x.proof { None => true, Some(Proof::Twin(_, _, keep, _)) => !all.contains(keep.as_str()), Some(Proof::Archive(_)) => false } && !last(x)).collect();
         let batch = remove::all_to_bin(&part.iter().map(|x| (x.path.as_str(), x.size)).collect::<Vec<_>>());
         for x in part.iter().zip(batch.gone).filter_map(|(x, done)| done.then_some(x)) {
             quick.insert(&x.path);
@@ -1363,7 +1363,7 @@ impl App {
                 ids.retain(|&i| t.exists(i) && removable(t, i));
                 let gone: HashSet<u32> = ids.iter().copied().collect();
                 let mut list = Vec::new();
-                ids.sort_by_key(|&i| tidy && self.tidy.zip(i).is_some());
+                ids.sort_by_key(|&i| tidy && self.tidy.archive(i).is_some());
                 ids.retain(|&i| {
                     let Ok(twin) = (if tidy { self.tidy.other(t, i, &gone) } else { Ok(None) }) else { return false };
                     list.push(Target {
@@ -1371,7 +1371,7 @@ impl App {
                         files: t.dir(i).map_or(1, |x| x.files as u64),
                         size: t.alloc(i).max(t.size(i)),
                         inside: tidy && self.tidy.inside(i),
-                        proof: twin.map(|(size, me, keep)| Proof::Twin(size, me.mtime, t.label(keep.id), keep.mtime)).or_else(|| self.tidy.zip(i).filter(|_| tidy).cloned().map(Proof::Zip)),
+                        proof: twin.map(|(size, me, keep)| Proof::Twin(size, me.mtime, t.label(keep.id), keep.mtime)).or_else(|| self.tidy.archive(i).filter(|_| tidy).cloned().map(Proof::Archive)),
                         note: clean::note(t, i),
                     });
                     true
@@ -2375,7 +2375,9 @@ impl App {
 
     fn foot(&mut self, ui: &mut Ui, d: Option<&Data>, acts: &mut Vec<Act>) {
         let th = self.th;
-        if self.note.as_ref().is_some_and(|n| n.2.elapsed().as_secs() >= if n.1 || n.3 { 12 } else { 4 }) {
+        // auf einem ausgelasteten Rechner sehen die Tests sonst zu spät nach
+        let brief = if cfg!(test) { 60 } else { 4 };
+        if self.note.as_ref().is_some_and(|n| n.2.elapsed().as_secs() >= if n.1 || n.3 { brief.max(12) } else { brief }) {
             self.note = None;
         }
         let r = ui.available_rect_before_wrap();
@@ -2814,7 +2816,7 @@ impl App {
                 _ => format!("{} von {} Einträgen {what}", num(w.ids.len() as u64 - kept), num(w.ids.len() as u64)),
             };
             if kept > 0 {
-                let other = if w.list.iter().any(|x| matches!(x.proof, Some(Proof::Zip(_)))) { "die andere Kopie oder der ausgepackte Inhalt" } else { "die andere Kopie" };
+                let other = if w.list.iter().any(|x| matches!(x.proof, Some(Proof::Archive(_)))) { "die andere Kopie oder der ausgepackte Inhalt" } else { "die andere Kopie" };
                 s += &format!(". Von {} hat sich {other} geändert, darum bleiben sie", files(kept));
             }
             s += &alarm;

@@ -11,8 +11,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-pub mod zip;
-use zip::Zip;
+pub mod archive;
+use archive::Archive;
 
 /// Kleinere Dateien bringen kaum Platz.
 pub const LEAST: u64 = 1 << 20;
@@ -137,14 +137,14 @@ pub fn list(t: &Tree, found: &Found, most: usize) -> String {
     if rows.len() > most {
         let _ = writeln!(out, "… {} weitere", rows.len() - most);
     }
-    if !found.zips.is_empty() {
-        let sum = found.zips.iter().map(|z| t.alloc(z.zip.id)).sum();
-        let _ = writeln!(out, "\n{:>10} in {} ZIP-Dateien, deren Inhalt unverändert ausgepackt daneben liegt", human(sum), found.zips.len());
-        for z in found.zips.iter().take(most) {
-            let _ = writeln!(out, "{:>22}  {}", human(t.alloc(z.zip.id)), t.label(z.zip.id));
+    if !found.archives.is_empty() {
+        let sum = found.archives.iter().map(|z| t.alloc(z.file.id)).sum();
+        let _ = writeln!(out, "\n{:>10} in {} ZIP- und RAR-Dateien, deren Inhalt unverändert ausgepackt daneben liegt", human(sum), found.archives.len());
+        for z in found.archives.iter().take(most) {
+            let _ = writeln!(out, "{:>22}  {}", human(t.alloc(z.file.id)), t.label(z.file.id));
         }
-        if found.zips.len() > most {
-            let _ = writeln!(out, "{:>22}  … {} weitere", "", found.zips.len() - most);
+        if found.archives.len() > most {
+            let _ = writeln!(out, "{:>22}  … {} weitere", "", found.archives.len() - most);
         }
     }
     out
@@ -159,8 +159,8 @@ struct One {
 /// Der Auftrag. Er hält den Baum nicht fest, damit sich der inzwischen ändern darf.
 pub struct Search {
     groups: Vec<(u64, Vec<One>)>,
-    /// (Größe, ZIP)
-    zips: Vec<(u64, One)>,
+    /// ZIP und RAR: (Größe, Datei)
+    archives: Vec<(u64, One)>,
     /// auf einer Festplatte mit Kopf nacheinander lesen
     threads: usize,
 }
@@ -169,7 +169,7 @@ pub struct Found {
     /// das meiste zuerst
     pub sets: Vec<Set>,
     /// schon ausgepackt, das größte zuerst
-    pub zips: Vec<Zip>,
+    pub archives: Vec<Archive>,
     /// ließen sich nicht lesen
     pub skipped: u64,
 }
@@ -189,8 +189,8 @@ impl Search {
         all.par_sort_unstable();
         let one = |i: u32| One { id: i, mtime: t.mtime(i), path: t.label(i) };
         let mine = |i: u32| !clean::foreign(t, i, &junk) && t.is_under(i, below);
-        let ext = t.exts.iter().position(|e| e.name == "zip");
-        let mut zips: Vec<(u64, One)> = all.iter().filter(|x| Some(t.nodes[x.1 as usize].ext() as usize) == ext && mine(x.1)).map(|x| (x.0, one(x.1))).collect();
+        let packed: Vec<usize> = (0..).zip(&t.exts).filter(|x| matches!(&*x.1.name, "zip" | "rar")).map(|x| x.0).collect();
+        let mut archives: Vec<(u64, One)> = all.iter().filter(|x| packed.contains(&(t.nodes[x.1 as usize].ext() as usize)) && mine(x.1)).map(|x| (x.0, one(x.1))).collect();
         let several: Vec<&[(u64, u32)]> = all.chunk_by(|a, b| a.0 == b.0).filter(|g| g.len() > 1).collect();
         let mut groups: Vec<(u64, Vec<One>)> = several
             .into_par_iter()
@@ -199,12 +199,12 @@ impl Search {
             .collect();
         if t.is_remote() {
             groups.clear();
-            zips.clear();
+            archives.clear();
         }
         // Großes zuerst
         groups.reverse();
-        zips.reverse();
-        Search { groups, zips, threads: if sys::spins(&t.root_path) { 1 } else { 8 } }
+        archives.reverse();
+        Search { groups, archives, threads: if sys::spins(&t.root_path) { 1 } else { 8 } }
     }
 
     /// Dauert, je nachdem wie viel zu lesen ist. `prog` zählt im Schritt 0 Dateien, im Schritt 1 Bytes.
@@ -218,25 +218,25 @@ impl Search {
             prog.total.store(total.max(1), Relaxed);
             prog.step.store(step, Relaxed);
         };
-        begin(0, self.groups.iter().map(|g| g.1.len() as u64).sum::<u64>() + self.zips.len() as u64);
-        let (mut sets, zips): (Vec<Set>, Vec<Zip>) = pool.install(|| {
+        begin(0, self.groups.iter().map(|g| g.1.len() as u64).sum::<u64>() + self.archives.len() as u64);
+        let (mut sets, archives): (Vec<Set>, Vec<Archive>) = pool.install(|| {
             let alike: Vec<(u64, Vec<One>)> = self.groups.into_par_iter().with_max_len(1).flat_map_iter(|(size, g)| alike(size, g, &skipped, prog).into_iter().map(move |c| (size, c))).collect();
             crate::prof("Doppelte: Anfang und Ende verglichen", start.elapsed());
             let likely = |(size, one)| {
-                let z = zip::likely(one, size).filter(|_| prog.go_on().is_ok());
+                let z = archive::likely(one, size).filter(|_| prog.go_on().is_ok());
                 prog.done.fetch_add(1, Relaxed);
                 z
             };
-            let zips: Vec<zip::Likely> = self.zips.into_par_iter().with_max_len(1).filter_map(likely).collect();
-            crate::prof("Doppelte: ZIP-Verzeichnisse gelesen", start.elapsed());
-            begin(1, alike.iter().map(|(size, g)| size * g.len() as u64).sum::<u64>() + zips.iter().map(|z| z.bytes()).sum::<u64>());
+            let archives: Vec<archive::Likely> = self.archives.into_par_iter().with_max_len(1).filter_map(likely).collect();
+            crate::prof("Doppelte: Archive angesehen", start.elapsed());
+            begin(1, alike.iter().map(|(size, g)| size * g.len() as u64).sum::<u64>() + archives.iter().map(|z| z.bytes()).sum::<u64>());
             // zugleich: Am Ende liest oft nur noch ein einziger Vergleich großer Dateien
             let sets = || alike.into_par_iter().with_max_len(1).flat_map_iter(|(size, g)| equal(size, g, &skipped, prog).into_iter().map(move |files| Set { size, files })).collect();
-            rayon::join(sets, || zips.into_par_iter().with_max_len(1).filter_map(|z| zip::check(z, prog)).collect())
+            rayon::join(sets, || archives.into_par_iter().with_max_len(1).filter_map(|z| archive::check(z, prog)).collect())
         });
         prog.go_on().map_err(|_| "Suche gestoppt")?;
         sets.sort_by_key(|s| (std::cmp::Reverse(s.spare()), s.files[0].id));
-        Ok(Found { sets, zips, skipped: skipped.into_inner() })
+        Ok(Found { sets, archives, skipped: skipped.into_inner() })
     }
 }
 
@@ -433,7 +433,7 @@ mod tests {
         assert_eq!((&got[0].tops, &got[0].sets, got[0].spare), (&vec![id("neu"), id("neu/alt")], &vec![0, 1, 2], 30));
         assert_eq!(got[0].files, [["neu/x/a.bin", "neu/x/b.bin", "neu/c.bin"].map(id), ["neu/alt/x/a.bin", "neu/alt/x/b.bin", "neu/alt/c.bin"].map(id)]);
         assert_eq!(rows(&sets, &got), [Row::Folders(0), Row::Set(5), Row::Set(3), Row::Set(4)]);
-        let text = list(&t, &Found { sets, zips: vec![], skipped: 0 }, 2);
+        let text = list(&t, &Found { sets, archives: vec![], skipped: 0 }, 2);
         assert!(text.contains("30 B zu viel, 3 gleiche Dateien in diesen Ordnern\n") && text.contains(&format!("            {}\n", t.label(id("neu/alt")))), "{text}");
         assert!(text.contains("20 B zu viel, 3 mal 10 B\n") && text.ends_with("… 2 weitere\n") && !text.contains("a.bin"), "{text}");
         fs::remove_dir_all(&top).unwrap();

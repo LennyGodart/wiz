@@ -1,5 +1,6 @@
-//! ZIP-Dateien, deren Inhalt schon ausgepackt daneben liegt. Verglichen wird mit den Prüfsummen, die im ZIP
-//! stehen: Wer eine der Dateien seitdem geändert hat, für den ist das ZIP das Original und bleibt außen vor.
+//! ZIP- und RAR-Dateien, deren Inhalt schon ausgepackt daneben liegt. Verglichen wird mit den Prüfsummen, die
+//! darin stehen: Wer eine der Dateien seitdem geändert hat, für den ist das Archiv das Original und bleibt außen
+//! vor. Ausgepackt wird nichts.
 use super::{fill, open, place, unix, Buf, One, Twin};
 use crate::{Progress, Tree};
 use rayon::prelude::*;
@@ -8,13 +9,16 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Ein Verzeichnis, das größer ist, liest wiz nicht: Es käme ganz in den Arbeitsspeicher.
+/// Ein ZIP-Verzeichnis, das größer ist, liest wiz nicht: Es käme ganz in den Arbeitsspeicher.
 const ROOM: u64 = 32 << 20;
+/// Größer darf der Kopf vor einer Datei im RAR nicht sein, und so viele Dateien liest wiz höchstens.
+const HEAD: u64 = 2 << 20;
+const MANY: usize = 200_000;
 
 /// Ausgepackt und nachgeprüft.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Zip {
-    pub zip: Twin,
+pub struct Archive {
+    pub file: Twin,
     pub size: u64,
     /// so viele Dateien stecken darin
     pub files: u64,
@@ -26,17 +30,17 @@ pub struct Zip {
     seal: u64,
 }
 
-impl Zip {
-    /// Steht das ZIP im Baum noch genauso da, und die größte Datei daraus auch?
+impl Archive {
+    /// Steht das Archiv im Baum noch genauso da, und die größte Datei daraus auch?
     pub fn here(&self, t: &Tree) -> bool {
-        self.zip.here(t, self.size) && t.find(&self.top).is_some()
+        self.file.here(t, self.size) && t.find(&self.top).is_some()
     }
 
-    /// Direkt vor dem Löschen: das ZIP noch dasselbe, und der ganze Inhalt noch so da wie bei der Suche?
-    /// Gelesen wird dafür nur das Verzeichnis im ZIP.
+    /// Direkt vor dem Löschen: das Archiv noch dasselbe, und der ganze Inhalt noch so da wie bei der Suche?
+    /// Gelesen werden dafür nur die Namen im Archiv.
     pub fn still(&self, path: &str) -> bool {
-        let one = One { id: self.zip.id, mtime: self.zip.mtime, path: path.into() };
-        open(&one, self.size, false).and_then(|f| seal(&self.base, &list(f, self.size)?)) == Some(self.seal)
+        let one = One { id: self.file.id, mtime: self.file.mtime, path: path.into() };
+        open(&one, self.size, false).and_then(|f| seal(&self.base, &list(f, self.size, |_| true)?)) == Some(self.seal)
     }
 }
 
@@ -46,7 +50,17 @@ struct Entry {
     crc: u32,
 }
 
-/// Ein ZIP, bei dem Namen und Größen schon stimmen.
+impl Entry {
+    /// `None`, wenn der Name aus dem Ordner hinausführt. Schon nachzusehen, ob es `//server/…` gibt, wäre zu viel:
+    /// Windows meldet sich dort an.
+    fn new(name: &str, size: u64, crc: u32) -> Option<Entry> {
+        let path = name.replace('\\', "/");
+        let inside = !path.contains(':') && !path.split('/').any(|p| matches!(p, "" | "." | ".."));
+        inside.then_some(Entry { path, size, crc })
+    }
+}
+
+/// Ein Archiv, bei dem Namen und Größen schon stimmen.
 pub(super) struct Likely {
     one: One,
     size: u64,
@@ -62,23 +76,25 @@ impl Likely {
     }
 }
 
-/// Liegt alles, was in diesem ZIP steckt, mit der richtigen Größe daneben? Entweder in einem Ordner, der so
-/// heißt wie das ZIP (auch ohne das „ (1)“ vom zweiten Herunterladen), oder gleich im selben.
+/// Liegt alles, was in diesem Archiv steckt, mit der richtigen Größe daneben? Entweder in einem Ordner, der so
+/// heißt wie das Archiv (auch ohne das „ (1)“ vom zweiten Herunterladen), oder gleich im selben.
 pub(super) fn likely(one: One, size: u64) -> Option<Likely> {
-    let all = list(open(&one, size, false)?, size)?;
     let path = Path::new(&one.path);
-    // ein ZIP, das sich selbst enthält, gibt es wirklich
-    if all.iter().any(|e| path.parent().is_some_and(|p| p.join(&e.path) == path)) {
-        return None;
-    }
     let (own, dir) = (path.with_extension(""), path.parent()?);
     let first = own.to_str()?.strip_suffix(')').and_then(|p| p.rsplit_once(" (")).filter(|p| p.1.bytes().all(|b| b.is_ascii_digit())).map(|p| PathBuf::from(p.0));
-    let (base, seal) = [Some(own), first, Some(dir.to_path_buf())].into_iter().flatten().find_map(|b| seal(&b, &all).map(|s| (b, s)))?;
+    let bases: Vec<PathBuf> = [Some(own), first, Some(dir.to_path_buf())].into_iter().flatten().collect();
+    let near = |e: &Entry| bases.iter().any(|b| local(&b.join(&e.path)).is_some_and(|m| m.len() == e.size));
+    let all = list(open(&one, size, false)?, size, near)?;
+    // ein ZIP, das sich selbst enthält, gibt es wirklich
+    if all.iter().any(|e| dir.join(&e.path) == path) {
+        return None;
+    }
+    let (base, seal) = bases.into_iter().find_map(|b| seal(&b, &all).map(|s| (b, s)))?;
     Some(Likely { size, all, base, seal, one })
 }
 
-/// Jede ausgepackte Datei lesen und mit der Prüfsumme im ZIP vergleichen.
-pub(super) fn check(z: Likely, prog: &Progress) -> Option<Zip> {
+/// Jede ausgepackte Datei lesen und mit der Prüfsumme im Archiv vergleichen.
+pub(super) fn check(z: Likely, prog: &Progress) -> Option<Archive> {
     let read = AtomicU64::new(0);
     let more = |n: u64| _ = (read.fetch_add(n, Relaxed), prog.done.fetch_add(n, Relaxed));
     let good = z.all.par_iter().with_max_len(8).all(|e| prog.go_on().is_ok() && crc(&z.base.join(&e.path), e.size, &more) == Some(e.crc));
@@ -90,7 +106,7 @@ pub(super) fn check(z: Likely, prog: &Progress) -> Option<Zip> {
     let big = z.all.iter().max_by_key(|e| e.size)?;
     // im Baum stehen die Pfade so, wie Windows sie schreibt
     let top = z.base.join(big.path.replace('/', std::path::MAIN_SEPARATOR_STR)).display().to_string();
-    Some(Zip { zip: Twin { id: z.one.id, mtime: z.one.mtime, place: place(&z.one.path) }, size: z.size, files: z.all.len() as u64, base: z.base, top, seal: z.seal })
+    Some(Archive { file: Twin { id: z.one.id, mtime: z.one.mtime, place: place(&z.one.path) }, size: z.size, files: z.all.len() as u64, base: z.base, top, seal: z.seal })
 }
 
 /// Nur echte Dateien, die ganz auf dieser Platte liegen: Was in der Cloud liegt, lüde das Lesen herunter.
@@ -136,8 +152,16 @@ fn crc(path: &Path, size: u64, more: &impl Fn(u64)) -> Option<u32> {
     Some(sum.sum())
 }
 
-/// Was in dem ZIP steckt. `None`: beschädigt, verschlüsselt, auf mehrere Teile verteilt oder leer.
-fn list(mut file: impl Read + Seek, size: u64) -> Option<Vec<Entry>> {
+/// Was in dem Archiv steckt. `None`: beschädigt, verschlüsselt, auf mehrere Teile verteilt oder leer.
+/// `near` sagt bei einem RAR schon nach der ersten Datei, ob sich das Weiterlesen lohnt.
+fn list(mut file: impl Read + Seek, size: u64, near: impl Fn(&Entry) -> bool) -> Option<Vec<Entry>> {
+    let mut first = [0; 8];
+    file.read_exact(&mut first).ok()?;
+    let all = if &first == b"Rar!\x1a\x07\x01\0" { rar(file, near) } else { zip(file, size) };
+    all.filter(|a| !a.is_empty())
+}
+
+fn zip(mut file: impl Read + Seek, size: u64) -> Option<Vec<Entry>> {
     let mut piece = |at: u64, n: u64| {
         let mut b = vec![0; n as usize];
         file.seek(SeekFrom::Start(at)).ok()?;
@@ -181,18 +205,102 @@ fn list(mut file: impl Read + Seek, size: u64) -> Option<Vec<Entry>> {
             };
         }
         i += 46 + name + extra + note;
-        let path = std::str::from_utf8(text).map_or_else(|_| text.iter().map(|&b| old(b)).collect(), str::to_owned).replace('\\', "/");
+        let name = std::str::from_utf8(text).map_or_else(|_| text.iter().map(|&b| old(b)).collect(), str::to_owned);
         // Ordner, und was ein Mac nur für sich dazulegt
-        if path.ends_with('/') || path.starts_with("__MACOSX/") {
+        if name.ends_with(['/', '\\']) || name.starts_with("__MACOSX/") {
             continue;
         }
-        // nichts, was aus dem Ordner hinausführt
-        if flags & 1 != 0 || path.contains(':') || path.split('/').any(|p| matches!(p, "" | "." | "..")) {
+        if flags & 1 != 0 {
             return None;
         }
-        all.push(Entry { path, size, crc });
+        all.push(Entry::new(&name, size, crc)?);
     }
-    (!all.is_empty()).then_some(all)
+    Some(all)
+}
+
+/// RAR ab Version 5: Vor jeder Datei steht ein Kopf mit Name, Größe und Prüfsumme, dahinter die gepackten Daten.
+/// Die überspringt wiz.
+fn rar(mut file: impl Read + Seek, near: impl Fn(&Entry) -> bool) -> Option<Vec<Entry>> {
+    let mut piece = |at: u64, n: u64| {
+        let mut b = Vec::new();
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.by_ref().take(n).read_to_end(&mut b).ok()?;
+        Some(b)
+    };
+    let (mut all, mut at) = (Vec::new(), 8u64);
+    while all.len() < MANY {
+        let mut b = piece(at, 4096)?;
+        let mut rest = b.get(4..)?;
+        let long = vary(&mut rest).filter(|&n| n <= HEAD)?;
+        let start = b.len() - rest.len();
+        let end = start + long as usize;
+        if b.len() < end {
+            b = piece(at, end as u64)?;
+        }
+        let mut sum = flate2::Crc::new();
+        sum.update(b.get(4..end)?);
+        if sum.sum() as u64 != num(&b, 0, 4) {
+            return None;
+        }
+        let r = &mut &b[start..end];
+        let (kind, flags) = (vary(r)?, vary(r)?);
+        let extra = if flags & 1 != 0 { vary(r)? } else { 0 };
+        let data = if flags & 2 != 0 { vary(r)? } else { 0 };
+        at = at.checked_add(end as u64)?.checked_add(data)?;
+        match kind {
+            // einer von mehreren Teilen
+            1 if vary(r)? & 1 != 0 => return None,
+            2 => {
+                let (what, size, _) = (vary(r)?, vary(r)?, vary(r)?);
+                if what & 1 != 0 {
+                    continue; // Ordner
+                }
+                if what & 2 != 0 {
+                    take(r, 4)?;
+                }
+                // ohne Prüfsumme, ohne Größe, oder in einem anderen Teil geht es weiter
+                if what & 12 != 4 || flags & 0x18 != 0 {
+                    return None;
+                }
+                let crc = num(take(r, 4)?, 0, 4) as u32;
+                let (_, _, n) = (vary(r)?, vary(r)?, vary(r)?);
+                let e = Entry::new(std::str::from_utf8(take(r, n)?).ok()?, size, crc)?;
+                // Erlaubte Zusätze: Prüfsumme, Zeit, Besitzer. Nicht: verschlüsselt, Verknüpfung, alte Fassung
+                let more = &mut &b[end.checked_sub(extra as usize).filter(|&i| i >= start)?..end];
+                while !more.is_empty() {
+                    let n = vary(more)?;
+                    if !matches!(vary(&mut take(more, n)?)?, 2 | 3 | 6 | 7) {
+                        return None;
+                    }
+                }
+                if all.is_empty() && !near(&e) {
+                    return None;
+                }
+                all.push(e);
+            }
+            // auch die Namen sind verschlüsselt
+            4 => return None,
+            // Ende. 1: Es gibt noch einen Teil
+            5 => return (vary(r)? & 1 == 0).then_some(all),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Eine Zahl im RAR: sieben Bit je Byte, das kleinste zuerst.
+fn vary(b: &mut &[u8]) -> Option<u64> {
+    let n = b.iter().take(10).position(|&c| c < 128)?;
+    let x = b[..=n].iter().rev().fold(0, |x, &c| x << 7 | (c & 127) as u64);
+    *b = &b[n + 1..];
+    Some(x)
+}
+
+/// Die nächsten `n` Bytes.
+fn take<'a>(b: &mut &'a [u8], n: u64) -> Option<&'a [u8]> {
+    let (a, rest) = b.split_at_checked(usize::try_from(n).ok()?)?;
+    *b = rest;
+    Some(a)
 }
 
 /// Ohne Unicode schreibt auch Windows die Namen noch wie unter DOS (Codepage 850). Passt ein Zeichen nicht,
@@ -241,9 +349,77 @@ mod tests {
         out
     }
 
+    /// Eine Zahl, wie `vary` sie liest.
+    fn long(mut n: u64) -> Vec<u8> {
+        let mut out = vec![];
+        while n > 127 {
+            out.push(n as u8 | 128);
+            n >>= 7;
+        }
+        out.push(n as u8);
+        out
+    }
+
+    /// Die Köpfe eines RAR, mit den Daten dahinter: Anfang, ein Ordner, die Dateien, Ende.
+    fn heads<'a>(files: &[(&str, &'a [u8])]) -> Vec<(Vec<u8>, &'a [u8])> {
+        let mut out = vec![(vec![1, 0, 0], &[][..]), (vec![2, 0, 1, 0, 16, 0, 0, 1, b'x'], &[][..])];
+        for (name, body) in files {
+            let mut c = flate2::Crc::new();
+            c.update(body);
+            let n = long(body.len() as u64);
+            out.push(([&[2, 3, 3][..], &n, &[4], &n, &[32], &c.sum().to_le_bytes(), &[0, 0], &long(name.len() as u64), name.as_bytes(), &[2, 3, 0]].concat(), body));
+        }
+        out.push((vec![5, 0, 0], &[]));
+        out
+    }
+
+    /// Ein RAR ohne Verkleinerung aus solchen Köpfen.
+    fn bag(heads: &[(Vec<u8>, &[u8])]) -> Vec<u8> {
+        let mut out = b"Rar!\x1a\x07\x01\0".to_vec();
+        for (head, body) in heads {
+            let head = [long(head.len() as u64), head.clone()].concat();
+            let mut c = flate2::Crc::new();
+            c.update(&head);
+            out.extend([&c.sum().to_le_bytes()[..], &head, body].concat());
+        }
+        out
+    }
+
+    fn names(b: Vec<u8>) -> Option<Vec<String>> {
+        let n = b.len() as u64;
+        Some(list(std::io::Cursor::new(b), n, |_| true)?.into_iter().map(|e| e.path).collect())
+    }
+
+    #[test]
+    fn rar_nur_wenn_alles_klar_ist() {
+        let tall = "ü".repeat(3000); // der Kopf passt nicht in ein Stück
+        let good = heads(&[("a/ü.txt", b"hallo"), ("leer", b""), (&tall, b"x")]);
+        assert_eq!(names(bag(&good)), Some(vec!["a/ü.txt".into(), "leer".into(), tall]));
+        // Kopf, Stelle darin, Bits: mehrere Teile, geht woanders weiter, ohne Prüfsumme, ohne Größe,
+        // verschlüsselt, Verknüpfung, alte Fassung, noch ein Teil
+        let n = good[2].0.len();
+        for (h, at, new) in [(0, 2, 1), (2, 1, 3 | 8), (2, 1, 3 | 16), (2, 4, 0), (2, 4, 4 | 8), (2, n - 2, 1), (2, n - 2, 5), (2, n - 2, 4), (5, 2, 1)] {
+            let mut bad = good.clone();
+            bad[h].0[at] = new;
+            assert_eq!(names(bag(&bad)), None, "{h} {at} {new}");
+        }
+        // ganz verschlüsselt, ohne Ende, nur ein Ordner, falsche Prüfsumme im Kopf
+        assert_eq!(names(bag(&[vec![(vec![4, 0, 0, 0], &[][..])], good.clone()].concat())), None);
+        assert_eq!(names(bag(&good[..5])), None);
+        assert_eq!(names(bag(&heads(&[]))), None);
+        let mut bad = bag(&good);
+        bad[8] ^= 1;
+        assert_eq!(names(bad), None);
+        // führt aus dem Ordner hinaus: danach wird gar nicht erst gesehen
+        for name in ["../x", "a/../../x", "/x", "//server/x", "\\\\server\\x", "C:/x", "C:x", "a//x", ""] {
+            assert_eq!(names(bag(&heads(&[(name, b"1")]))), None, "{name}");
+            assert_eq!(names(pack(&[(name, b"1")], 0x800, false)), None, "{name}");
+        }
+    }
+
     #[test]
     fn nur_ganz_ausgepackte() {
-        let top = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/zip-{}", std::process::id()));
+        let top = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/archiv-{}", std::process::id()));
         let _ = fs::remove_dir_all(&top);
         let put = |p: &str, b: &[u8]| {
             fs::create_dir_all(top.join(p).parent().unwrap()).unwrap();
@@ -252,7 +428,7 @@ mod tests {
         let big = vec![7u8; 1_100_000];
         let small: &[(&str, &[u8])] = &[("Bilder/Übung.txt", b"hallo"), ("leer", b""), ("groß.bin", &big)];
         // gleich ausgepackt: in einem eigenen Ordner, im selben, mit langen Zahlen und mit Beiwerk vom Mac
-        for dir in ["eigener/a", "selber", "lang/b", "mac/c", "anders/d", "fehlt/e", "größer/f"] {
+        for dir in ["eigener/a", "selber", "lang/b", "mac/c", "anders/d", "fehlt/e", "größer/f", "rar/g", "rar/anders"] {
             small.iter().for_each(|(p, b)| put(&format!("{dir}/{p}"), b));
         }
         put("eigener/a.zip", &pack(small, 0x800, false));
@@ -260,6 +436,9 @@ mod tests {
         put("eigener/a (12).zip", &pack(small, 0x800, false));
         put("lang/b.zip", &pack(small, 0x800, true));
         put("mac/c.zip", &pack(&[small, &[("__MACOSX/._x", b"1"), ("Ordner/", b"")]].concat(), 0x800, false));
+        put("rar/g.rar", &bag(&heads(small)));
+        put("rar/anders.rar", &bag(&heads(small)));
+        put("rar/anders/leer", b"1");
         // gleich groß, aber anderer Inhalt. Fehlt etwas. Verschlüsselt. Führt hinaus. Kein ZIP. Gar nicht ausgepackt
         put("anders/d.zip", &pack(small, 0x800, false));
         put("anders/d/Bilder/Übung.txt", b"Hallo");
@@ -279,30 +458,32 @@ mod tests {
             let prog = Progress::default();
             let f = Search::new(&t, t.root, 0).run(&prog).unwrap();
             assert_eq!(prog.done.load(Relaxed), prog.total.load(Relaxed));
-            (t, f.zips)
+            (t, f.archives)
         };
-        let (t, zips) = find();
-        let mut got: Vec<&str> = zips.iter().map(|z| t.name(z.zip.id)).collect();
+        let (t, all) = find();
+        let mut got: Vec<&str> = all.iter().map(|z| t.name(z.file.id)).collect();
         got.sort();
-        assert_eq!(got, ["a (12).zip", "a.zip", "b.zip", "c.zip", "x.ZIP"]);
-        assert!(zips.iter().all(|z| z.files == 3 && z.here(&t) && z.still(&t.label(z.zip.id))));
+        assert_eq!(got, ["a (12).zip", "a.zip", "b.zip", "c.zip", "g.rar", "x.ZIP"]);
+        assert!(all.iter().all(|z| z.files == 3 && z.here(&t) && z.still(&t.label(z.file.id))));
 
         // nach der Suche geändert, gelöscht, ZIP erneuert
         put("eigener/a/leer", b"");
         fs::File::options().write(true).open(top.join("eigener/a/leer")).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
         fs::remove_dir_all(top.join("lang/b/Bilder")).unwrap();
-        let ok = |name: &str| zips.iter().find(|z| t.name(z.zip.id) == name).is_some_and(|z| z.still(&t.label(z.zip.id)));
-        assert_eq!(["a.zip", "b.zip", "c.zip", "x.ZIP"].map(ok), [false, false, true, true]);
+        assert!(all.iter().any(|z| t.name(z.file.id) == "g.rar" && z.still(&t.label(z.file.id))));
+        put("rar/g/Bilder/Übung.txt", b"hallO");
+        let ok = |name: &str| all.iter().find(|z| t.name(z.file.id) == name).is_some_and(|z| z.still(&t.label(z.file.id)));
+        assert_eq!(["a.zip", "b.zip", "c.zip", "x.ZIP", "g.rar"].map(ok), [false, false, true, true, false]);
         fs::remove_file(top.join("selber/x.ZIP")).unwrap();
         fs::remove_file(top.join("mac/c/groß.bin")).unwrap();
         assert!(!ok("x.ZIP") && !ok("c.zip"));
         // frisch gesucht gilt der geänderte Zeitpunkt wieder
         let (t, fresh) = find();
-        let mut got: Vec<&str> = fresh.iter().map(|z| t.name(z.zip.id)).collect();
+        let mut got: Vec<&str> = fresh.iter().map(|z| t.name(z.file.id)).collect();
         got.sort();
         assert_eq!(got, ["a (12).zip", "a.zip"]);
         // in der Liste bleibt nur, was es im neuen Baum noch gibt
-        assert!(fresh.iter().all(|z| z.here(&t)) && !zips.iter().any(|z| z.top.contains("mac") && z.here(&t)));
+        assert!(fresh.iter().all(|z| z.here(&t)) && !all.iter().any(|z| z.top.contains("mac") && z.here(&t)));
         fs::remove_dir_all(&top).unwrap();
     }
 
@@ -312,10 +493,12 @@ mod tests {
         (0..=255).for_each(|b| _ = old(b));
     }
 
-    /// Kaputte ZIPs dürfen nichts durcheinanderbringen.
+    /// Kaputte Archive dürfen nichts durcheinanderbringen.
     #[test]
     fn verstuemmelt() {
-        let whole = [false, true].map(|long| pack(&[("a", b"1"), ("b/ü", b"22"), ("c", b"")], 0, long));
+        let files: &[(&str, &[u8])] = &[("a", b"1"), ("b/ü", b"22"), ("c", b"")];
+        let whole = [false, true].map(|long| pack(files, 0, long));
+        let heads = heads(files);
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         let mut any = move |n: usize| {
             x ^= x << 13;
@@ -323,6 +506,18 @@ mod tests {
             x ^= x << 17;
             (x >> 11) as usize % n
         };
+        // beim RAR stimmt die Prüfsumme über den Kopf wieder, sonst fiele alles gleich auf
+        let mut read = 0;
+        for _ in 0..20_000 {
+            let mut h = heads.clone();
+            for _ in 0..1 + any(3) {
+                let k = any(h.len());
+                let at = any(h[k].0.len());
+                h[k].0[at] = [0, 1, 0xFF, 0x7F, any(256) as u8][any(5)];
+            }
+            read += names(bag(&h)).is_some() as u32;
+        }
+        assert!(read > 1000 && read < 20_000, "{read}");
         let mut read = 0;
         for n in 0..20_000 {
             let mut b = whole[n % 2].clone();
@@ -335,8 +530,7 @@ mod tests {
                     b.truncate(any(b.len()));
                 }
             }
-            let size = b.len() as u64;
-            read += list(std::io::Cursor::new(b), size).is_some() as u32;
+            read += names(b).is_some() as u32;
             assert!(n > 1 || read == n as u32 + 1);
         }
         assert!(read > 1000 && read < 20_000, "{read}");

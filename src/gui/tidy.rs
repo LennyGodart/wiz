@@ -5,12 +5,12 @@ use parts::{tick, Tick};
 use wiz::clean::{Group, How};
 use wiz::games::{self, Libraries, Steam};
 use wiz::pack::{guess, loose, Stock};
-use wiz::twins::zip::Zip;
+use wiz::twins::archive::Archive;
 use wiz::twins::{self, Found, Search, Twin};
 
 const TALL: f32 = 38.0;
 const TWINS: &str = "Doppelte Dateien";
-const ZIPS: &str = "Ausgepackte ZIP-Dateien";
+const ARCHIVES: &str = "Ausgepackte Archive";
 const GAMES: &str = "Spiele";
 /// So groß muss ein Spiel sein. Zum Packen vorgeschlagen wird, was genauso viel spart, dazu mindestens ein Zwanzigstel.
 const GAME: u64 = if cfg!(test) { 1 << 20 } else { games::LEAST };
@@ -226,7 +226,7 @@ impl Tidy {
         if let Some(f) = &mut self.found {
             f.sets.iter_mut().for_each(|s| s.files.retain(|f| f.here(t, s.size)));
             f.sets.retain(|s| s.files.len() > 1);
-            f.zips.retain(|z| z.here(t));
+            f.archives.retain(|z| z.here(t));
         }
         self.arrange(Some(t));
     }
@@ -247,10 +247,10 @@ impl Tidy {
     fn ready(&mut self, t: &Tree) -> &[Group] {
         if self.groups.is_none() {
             let mut all = clean::find(t, now());
-            let ids: Vec<u32> = self.found.iter().flat_map(|f| f.zips.iter().map(|z| z.zip.id)).collect();
+            let ids: Vec<u32> = self.found.iter().flat_map(|f| f.archives.iter().map(|z| z.file.id)).collect();
             if !ids.is_empty() {
                 // gleich über den doppelten Dateien, mit denen sie gesucht wurden
-                all.push(Group { name: ZIPS, hint: "Der ganze Inhalt liegt unverändert daneben. Selbst gepackte zum Weitergeben behalten", how: How::Delete, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids });
+                all.push(Group { name: ARCHIVES, hint: "Der ganze Inhalt liegt unverändert daneben. Selbst gepackte zum Weitergeben behalten", how: How::Delete, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids });
             }
             self.groups = Some(all);
             self.prune();
@@ -420,9 +420,9 @@ impl Tidy {
         self.groups.iter().flatten().any(|g| g.how == How::Empty && g.ids.contains(&id))
     }
 
-    /// Ein ausgepacktes ZIP.
-    pub fn zip(&self, id: u32) -> Option<&Zip> {
-        self.found.as_ref()?.zips.iter().find(|z| z.zip.id == id)
+    /// Ein ausgepacktes Archiv.
+    pub fn archive(&self, id: u32) -> Option<&Archive> {
+        self.found.as_ref()?.archives.iter().find(|z| z.file.id == id)
     }
 
     /// Zu einer doppelten Datei eine, die bleibt, auch wenn `gone` mitsamt Inhalt verschwindet:
@@ -508,7 +508,7 @@ impl App {
                         let skipped = if f.skipped > 0 { format!(". {} nicht lesbar", num(f.skipped)) } else { String::new() };
                         if sets.is_empty() { format!("Keine gefunden{skipped}") } else { format!("Genau gleicher Inhalt. In Projekten sind Kopien oft Absicht{skipped}") }
                     }
-                    _ => "Alles ab 1 MB, ohne Programme und Spiele, und schon ausgepackte ZIPs".into(),
+                    _ => "Alles ab 1 MB, ohne Programme und Spiele, und schon ausgepackte Archive".into(),
                 };
                 View { key: key.with(TWINS), level: 0.0, name: TWINS.into(), below, size, side, tick: None, fold: (!sets.is_empty()).then_some(Fold::Group(TWINS)), id: None }
             }
@@ -1030,10 +1030,10 @@ mod tests {
         }
     }
 
-    /// Ein ZIP, dessen Inhalt daneben liegt, steht von selbst in der Liste. Soll auch der Inhalt weg, bleibt es.
+    /// Ein Archiv, dessen Inhalt daneben liegt, steht von selbst in der Liste. Soll auch der Inhalt weg, bleibt es.
     #[cfg(windows)]
     #[test]
-    fn ausgepackte_zips() {
+    fn ausgepackte_archive() {
         let mut s = Stage::set("zips", |d| {
             let mut x = 5u64;
             let mut noise = || {
@@ -1055,8 +1055,8 @@ mod tests {
         search(&mut s);
         s.step(vec![]);
         let group = &s.app.tidy.groups.as_ref().unwrap()[0];
-        assert_eq!((group.name, group.ids.len()), (ZIPS, 3));
-        click(&mut s, ZIPS, 34.0);
+        assert_eq!((group.name, group.ids.len()), (ARCHIVES, 3));
+        click(&mut s, ARCHIVES, 34.0);
         let zips = ["eins.zip", "zwei.zip", "drei.zip"].map(|n| s.id(n));
         let mut ids = s.app.tidy.chosen(&s.app.data.as_ref().unwrap().tree);
         assert!(ids.len() == 3 && zips.iter().all(|z| ids.contains(z)));
@@ -1108,7 +1108,7 @@ mod tests {
         for p in ["eins/a.mov", "zwei/a.mov"] {
             std::fs::rename(s.dir.join(p), s.dir.join(p).with_extension("alt")).unwrap();
         }
-        let old = Found { sets: vec![twins::Set { size: 2 << 20, files: before }], zips: vec![], skipped: 0 };
+        let old = Found { sets: vec![twins::Set { size: 2 << 20, files: before }], archives: vec![], skipped: 0 };
         s.key(K::F5);
         s.settle();
         // das Ergebnis der alten Suche kommt erst jetzt an
