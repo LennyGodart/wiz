@@ -1158,6 +1158,9 @@ impl App {
             // bei vielen Laufwerken im kleinen Fenster nur die Buchstaben
             let names: Vec<f32> = self.drives.iter().map(|x| fit(ui, &x.name, strong(13.0), th.text, 90.0).size().x.ceil().max(16.0)).collect();
             let slim = names.iter().map(|w| w + 48.0).sum::<f32>() + 644.0 > ui.available_width();
+            // reicht auch das nicht, gibt der Knopf zum Scannen seine Beschriftung her
+            let tight = names.iter().map(|w| w + 18.0).sum::<f32>() + 644.0 > ui.available_width();
+            let (label, wide, rest) = if tight { ("", 0.0, 460.0) } else { (if busy { "Stoppen" } else { "Neu scannen" }, 122.0, 554.0) };
             for (x, &text) in self.drives.iter().zip(&names) {
                 let (r, resp) = ui.allocate_exact_size(vec2(text + if slim { 16.0 } else { 46.0 }, BUTTON), Sense::click());
                 let here = now.eq_ignore_ascii_case(&x.root);
@@ -1177,16 +1180,16 @@ impl App {
                 }
             }
             ui.add_space(6.0);
-            let width = (ui.available_width() - 554.0).clamp(72.0, 380.0);
+            let width = (ui.available_width() - rest).clamp(72.0, 380.0);
             let r = field(ui, &mut self.input, egui::Id::unique("ziel"), TARGET.0, width, 7, 7).on_hover_text(TARGET.1);
             if r.lost_focus() && ui.input(|i| i.key_pressed(K::Enter)) {
                 acts.push(Act::Scan(self.input.clone()));
             }
             ui.add_space(4.0);
             let scan = if busy {
-                Button { icon: Sign::Stop, ink: Some(th.danger), text: "Stoppen", hint: "Scan abbrechen (Esc)", min: 122.0, ..Default::default() }
+                Button { icon: Sign::Stop, ink: Some(th.danger), text: label, hint: "Scan abbrechen (Esc)", min: wide, ..Default::default() }
             } else {
-                Button { icon: Sign::Rescan, ink: Some(th.accent), text: "Neu scannen", hint: RESCAN, min: 122.0, ..Default::default() }
+                Button { icon: Sign::Rescan, ink: Some(th.accent), text: label, hint: RESCAN, min: wide, ..Default::default() }
             };
             let clicked = scan.show(ui, &th).clicked();
             if clicked && busy {
