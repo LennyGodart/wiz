@@ -3019,8 +3019,8 @@ mod tests {
         const WORDS: [&str; 14] = ["*.mp4", ">1 MB", "a", "!", "\"", "<", ">", "|", " ", "ß", "*", "7 Tage", "!gross", "\\"];
         const NAMES: [&str; 10] = ["film.mp4", "Übung", "a", "a.txt", "node_modules", "package.json", "package-lock.json", "Cache", "x y.zip", "日本.iso"];
         let mut size = vec2(1440.0, 900.0);
-        // Scans, gelöscht, Rückfragen, Aufräumen, in Ordner hinein, Filter, Suche
-        let mut did = [0; 7];
+        // Scans, gelöscht, Rückfragen, Aufräumen, in Ordner hinein, Filter, Suche, von selbst aktuell
+        let mut did = [0; 8];
         for n in 0..steps {
             let mods = match any(6) {
                 0 => Modifiers::CTRL | Modifiers::COMMAND,
@@ -3062,16 +3062,23 @@ mod tests {
                     }
                 }
                 18 => size = [vec2(1440.0, 900.0), vec2(700.0, 420.0), vec2(2560.0, 1400.0), vec2(960.0, 600.0)][any(4)],
+                // in ein anderes Programm und länger als eine Sekunde später zurück
+                19 if any(2) == 0 => s.app.away = Instant::now().checked_sub(Duration::from_secs(2)),
                 _ => s.time += any(4) as f64,
             }
             if any(300) == 0 {
                 same_as_fresh(&mut s);
             }
             s.time += 0.02;
-            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), time: Some(s.time), events, ..Default::default() };
-            let now = |a: &App| [a.run.is_some(), a.bin.is_some(), a.ask.is_some(), a.tab == Tab::Tidy, a.root != a.data.as_ref().map_or(0, |d| d.tree.root), a.focus != Focus::All, !a.query.is_empty()];
+            let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), time: Some(s.time), events, ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+            let now = |a: &App| [a.run.is_some(), a.bin.is_some(), a.ask.is_some(), a.tab == Tab::Tidy, a.root != a.data.as_ref().map_or(0, |d| d.tree.root), a.focus != Focus::All, !a.query.is_empty(), a.quiet.is_some()];
             let was = now(&s.app);
-            s.ctx.run_ui(raw, |ui| s.app.frame(ui)).textures_delta.clear();
+            let look = |ui: &mut Ui| {
+                s.app.returned(ui.ctx());
+                s.app.frame(ui)
+            };
+            s.ctx.run_ui(raw, look).textures_delta.clear();
             did.iter_mut().zip(was).zip(now(&s.app)).for_each(|((n, was), is)| *n += (is && !was) as u32);
             // jede dritte Rückfrage bestätigen, aber nie über den echten Papierkorb
             if s.app.ask.is_some() && any(3) == 0 {

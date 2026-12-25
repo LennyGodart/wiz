@@ -376,6 +376,29 @@ mod tests {
         for (p, n) in [("*.mp4 | *.MKV", "Film.mkv"), ("*.mp4|film", "Mein Film.avi"), ("*.mp4 |", "a.mp4"), ("|", "x"), ("| *.iso", "a.iso"), ("a b", "xa bx")] {
             assert!(Pattern::new(p).matches(n), "{p} muss auf {n} passen");
         }
+        // zufällige Muster gegen die einfachste Art, dasselbe auszurechnen
+        fn slow(p: &[char], s: &[char]) -> bool {
+            match p.split_first() {
+                None => s.is_empty(),
+                Some(('*', rest)) => (0..=s.len()).any(|i| slow(rest, &s[i..])),
+                Some((c, rest)) => s.split_first().is_some_and(|(x, s)| (*c == '?' || c == x) && slow(rest, s)),
+            }
+        }
+        let mut seed = 1u32;
+        let mut any = |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        for _ in 0..40_000 {
+            let name: String = (0..any(7)).map(|_| ['a', 'b', 'Ü', 'ß', '日', '.'][any(6)]).collect();
+            let p: String = (0..1 + any(6)).map(|_| ['a', 'b', 'ü', 'ß', '日', '*', '?', '*'][any(8)]).collect();
+            let whole = if p.contains(['*', '?']) { p.clone() } else { format!("*{p}*") };
+            let chars = |s: &str| s.to_lowercase().chars().collect::<Vec<_>>();
+            assert_eq!(Pattern::new(&p).matches(&name), slow(&chars(&whole), &chars(&name)), "{p} auf {name}");
+            // im Suchfeld darf stehen, was will
+            let text: String = (0..any(12)).map(|_| ["<", ">", "!", "\"", " ", "1", ",", ".", "gb", "Jahr", "ß", "日", "|", "*", "99999999999999999999"][any(15)]).collect();
+            Wanted::read(&text, 5).name.matches(&name);
+        }
         for (p, n) in [("*.mp4 | *.mkv", "film.avi"), ("*.mp4 |", "a.mkv"), ("a b|c", "ab"), ("*.mkv", "film.mp4"), ("film?", "film"), ("a*c*e", "abcd"), ("zo??", "Zoë"), ("ab*ba", "aba"), ("?", "")] {
             assert!(!Pattern::new(p).matches(n), "{p} darf nicht auf {n} passen");
         }

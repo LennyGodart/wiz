@@ -515,6 +515,33 @@ mod tests {
         assert!(t.elsewhere(other) && !t.elsewhere(daten));
         assert_eq!(t.label(other), "NAS:/srv/platte");
         assert_eq!(names(t.kids(t.root)[2]), ["da"]);
+        // verstümmelte Antworten: egal was, nur kein Absturz
+        let whole = format!("{top}{one}{two}");
+        let mut seed = 1u32;
+        let mut any = |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        for _ in 0..4000 {
+            let mut lines: Vec<String> = whole.lines().map(Into::into).collect();
+            for _ in 0..1 + any(4) {
+                let (i, k) = (any(lines.len()), any(lines.len()));
+                match any(4) {
+                    0 => lines.swap(i, k),
+                    1 => lines[i] = lines[k].clone(),
+                    2 => lines[i] = lines[i].chars().take(any(12)).collect(),
+                    _ => {
+                        let mut words: Vec<&str> = lines[i].split(' ').collect();
+                        let w = any(words.len());
+                        words[w] = ["", "0", "-1", "99999999999999999999", "1:1", "1:9", "x", "/", "4294967295", "ß"][any(10)];
+                        lines[i] = words.join(" ");
+                    }
+                }
+            }
+            if let Some(t) = build(&lines.join("\n"), "NAS:/srv") {
+                (0..t.nodes.len() as u32).filter(|&i| t.exists(i) && t.is_under(i, t.root)).for_each(|i| _ = (t.label(i).len(), t.kids(i).len()));
+            }
+        }
         assert!(build("", "x").is_none());
         assert!(build("quatsch", "x").is_none());
         // so antwortete das Skript vor 0.2.3
