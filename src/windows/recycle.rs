@@ -142,19 +142,24 @@ pub fn bin_room(path: &str) -> Option<(u64, u64)> {
 }
 
 /// So viele MB fasst der Papierkorb für diesen Ort höchstens, wie in seinen Eigenschaften eingestellt.
+/// 0, wenn er dort abgeschaltet ist.
 fn limit(path: &str) -> Option<u64> {
     const USER: isize = 0x8000_0001_u32 as i32 as isize;
     const NUMBER: u32 = 0x10;
-    let (mut volume, mut mb, mut len) = ([0u16; 64], 0u32, 4u32);
+    let mut volume = [0u16; 64];
     let root = root(path)?;
     unsafe {
         if GetVolumeNameForVolumeMountPointW(root.as_ptr(), volume.as_mut_ptr(), 64) == 0 {
             return None;
         }
         let volume = String::from_utf16_lossy(&volume);
+        let number = |key: &[u16], name: &str| {
+            let (mut n, mut len) = (0u32, 4u32);
+            (RegGetValueW(USER, key.as_ptr(), wide(name).as_ptr(), NUMBER, null_mut(), (&raw mut n).cast(), &mut len) == 0).then_some(n as u64)
+        };
         let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}", &volume[volume.find('{')?..=volume.find('}')?]);
-        let ok = RegGetValueW(USER, wide(&key).as_ptr(), wide("MaxCapacity").as_ptr(), NUMBER, null_mut(), (&raw mut mb).cast(), &mut len) == 0;
-        ok.then_some(mb as u64)
+        let key = wide(&key);
+        if number(&key, "NukeOnDelete") == Some(1) { Some(0) } else { number(&key, "MaxCapacity") }
     }
 }
 
@@ -170,7 +175,7 @@ pub fn recycle(path: &str, size: u64) -> Result<(), String> {
     }
     // Das merkt Windows erst beim Löschen
     if let Some(mb) = limit(path).filter(|mb| size >> 20 >= *mb) {
-        return Err(format!("{NO_BIN}, der fasst hier höchstens {}", if mb < 1024 { format!("{mb} MB") } else { format!("{} GB", mb / 1024) }));
+        return Err(if mb == 0 { format!("{NO_BIN}, der ist hier abgeschaltet") } else { format!("{NO_BIN}, der fasst hier höchstens {}", if mb < 1024 { format!("{mb} MB") } else { format!("{} GB", mb / 1024) }) });
     }
     let list: [*const c_void; 19] = [
         ask as _, count as _, count as _, quiet as _, done as _, // Anfang und Ende
@@ -200,13 +205,17 @@ pub fn recycle(path: &str, size: u64) -> Result<(), String> {
         if ear.refused.get() {
             return Err(format!("{NO_BIN}, an diesem Ort gibt es keinen"));
         }
+        // Übersprungen liegt es noch da, das meldet Windows auch ohne neuen Ort als Erfolg
+        if ear.lost.get() && std::fs::symlink_metadata(path).is_err() {
+            return Err("Windows hat es endgültig gelöscht statt in den Papierkorb gelegt".into());
+        }
         step(ear.code.get())?;
         step(end)?;
-        if halt != 0 {
+        if halt != 0 || ear.lost.get() {
             return Err(String::new());
         }
     }
-    if ear.lost.get() { Err("Windows hat es endgültig gelöscht statt in den Papierkorb gelegt".into()) } else { Ok(()) }
+    Ok(())
 }
 
 fn words(code: i32) -> String {

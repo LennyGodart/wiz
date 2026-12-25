@@ -321,7 +321,14 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, shut,
     // neu und gleich gesperrt: Vielleicht nur kurz, beim nächsten Mal noch einmal versuchen
     trail.again = shut.clone();
     trail.shut.extend(shut);
-    trail.again.extend(missed.into_iter().filter(|d| nodes[d.1 as usize].name != 0).map(|d| d.0));
+    // inzwischen gesperrt: Was von früher bekannt ist, bleibt stehen
+    for (id, d) in missed {
+        if nodes[d as usize].name != 0 && d != root {
+            nodes[d as usize].tag |= LOCKED;
+            trail.shut.insert(id);
+            trail.again.push(id);
+        }
+    }
     let mut names = NameWriter::new(arena);
     let mut put = |i: usize, parent: u32| {
         let n = Node { parent, name: names.push_str(aside.get(items[i].name)).at, ..items[i] };
@@ -495,6 +502,16 @@ mod tests {
         drop(lock);
         rescan(&mut t, &prog);
         assert_eq!((t.errors, files(&t), locked(&t)), (0, 3, vec![]));
+        // vorher lesbar, jetzt gesperrt: Bekanntes bleibt, und danach zählt auch das Neue
+        fs::write(top.join("b/spaet.dat"), "x").unwrap();
+        let lock = shut("b");
+        rescan(&mut t, &prog);
+        assert_eq!((t.errors, files(&t), locked(&t)), (1, 3, vec!["b".to_owned()]));
+        drop(lock);
+        rescan(&mut t, &prog);
+        assert_eq!((t.errors, files(&t), locked(&t)), (0, 4, vec![]));
+        fs::remove_file(top.join("b/spaet.dat")).unwrap();
+        rescan(&mut t, &prog);
         // aus einem gesperrten Ordner heraus verschoben
         fs::rename(top.join("a/x"), top.join("b/x")).unwrap();
         let lock = shut("a");

@@ -108,6 +108,7 @@ struct Running {
     other: bool,
 }
 
+const SHUT: &str = "Der Ordner ist gesperrt: Darin liegt vielleicht mehr, als wiz anzeigt.";
 const MORE: &str = "Der Scan wurde vorzeitig beendet: Hier liegt vielleicht mehr, als wiz anzeigt.";
 
 /// Größe für die Listen. Hat ein Scan hier nicht alles gelesen, steht es dabei.
@@ -369,7 +370,7 @@ impl Wish {
 
 /// Mehrere Dinge löschen. Was nicht geht, wird nur gezählt.
 fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
-    let (mut bad, mut kept, mut gone) = (None, 0, 0);
+    let (mut bad, mut kept, mut gone, mut unfit) = (None, 0, 0, Vec::new());
     for x in list {
         // Ist die andere inzwischen weg oder verändert, wäre das hier die letzte
         if x.twin.as_ref().is_some_and(|(size, mine, keep, theirs)| !twins::both((&x.path, *mine), (keep, *theirs), *size)) {
@@ -385,6 +386,7 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
         };
         match res {
             Ok(()) => gone += 1,
+            Err(t) if t.no_bin() => unfit.push(t.why),
             Err(t) => {
                 let halt = t.stopped;
                 bad = Some(t.after(bad.take()));
@@ -394,7 +396,7 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
             }
         }
     }
-    Report { res: bad.map_or(Ok(()), Err), kept, gone }
+    Report { res: bad.map_or(Ok(()), Err), kept, gone, unfit }
 }
 
 struct Report {
@@ -403,6 +405,8 @@ struct Report {
     kept: u64,
     /// so viele Einträge der Liste sind ganz weg
     gone: usize,
+    /// gehen nicht in den Papierkorb und liegen noch da: warum
+    unfit: Vec<String>,
 }
 
 struct Deleting {
@@ -2467,11 +2471,14 @@ impl App {
     }
 
     /// Rückfrage vor dem Löschen.
-    /// Geht so viel in den Papierkorb, und was sollte man vorher wissen?
-    fn bin_says(&self, size: u64) -> (bool, Option<String>) {
+    /// Geht das in den Papierkorb, und was sollte man vorher wissen?
+    fn bin_says(&self, t: &Tree, ids: &[u32]) -> (bool, Option<String>) {
+        let one = |&i: &u32| t.alloc(i).max(t.size(i));
+        let size: u64 = ids.iter().map(one).sum();
         match self.room.get() {
             Some((0, _)) => (false, Some("An diesem Ort gibt es keinen Papierkorb, es geht nur endgültig.".into())),
-            Some(&(most, _)) if size >= most => (false, Some(format!("Der Papierkorb fasst hier höchstens {}, es geht nur endgültig.", bytes(most)))),
+            Some(&(most, _)) if ids.iter().all(|i| one(i) >= most) => (false, Some(format!("Der Papierkorb fasst hier höchstens {}, es geht nur endgültig.", bytes(most)))),
+            Some(&(most, _)) if size >= most => (true, Some(format!("Zusammen ist das mehr, als der Papierkorb fasst (höchstens {}). Ein Teil davon wäre endgültig weg.", bytes(most)))),
             Some(&(most, used)) if used + size > most => (true, Some(format!("Im Papierkorb liegen schon {}, er fasst höchstens {}. Windows wirft dafür das Älteste darin endgültig weg.", bytes(used), bytes(most)))),
             _ => (true, None),
         }
@@ -2485,7 +2492,7 @@ impl App {
             return self.confirm_all(ctx, t, ask, acts);
         }
         let (id, forever) = (ask.ids[0], ask.forever);
-        let (fits, warn) = if forever { (false, None) } else { self.bin_says(t.alloc(id).max(t.size(id))) };
+        let (fits, warn) = if forever { (false, None) } else { self.bin_says(t, &[id]) };
         let what = if t.is_dir(id) { "Ordner" } else { "Datei" };
         let title = match (forever, fits) {
             (true, _) => format!("{what} endgültig löschen"),
@@ -2507,8 +2514,8 @@ impl App {
             if let Some(warn) = &warn {
                 ui.label(egui::RichText::new(warn).color(th.danger));
             }
-            if t.partly(id) {
-                ui.label(egui::RichText::new(MORE).color(th.danger));
+            if t.partly(id) || t.locked(id) {
+                ui.label(egui::RichText::new(if t.locked(id) { SHUT } else { MORE }).color(th.danger));
             }
         };
         let close = dialog(ctx, &th, &title, body, |ui, _| {
@@ -2538,7 +2545,7 @@ impl App {
         let ids: Vec<u32> = ask.ids.iter().copied().filter(|&i| t.exists(i)).collect();
         // Geleerte Zwischenspeicher im Papierkorb brächten keinen Platz
         let bin = !ids.iter().any(|&i| ask.tidy && self.tidy.inside(i) || clean::note(t, i).is_some());
-        let (fits, warn) = if bin { self.bin_says(ids.iter().map(|&i| t.alloc(i).max(t.size(i))).sum()) } else { (false, None) };
+        let (fits, warn) = if bin { self.bin_says(t, &ids) } else { (false, None) };
         let twins = ask.tidy && self.tidy.any_twin(&ids);
         let title = if ids.len() == 1 { "1 Eintrag löschen".to_owned() } else { format!("{} Einträge löschen", num(ids.len() as u64)) };
         let body = |ui: &mut Ui| {
@@ -2684,7 +2691,7 @@ impl App {
             });
             let res = closed.and_then(|()| if forever { remove::forever(&path, &j) } else { remove::to_bin(&path, size) });
             let gone = res.is_ok() as usize;
-            let _ = tx.send(Report { res, kept: 0, gone });
+            let _ = tx.send(Report { res, kept: 0, gone, unfit: vec![] });
             c.request_repaint();
         });
         self.bin = Some(Deleting { wish: w, since, job, rx });
@@ -2706,7 +2713,7 @@ impl App {
     }
 
     /// `done`: so viele Dateien sind weg.
-    fn removed(&mut self, w: Wish, Report { res, kept, .. }: Report, done: u64) {
+    fn removed(&mut self, w: Wish, Report { res, kept, unfit, .. }: Report, done: u64) {
         let fresh = w.version == self.version;
         if w.several() {
             // von manchem bleibt der Ordner oder etwas Benutztes übrig: nachsehen statt rechnen
@@ -2715,13 +2722,13 @@ impl App {
             if self.sel.iter().chain(&self.more).any(|i| w.ids.contains(i)) {
                 self.pick(None);
             }
-            let (left, nobin) = match res {
-                Ok(()) => (0, None),
+            let left = match res {
+                Ok(()) => 0,
                 Err(t) if t.stopped => return self.say("Löschen abgebrochen", false),
-                Err(t) => (t.left, t.no_bin().then_some(t.why)),
+                Err(t) => t.left,
             };
             let what = if w.forever { "gelöscht" } else { "im Papierkorb" };
-            let mut s = match (kept, left) {
+            let mut s = match (kept, left + unfit.len() as u64) {
                 (0, 0) => format!("{} {what}, {}", w.name, bytes(w.size)),
                 _ if done == 0 => "Nichts gelöscht".into(),
                 (0, _) => format!("{} {what}", w.name),
@@ -2730,9 +2737,10 @@ impl App {
             if kept > 0 {
                 s += &format!(". Von {} hat sich die andere Kopie geändert, darum bleiben sie", files(kept));
             }
-            if let Some(why) = nobin {
-                s += &if left == 1 { format!(". 1 Eintrag bleibt: {why}") } else { format!(". {} Einträge bleiben: {why}", num(left)) };
-            } else if left > 0 {
+            if let Some(why) = unfit.first() {
+                s += &if unfit.len() == 1 { format!(". 1 Eintrag bleibt: {why}") } else { format!(". {} Einträge bleiben: {why}", num(unfit.len() as u64)) };
+            }
+            if left > 0 {
                 s += &if left == 1 { ". 1 Datei ist in Benutzung oder gesperrt und bleibt".into() } else { format!(". {} sind in Benutzung oder gesperrt und bleiben", files(left)) };
             }
             return self.say(s, false);
@@ -4381,7 +4389,8 @@ mod tests {
         let id = s.id("gross");
         let target = Target { path: s.dir.join("gross").display().to_string(), files: 2, size: 1_200_000, inside: false, twin: None, note: None };
         let wish = |s: &Stage, list: Vec<Target>| Wish { ids: vec![id; list.len()], version: s.app.version, list, name: "gross".into(), dir: true, files: 2, size: 1_200_000, forever: false, tidy: false };
-        let no = || Report { res: Err(Trouble { why: format!("{}, an diesem Ort gibt es keinen", remove::NO_BIN), left: 1, ..Default::default() }), kept: 0, gone: 0 };
+        let why = format!("{}, an diesem Ort gibt es keinen", remove::NO_BIN);
+        let no = || Report { res: Err(Trouble { why: why.clone(), left: 1, ..Default::default() }), kept: 0, gone: 0, unfit: vec![] };
         let w = wish(&s, vec![target.clone()]);
         s.app.removed(w, no(), 0);
         s.step(vec![]);
@@ -4399,9 +4408,10 @@ mod tests {
         s.key(K::Escape);
         assert!(s.app.ask.is_none());
         // schon vorher bekannt: im Netz, zu groß, und wenn dafür Altes hinausfliegt
-        let size = { let t = &s.app.data.as_ref().unwrap().tree; t.alloc(id).max(t.size(id)) };
-        for ids in [vec![id], vec![id, s.id("klein")]] {
-            for (room, want, button) in [(None, "", true), (Some((0, 0)), "gibt es keinen Papierkorb", false), (Some((size, 0)), "fasst hier höchstens", false), (Some((size * 3, size * 2 + 1)), "das Älteste", true), (Some((size * 9, size)), "", true)] {
+        let size = |id: u32| { let t = &s.app.data.as_ref().unwrap().tree; t.alloc(id).max(t.size(id)) };
+        let (both, small, size) = (vec![id, s.id("klein")], size(s.id("klein")), size(id));
+        for ids in [vec![id], both.clone()] {
+            for (room, want, button) in [(None, "", true), (Some((0, 0)), "gibt es keinen Papierkorb", false), (Some((small, 0)), "fasst hier höchstens", false), (Some((size * 3, size * 2 + 1)), "das Älteste", true), (Some((size * 9, size)), "", true)] {
                 s.app.act(&s.ctx.clone(), Act::Ask(Ask { ids: ids.clone(), forever: false, tidy: false }));
                 if let Some(x) = room {
                     s.app.room.set(x).unwrap();
@@ -4414,9 +4424,18 @@ mod tests {
                 s.key(K::Escape);
             }
         }
+        // jedes für sich passt hinein, zusammen nicht
+        s.app.act(&s.ctx.clone(), Act::Ask(Ask { ids: both, forever: false, tidy: false }));
+        s.app.room.set((size + 1, 0)).unwrap();
+        s.step(vec![]);
+        let said = texts(&s.step(vec![]));
+        assert!(said.contains("Zusammen ist das mehr") && said.contains("\nIn den Papierkorb\n"), "{said}");
+        s.key(K::Escape);
         let w = wish(&s, vec![target.clone(), target]);
-        s.app.removed(w, no(), 1);
-        assert!(s.app.note.as_ref().is_some_and(|n| n.0.contains("1 Eintrag bleibt: geht nicht in den Papierkorb")), "{:?}", s.app.note.as_ref().map(|n| &n.0));
+        let open = Err(Trouble { why: "wird gerade benutzt".into(), left: 3, ..Default::default() });
+        s.app.removed(w, Report { res: open, kept: 0, gone: 1, unfit: vec![why] }, 1);
+        let note = &s.app.note.as_ref().unwrap().0;
+        assert!(note.contains("1 Eintrag bleibt: geht nicht in den Papierkorb") && note.contains("3 Dateien sind in Benutzung"), "{note}");
     }
 
     #[cfg(windows)]
