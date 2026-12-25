@@ -864,7 +864,7 @@ impl App {
 
     /// Suche und Filter über alle Dateien (bei Textsuche auch Ordner).
     fn find(&self, d: &Data) -> Hits {
-        let t = &d.tree;
+        let (t, start) = (&d.tree, Instant::now());
         let (q, focus, sort) = (self.query.trim(), self.focus, self.sort[Tab::Files as usize]);
         let want = Pattern::new(q);
         let mut all: Vec<(u64, u32)> = t
@@ -902,6 +902,7 @@ impl App {
             all.truncate(SHOWN);
         }
         all.par_sort_unstable_by(order);
+        wiz::prof("Suche", start.elapsed());
         Hits { ids: all.into_iter().map(|x| x.1).collect(), count, sum }
     }
 
@@ -1700,8 +1701,8 @@ impl App {
         if let Some(run) = &self.run {
             title_bar(ui, &th, bar, &format!("{} wird gescannt", run.path));
             left(ui, x, r.min.y + 58.0, &format!("{} s", secs(run.since.elapsed().as_secs_f64())), strong(32.0), th.text, w);
-            let (done, total) = (run.prog.done.load(Relaxed), run.prog.total.load(Relaxed));
-            progress(ui, &th, Rect::from_min_size(pos2(x, r.min.y + 88.0), vec2(w, 22.0)), (total > 0).then(|| done as f32 / total as f32));
+            let done = run.prog.done.load(Relaxed);
+            progress(ui, &th, Rect::from_min_size(pos2(x, r.min.y + 88.0), vec2(w, 22.0)), run.prog.share());
             // ein Server meldet sich erst, wenn er fertig ist
             let what = if cfg!(windows) && done == 0 && !run.path.contains('\\') { "Wenn Shellport nachfragt, bitte dort freigeben".into() } else { format!("{} Einträge gelesen", num(done)) };
             left(ui, x, r.min.y + 132.0, &what, font(13.0), th.soft, w - 110.0);
@@ -2025,6 +2026,15 @@ impl eframe::App for App {
 
 impl App {
     fn frame(&mut self, ui: &mut Ui) {
+        let start = Instant::now();
+        self.paint(ui);
+        // länger als ein Bild auf einem 60-Hz-Schirm
+        if start.elapsed().as_millis() > 16 {
+            wiz::prof("Bild gezeichnet", start.elapsed());
+        }
+    }
+
+    fn paint(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll();
         let d = self.data.clone();

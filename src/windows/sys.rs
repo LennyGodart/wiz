@@ -360,6 +360,11 @@ pub struct DriveInfo {
     pub free: u64,
 }
 
+/// So viele Einträge hat das Laufwerk; das sagt Windows vorher nicht.
+pub fn entries(_: &std::path::Path) -> u64 {
+    0
+}
+
 /// Angaben zu einem ganzen Laufwerk (`C:\\`), sonst None.
 pub fn drive_info(root: &str) -> Option<DriveInfo> {
     let letter = root.chars().next().filter(|c| root.len() == 3 && c.is_ascii_alphabetic() && root.ends_with(":\\"))?.to_ascii_uppercase();

@@ -202,6 +202,12 @@ pub fn drive_info(root: &str) -> Option<DriveInfo> {
     Some(DriveInfo { root: root.into(), name: name.into(), label: root.into(), fs: m.fs, total: f_blocks * f_frsize, free: f_bavail * f_frsize })
 }
 
+/// So viele Einträge hat das Laufwerk, 0 = unbekannt: in einem Unterordner, und btrfs zählt sie nicht.
+pub fn entries(root: &Path) -> u64 {
+    let whole = mounts().iter().any(|m| Path::new(&m.at) == root);
+    statvfs(root).ok().filter(|_| whole).map_or(0, |v| v.f_files.saturating_sub(v.f_ffree))
+}
+
 /// Hängt unter diesem Pfad ein eigenes Laufwerk?
 pub fn mounted_below(path: &Path) -> Option<String> {
     mounts().into_iter().map(|m| m.at).find(|m| Path::new(m).starts_with(path))

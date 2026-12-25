@@ -130,6 +130,7 @@ impl std::ops::DerefMut for Buf {
 
 /// Zum Lesen öffnen, ohne dass etwas aus der Cloud geladen wird. Hat sie sich seit dem Scan geändert, zählt
 /// sie nicht mit. `raw` liest unter Windows am Zwischenspeicher vorbei: schneller, und er bleibt, wie er ist.
+#[cfg_attr(not(windows), allow(unused_variables))]
 fn open(f: &One, size: u64, raw: bool) -> Option<File> {
     let mut o = File::options();
     o.read(true);

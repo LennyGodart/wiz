@@ -146,6 +146,7 @@ pub(crate) fn folder(path: &str, all: &Shared, known: Option<&dyn Fn(u64, &str) 
     let (p, e) = w.position();
     SPOT.set((key, p, e));
     all.prog.done.fetch_add(items.len() as u64, Relaxed);
+    all.prog.room.fetch_add(items.iter().map(|n| n.alloc).sum(), Relaxed);
     let subs = dirs.into_par_iter().map(|(at, id, name)| Sub { at, id, inside: name.map(|n| folder(&join(path, &n), all, None)) }).collect();
     Folder { items, subs, bad: !ok }
 }

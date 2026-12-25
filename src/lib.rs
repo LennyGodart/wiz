@@ -60,6 +60,10 @@ pub struct Progress {
     pub done: AtomicU64,
     /// erwartete Einträge, 0 = unbekannt
     pub total: AtomicU64,
+    /// Platz, den die gelesenen Einträge belegen
+    pub room: AtomicU64,
+    /// so viel ist auf dem Laufwerk belegt, 0 = unbekannt
+    pub used: AtomicU64,
     /// der wievielte Schritt gerade gezählt wird, wenn eine Arbeit mehrere hat
     pub step: AtomicU32,
     /// abbrechen, das Ergebnis will niemand mehr
@@ -67,6 +71,13 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// Anteil, der schon geschafft ist. Ist die Zahl der Einträge unbekannt, zählt der belegte Platz.
+    pub fn share(&self) -> Option<f32> {
+        let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        let part = |a: u64, b: u64| (b > 0).then(|| (a as f32 / b as f32).min(1.0));
+        part(get(&self.done), get(&self.total)).or_else(|| part(get(&self.room), get(&self.used)))
+    }
+
     /// Als `?` in jede längere Schleife.
     pub fn go_on(&self) -> Result<(), String> {
         if self.stop.load(Ordering::Relaxed) { Err("Scan gestoppt".into()) } else { Ok(()) }
@@ -153,9 +164,9 @@ pub fn scan(path: &str, prog: &Progress) -> Result<Tree, String> {
         }
     }
     // der abgebrochene Versuch hat vielleicht schon gezählt
-    for n in [&prog.done, &prog.total] {
-        n.store(0, Ordering::Relaxed);
-    }
+    prog.done.store(0, Ordering::Relaxed);
+    prog.total.store(sys::entries(&folder), Ordering::Relaxed);
+    prog.used.store(sys::drive_info(&folder.to_string_lossy()).map_or(0, |d| d.total.saturating_sub(d.free)), Ordering::Relaxed);
     walk::scan(&folder, prog, start, method)
 }
 
