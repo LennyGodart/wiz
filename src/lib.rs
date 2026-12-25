@@ -99,11 +99,30 @@ pub fn init_pool() {
 
 /// Eingabe -> Pfad. „C:“ allein hieße „aktueller Ordner auf C:“, gemeint ist das ganze Laufwerk.
 pub fn fix_drive(input: &str) -> PathBuf {
-    let clean = input.trim().trim_matches('"');
+    let clean = &spelled(input.trim().trim_matches('"'));
     match clean.as_bytes() {
         [letter, b':'] if cfg!(windows) && letter.is_ascii_alphabetic() => format!("{clean}\\").into(),
         _ => clean.into(),
     }
+}
+
+/// `%TEMP%\x` und `~/x` ausschreiben. Was es nicht gibt, bleibt stehen, `%` darf auch im Namen vorkommen.
+fn spelled(path: &str) -> String {
+    let own = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    if let (Some(rest), Ok(own)) = (path.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with(['/', '\\'])), own) {
+        return own + rest;
+    }
+    let mut out = String::new();
+    let mut rest = path;
+    while let Some((before, after)) = rest.split_once('%').filter(|_| cfg!(windows)) {
+        out += before;
+        let known = after.split_once('%').and_then(|(name, more)| Some((std::env::var(name).ok().filter(|_| !name.is_empty())?, more)));
+        match known {
+            Some((value, more)) => (out, rest) = (out + &value, more),
+            None => (out, rest) = (out + "%", after),
+        }
+    }
+    out + rest
 }
 
 /// Gespeicherte MFT statt eines Laufwerks, zum Nachstellen von Fehlern.
@@ -290,6 +309,22 @@ mod tests {
         assert!(first.len() > 15);
         for _ in 0..20 {
             assert_eq!(once(), first);
+        }
+    }
+
+    #[test]
+    fn pfade_ausschreiben() {
+        let own = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap();
+        assert_eq!(fix_drive(" ~ "), PathBuf::from(&own));
+        assert_eq!(fix_drive("~/x"), PathBuf::from(format!("{own}/x")));
+        for same in ["PROGRA~1", "~x", "100 % sicher", "50%", "%", "%%", "a%gibt es nicht%b", "%a%b%c"] {
+            assert_eq!(fix_drive(same), PathBuf::from(same));
+        }
+        if cfg!(windows) {
+            let system = std::env::var("SystemRoot").unwrap();
+            assert_eq!(fix_drive("\"%systemroot%\\Fonts\""), PathBuf::from(format!("{system}\\Fonts")));
+            assert_eq!(fix_drive("9% %SystemRoot%"), PathBuf::from(format!("9% {system}")));
+            assert_eq!(fix_drive("%SystemDrive%"), PathBuf::from(format!("{}\\", std::env::var("SystemDrive").unwrap())));
         }
     }
 

@@ -138,6 +138,11 @@ fn start(path: &str, metric: Metric, old: Option<Arc<Data>>, ctx: Arc<OnceLock<e
     let (p, pr) = (path.to_owned(), prog.clone());
     std::thread::spawn(move || {
         let image = wiz::is_image(&p);
+        // „Als Pfad kopieren“ im Explorer: Bei einer Datei ist ihr Ordner gemeint
+        let p = match std::path::Path::new(&wiz::fix_drive(&p)) {
+            f if !image && f.is_file() => f.parent().map_or(p, |up| up.display().to_string()),
+            _ => p,
+        };
         // Eintragen und Löschen gehen nur, wenn den alten Stand sonst niemand hält: gleich wieder loslassen
         let (from, r) = match old.filter(|_| !image) {
             Some(d) => (d.tree.root_path.to_string_lossy().into_owned(), wiz::changes(&d.tree, &pr)),
@@ -2936,6 +2941,9 @@ fn main() -> eframe::Result {
     #[cfg(windows)]
     let ask = !std::env::args().any(|a| a == "--ohne-admin");
     let path = path.unwrap_or_else(|| if cfg!(windows) { std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()) } else { "/".into() });
+    let path = if wiz::is_image(&path) { path } else { wiz::fix_drive(&path).display().to_string() };
+    // als Admin startet wiz in einem anderen Ordner, `.` wäre dann etwas anderes. `NAS:/volume1` ist ein Server
+    let path = std::path::absolute(&path).ok().filter(|_| !path.contains(':') && !path.starts_with(['/', '\\']) && std::path::Path::new(&path).exists()).map_or(path, |p| p.display().to_string());
     // Nur mit Adminrechten lässt sich die Platte direkt lesen. Wer ablehnt, bekommt den langsamen Weg.
     #[cfg(windows)]
     if ask && !sys::is_admin() && sys::relaunch_admin(&arguments(&path)) {
@@ -2943,7 +2951,6 @@ fn main() -> eframe::Result {
     }
     wiz::init_pool();
     let ctx = Arc::new(OnceLock::new());
-    let path = if wiz::is_image(&path) { path } else { wiz::fix_drive(&path).display().to_string() };
     let run = start(&path, Metric::Alloc, None, ctx.clone());
     let first = std::rc::Rc::new(std::cell::RefCell::new(Some((path, run, ctx))));
     let open = |renderer| {
@@ -3636,6 +3643,17 @@ mod tests {
     }
 
     /// Stürzt der Scan ab, bleibt der alte Stand stehen, und es geht weiter.
+    /// „Als Pfad kopieren“ im Explorer liefert auch Dateien, mit Anführungszeichen. Gemeint ist der Ordner.
+    #[test]
+    fn datei_im_pfadfeld() {
+        let mut s = Stage::new("datei");
+        let ctx = s.ctx.clone();
+        s.app.act(&ctx, Act::Scan(format!("\"{}\"", s.dir.join("gross/innen/film.mp4").display())));
+        s.settle();
+        let d = s.app.data.as_ref().unwrap();
+        assert_eq!((&d.tree.root_path, &s.app.input), (&s.dir.join("gross/innen"), &d.path));
+    }
+
     #[test]
     fn scan_abgestuerzt() {
         let mut s = Stage::new("absturz");
