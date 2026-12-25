@@ -14,10 +14,12 @@ const GAMES: &str = "Spiele";
 const GAME: u64 = if cfg!(test) { 1 << 20 } else { games::LEAST };
 
 /// Was aufgeklappt ist; Gruppen am Namen, gleiche Dateien an der ersten.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Fold {
     Group(&'static str),
     Set(u32),
+    /// gleiche Ordner, an der Prüfsumme ihrer Nummern
+    Folders(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -26,8 +28,13 @@ enum Line {
     /// (Gruppe, Knoten)
     Item(usize, u32),
     Twins,
-    Set(usize),
-    Copy(u32),
+    /// Ordner mit denselben Dateien
+    Folders(usize),
+    /// (Zeile `Folders`, der wievielte Ordner)
+    Side(usize, usize),
+    /// `true`: eingerückt unter `Folders`
+    Set(usize, bool),
+    Copy(u32, bool),
     Games,
     Game(usize),
 }
@@ -55,6 +62,12 @@ struct Game {
 pub struct Tidy {
     groups: Option<Vec<Group>>,
     found: Option<Found>,
+    /// was sich in `found` zu ganzen Ordnern zusammenfassen lässt
+    folders: Vec<twins::Folders>,
+    /// diese Ordner und alle übrigen Gruppen, das meiste zuerst
+    order: Vec<twins::Row>,
+    /// Datei -> Gruppe
+    whose: HashMap<u32, usize>,
     job: Option<(Arc<Progress>, Receiver<Result<Found, String>>)>,
     /// was lange niemand gespielt hat, zuerst. Nachgesehen wird im Hintergrund, sobald der Reiter offen ist
     games: Option<Vec<Game>>,
@@ -172,6 +185,7 @@ impl Tidy {
         self.halt();
         self.forget_games();
         (self.groups, self.found) = (None, None);
+        self.arrange(None);
         self.marks.clear();
     }
 
@@ -211,6 +225,20 @@ impl Tidy {
             f.sets.iter_mut().for_each(|s| s.files.retain(|f| f.here(t, s.size)));
             f.sets.retain(|s| s.files.len() > 1);
         }
+        self.arrange(Some(t));
+    }
+
+    /// `found` ist neu oder kleiner geworden.
+    fn arrange(&mut self, t: Option<&Tree>) {
+        self.folders = t.map_or(vec![], |t| twins::folders(t, self.sets()));
+        self.whose = self.sets().iter().enumerate().flat_map(|(i, s)| s.files.iter().map(move |f| (f.id, i))).collect();
+        self.order = twins::rows(self.sets(), &self.folders);
+    }
+
+    fn fold(&self, i: usize) -> Fold {
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&self.folders[i].tops, &mut h);
+        Fold::Folders(std::hash::Hasher::finish(&h))
     }
 
     fn ready(&mut self, t: &Tree) -> &[Group] {
@@ -258,6 +286,7 @@ impl Tidy {
     fn find(&mut self, t: &Tree, ctx: &egui::Context) {
         self.halt();
         self.found = None;
+        self.arrange(None);
         self.prune();
         let (prog, (tx, rx), ctx) = (Arc::new(Progress::default()), channel(), ctx.clone());
         let (search, p) = (Search::new(t, t.root, now()), prog.clone());
@@ -282,10 +311,24 @@ impl Tidy {
         }
         out.push(Line::Twins);
         if self.open.contains(&Fold::Group(TWINS)) {
-            for (i, s) in self.sets().iter().enumerate() {
-                out.push(Line::Set(i));
-                if self.open.contains(&Fold::Set(s.files[0].id)) {
-                    out.extend(s.files.iter().map(|f| Line::Copy(f.id)));
+            let set = |i: usize, deep: bool, out: &mut Vec<Line>| {
+                let files = &self.sets()[i].files;
+                out.push(Line::Set(i, deep));
+                if self.open.contains(&Fold::Set(files[0].id)) {
+                    out.extend(files.iter().map(|f| Line::Copy(f.id, deep)));
+                }
+            };
+            for &l in &self.order {
+                match l {
+                    twins::Row::Set(i) => set(i, false, &mut out),
+                    twins::Row::Folders(i) => {
+                        out.push(Line::Folders(i));
+                        if self.open.contains(&self.fold(i)) {
+                            let f = &self.folders[i];
+                            out.extend((0..f.tops.len()).map(|k| Line::Side(i, k)));
+                            f.sets.iter().for_each(|&s| set(s, true, &mut out));
+                        }
+                    }
                 }
             }
         }
@@ -303,10 +346,24 @@ impl Tidy {
     fn mark(&mut self, l: Line, on: bool) {
         let ids: Vec<u32> = match l {
             Line::Group(g) => self.groups.as_ref().map_or(vec![], |all| all[g].ids.clone()),
-            Line::Item(_, id) | Line::Copy(id) => vec![id],
-            // nicht alle auf einmal: Kopien in Projekten und Spielen sind oft Absicht
-            Line::Twins | Line::Games | Line::Game(_) => vec![],
-            Line::Set(s) => self.sets()[s].files[on as usize..].iter().map(|f| f.id).collect(),
+            Line::Item(_, id) | Line::Copy(id, _) => vec![id],
+            // nicht alle auf einmal: Kopien in Projekten und Spielen sind oft Absicht. Und in welchem Ordner
+            // sie bleiben sollen, weiß nur, wer ankreuzt
+            Line::Twins | Line::Folders(_) | Line::Games | Line::Game(_) => vec![],
+            Line::Side(i, k) => {
+                let f = &self.folders[i];
+                if on {
+                    // die Dateien in diesem Ordner sollen weg, also bleiben sie in einem anderen
+                    let other = &f.files[(k == 0) as usize];
+                    for (n, &keep) in other.iter().enumerate() {
+                        if (0..f.files.len()).all(|x| x == k || self.marks.contains(&f.files[x][n])) {
+                            self.marks.remove(&keep);
+                        }
+                    }
+                }
+                f.files[k].clone()
+            }
+            Line::Set(s, _) => self.sets()[s].files[on as usize..].iter().map(|f| f.id).collect(),
         };
         for &i in &ids {
             if on { self.marks.insert(i) } else { self.marks.remove(&i) };
@@ -357,8 +414,8 @@ impl Tidy {
     /// Zu einer doppelten Datei eine, die bleibt, auch wenn `gone` mitsamt Inhalt verschwindet:
     /// (Größe, sie selbst, die andere). Err: Sie wäre die letzte.
     pub fn other(&self, t: &Tree, id: u32, gone: &HashSet<u32>) -> Result<Option<(u64, Twin, Twin)>, ()> {
-        let find = |s: &twins::Set| Some((s.size, s.files.iter().copied().find(|f| f.id == id)?));
-        let Some((s, (size, me))) = self.sets().iter().find_map(|s| Some((s, find(s)?))) else { return Ok(None) };
+        let Some(s) = self.whose.get(&id).map(|&i| &self.sets()[i]) else { return Ok(None) };
+        let Some(me) = s.files.iter().copied().find(|f| f.id == id) else { return Ok(None) };
         let goes = |mut i: u32| loop {
             if gone.contains(&i) {
                 break true;
@@ -368,12 +425,12 @@ impl Tidy {
             }
             i = t.nodes[i as usize].parent;
         };
-        s.files.iter().find(|f| !goes(f.id)).map(|&keep| Some((size, me, keep))).ok_or(())
+        s.files.iter().find(|f| !goes(f.id)).map(|&keep| Some((s.size, me, keep))).ok_or(())
     }
 
     /// Sind doppelte Dateien dabei?
     pub fn any_twin(&self, ids: &[u32]) -> bool {
-        self.sets().iter().any(|s| s.files.iter().any(|f| ids.contains(&f.id)))
+        ids.iter().any(|i| self.whose.contains_key(i))
     }
 }
 
@@ -441,12 +498,40 @@ impl App {
                 };
                 View { key: key.with(TWINS), level: 0.0, name: TWINS.into(), below, size, side, tick: None, fold: (!sets.is_empty()).then_some(Fold::Group(TWINS)), id: None }
             }
-            Line::Set(i) => {
+            Line::Folders(i) => {
+                let f = &y.folders[i];
+                let up = |i: u32| t.nodes[i as usize].parent;
+                let names: Vec<&str> = f.tops.iter().map(|&i| t.name(i)).collect();
+                let name = match names[..] {
+                    [a, b] => format!("{a} und {b}"),
+                    [a, b, c] => format!("{a}, {b} und {c}"),
+                    _ => format!("{}, {} und {} weitere Ordner", names[0], names[1], names.len() - 2),
+                };
+                let place = if f.tops.iter().all(|&i| up(i) == up(f.tops[0])) { format!(" in {}", t.label(up(f.tops[0]))) } else { String::new() };
+                let below = format!("{} gleiche Dateien{place}", num(f.sets.len() as u64));
+                View { key: key.with(y.fold(i)), level: 1.0, name, below, size: Some(f.spare), side: "zu viel".into(), tick: None, fold: Some(y.fold(i)), id: None }
+            }
+            Line::Side(i, k) => {
+                let f = &y.folders[i];
+                let (top, list) = (f.tops[k], &f.files[k]);
+                View {
+                    key: key.with((y.fold(i), k)),
+                    level: 2.0,
+                    name: format!("Die Kopien in {}", t.name(top)),
+                    below: t.label(top),
+                    size: Some(list.iter().map(|&i| t.alloc(i)).sum()),
+                    side: files(list.len() as u64),
+                    tick: Some(y.state(list.iter().copied(), 0)),
+                    fold: None,
+                    id: Some(top),
+                }
+            }
+            Line::Set(i, deep) => {
                 let s = &y.sets()[i];
                 let (first, n) = (s.files[0].id, s.files.len());
                 View {
                     key: key.with(("satz", first)),
-                    level: 1.0,
+                    level: 1.0 + deep as u8 as f32,
                     name: t.name(first).into(),
                     below: format!("{n} mal vorhanden, je {}", bytes(s.size)),
                     size: Some(s.spare()),
@@ -471,7 +556,7 @@ impl App {
                 let side = if g.gain > 0 { format!("Packen spart {}", bytes(g.gain)) } else { String::new() };
                 View { key: key.with(("spiel", g.id)), level: 1.0, name, below, size: Some(t.alloc(g.id)), side, tick: None, fold: None, id: Some(g.id) }
             }
-            Line::Copy(id) => View { key: key.with(("kopie", id)), level: 2.0, name: t.name(id).into(), below: t.label(t.nodes[id as usize].parent), size: None, side: date(id), tick: Some(y.state([id].into_iter(), 0)), fold: None, id: Some(id) },
+            Line::Copy(id, deep) => View { key: key.with(("kopie", id)), level: 2.0 + deep as u8 as f32, name: t.name(id).into(), below: t.label(t.nodes[id as usize].parent), size: None, side: date(id), tick: Some(y.state([id].into_iter(), 0)), fold: None, id: Some(id) },
         }
     }
 
@@ -565,6 +650,8 @@ impl App {
         let box_at = pos2(x, y1);
         if let Some(s) = v.tick {
             tick(ui, &th, box_at, s);
+        } else if matches!(l, Line::Folders(_)) {
+            Sign::Folder.paint(ui.painter(), box_at, 15.0, th.folder);
         }
         x += 20.0;
         if let Some(id) = v.id {
@@ -630,7 +717,8 @@ impl App {
         if resp.clicked() {
             let near = resp.interact_pointer_pos().is_some_and(|q| (q.x - box_at.x).abs() < 11.0);
             match (v.tick, v.fold, v.id) {
-                (Some(s), ..) if near => todo.push(Do::Mark(l, s != Tick::On)),
+                // die ganze Zeile: Wäre hier der Ordner ausgewählt, nähme Entf auch alles andere darin mit
+                (Some(s), ..) if near || matches!(l, Line::Side(..)) => todo.push(Do::Mark(l, s != Tick::On)),
                 (_, Some(f), _) => todo.push(Do::Fold(f)),
                 (.., Some(id)) => acts.push(Act::Pick(id)),
                 _ => {}
@@ -640,7 +728,11 @@ impl App {
             if resp.double_clicked() {
                 acts.push(Act::Explorer(id));
             }
-            self.row_menu(&resp, t, id, acts);
+            if matches!(l, Line::Side(..)) {
+                resp.on_hover_text(format!("{}\nDoppelklick öffnet den Ordner", v.below));
+            } else {
+                self.row_menu(&resp, t, id, acts);
+            }
         } else if cut {
             resp.on_hover_text(&v.below);
         }
@@ -816,13 +908,121 @@ mod tests {
         assert_eq!(list(&mut s), want(false), "schon gepackt");
     }
 
+    /// Zwei Fassungen eines Ordners: eine Zeile, und mit einem Haken sind die Kopien aus einer davon weg.
+    #[test]
+    fn gleiche_ordner_auf_einmal() {
+        let mut s = Stage::set("fassungen", |d| {
+            for (n, p) in ["x/eins.bin", "x/zwei.bin", "drei.bin", "allein.bin"].iter().enumerate() {
+                for top in ["Dev", "Prod"] {
+                    let p = d.join(top).join(p);
+                    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    // `allein` ist in jedem Ordner anders
+                    std::fs::write(p, vec![n as u8 + if n == 3 { top.len() as u8 } else { 0 }; 2 << 20]).unwrap();
+                }
+            }
+        });
+        search(&mut s);
+        s.app.tab = Tab::Tidy;
+        s.step(vec![]);
+        s.step(vec![]);
+        let shown = |s: &Stage| s.app.tidy.lines().iter().filter(|l| matches!(l, Line::Folders(_) | Line::Side(..) | Line::Set(..))).count();
+        assert_eq!((s.app.tidy.sets().len(), shown(&s)), (3, 1));
+        let row = s.app.tidy.fold(0);
+        click(&mut s, row, 80.0);
+        assert_eq!(shown(&s), 1 + 2 + 3);
+        let marked = |s: &Stage, top: &str| {
+            let t = &s.app.data.as_ref().unwrap().tree;
+            (s.app.tidy.marks.len(), s.app.tidy.marks.iter().filter(|&&i| t.is_under(i, s.id(top))).count())
+        };
+        // hier löschen, doch lieber dort, und wieder keins von beiden. Die ganze Zeile zählt, ausgewählt ist
+        // der Ordner nie: Entf nähme sonst auch mit, was es nur dort gibt
+        click(&mut s, (row, 0usize), 200.0);
+        assert_eq!(marked(&s, "Dev"), (3, 3));
+        assert_eq!(s.app.sel, None);
+        click(&mut s, (row, 1usize), 74.0);
+        assert_eq!(marked(&s, "Prod"), (3, 3));
+        click(&mut s, (row, 1usize), 74.0);
+        assert_eq!(marked(&s, "Prod"), (0, 0));
+        // eine davon einzeln, dann der Rest: Die einzelne bleibt dafür im anderen Ordner
+        let one = s.app.tidy.folders[0].files[0][1];
+        s.app.tidy.mark(Line::Copy(one, true), true);
+        click(&mut s, (row, 1usize), 74.0);
+        assert_eq!(marked(&s, "Prod"), (3, 3));
+
+        let (ctx, ids) = (s.ctx.clone(), s.app.tidy.chosen(&s.app.data.as_ref().unwrap().tree));
+        s.app.act(&ctx, Act::Delete(Ask { ids, forever: true, tidy: true }));
+        finish_delete(&mut s);
+        let there = |top: &str| ["x/eins.bin", "x/zwei.bin", "drei.bin", "allein.bin"].map(|p| s.dir.join(top).join(p).exists());
+        assert_eq!((there("Dev"), there("Prod")), ([true; 4], [false, false, false, true]));
+        assert!(s.app.tidy.folders.is_empty() && s.app.tidy.sets().is_empty() && shown(&s) == 0);
+    }
+
+    /// Wild ankreuzen, auf- und zuklappen, dazwischen verschwinden Dateien: Von jedem Inhalt bleibt immer
+    /// eine Kopie, und was angekreuzt ist, steht auch in der Liste.
+    #[test]
+    fn eine_kopie_bleibt_immer() {
+        let mut s = Stage::set("bleibt", |d| {
+            for (n, places) in [&["a", "b", "b/alt"][..], &["a", "b", "b/alt"], &["b", "a", "b/alt"], &["a", "b"], &["a", "b"], &["a", "b"], &["c", "b"], &["c", "c/node_modules"], &["a/node_modules", "b", "c"]].iter().enumerate() {
+                for (k, p) in places.iter().enumerate() {
+                    std::fs::create_dir_all(d.join(p)).unwrap();
+                    std::fs::write(d.join(p).join(if n == 6 { format!("{n}-{k}") } else { n.to_string() }), vec![n as u8; (1 << 20) + n]).unwrap();
+                }
+            }
+        });
+        search(&mut s);
+        // erst nach der Suche: Jetzt lassen sich die Ordner node_modules mitsamt Kopien als Ganzes ankreuzen
+        for p in ["a/package.json", "a/package-lock.json", "c/package.json", "c/package-lock.json"] {
+            std::fs::write(s.dir.join(p), "{}").unwrap();
+        }
+        s.key(K::F5);
+        s.settle();
+        s.app.tab = Tab::Tidy;
+        s.step(vec![]);
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut any = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as usize % n
+        };
+        assert_eq!((s.app.tidy.folders.len(), s.app.tidy.groups.as_ref().unwrap()[0].ids.len()), (2, 2));
+        for round in 0..4000 {
+            let lines = s.app.tidy.lines();
+            let l = lines[any(lines.len())];
+            let v = s.app.view(&s.app.data.as_ref().unwrap().tree, l);
+            match (v.tick, v.fold) {
+                (Some(state), _) if any(3) > 0 => s.app.tidy.mark(l, state != Tick::On),
+                (_, Some(f)) if !s.app.tidy.open.remove(&f) => _ = s.app.tidy.open.insert(f),
+                _ => {}
+            }
+            if round % 700 == 699 {
+                // eine Kopie verschwindet außerhalb
+                let sets = s.app.tidy.sets();
+                let id = sets[any(sets.len())].files[0].id;
+                std::fs::remove_file(s.app.data.as_ref().unwrap().tree.label(id)).unwrap();
+                s.key(K::F5);
+                s.settle();
+                s.step(vec![]);
+            }
+            let (y, t) = (&s.app.tidy, &s.app.data.as_ref().unwrap().tree);
+            let ids = y.chosen(t);
+            let gone: HashSet<u32> = ids.iter().copied().collect();
+            for set in y.sets() {
+                assert!(set.files.iter().any(|f| !ids.iter().any(|&i| t.is_under(f.id, i))), "Runde {round}: nichts bleibt von {}", t.label(set.files[0].id));
+            }
+            assert!(ids.iter().all(|&i| y.other(t, i, &gone).is_ok()), "Runde {round}");
+            let known: HashSet<u32> = y.sets().iter().flat_map(|s| s.files.iter().map(|f| f.id)).chain(y.groups.iter().flatten().flat_map(|g| g.ids.iter().copied())).collect();
+            assert!(y.marks.iter().all(|i| known.contains(i)), "Runde {round}: Haken ohne Zeile");
+        }
+    }
+
     /// Verschwindet die Zeile aus der Liste, muss auch ihr Häkchen weg sein.
     #[test]
     fn kein_haekchen_ohne_zeile() {
         let mut s = pair("haekchen");
         s.app.tab = Tab::Tidy;
         s.step(vec![]);
-        s.app.tidy.mark(Line::Set(0), true);
+        s.app.tidy.mark(Line::Set(0, false), true);
         let marked = *s.app.tidy.marks.iter().next().unwrap();
         let path = |s: &Stage, i: u32| s.app.data.as_ref().unwrap().tree.label(i);
         let other = s.app.tidy.sets()[0].files.iter().find(|f| f.id != marked).unwrap().id;
@@ -838,7 +1038,7 @@ mod tests {
         let mut s = pair("haekchen2");
         s.app.tab = Tab::Tidy;
         s.step(vec![]);
-        s.app.tidy.mark(Line::Set(0), true);
+        s.app.tidy.mark(Line::Set(0, false), true);
         let (d, ctx) = (s.app.data.clone().unwrap(), s.ctx.clone());
         s.app.tidy.find(&d.tree, &ctx);
         assert!(s.app.tidy.marks.is_empty());
@@ -868,7 +1068,7 @@ mod tests {
     #[test]
     fn zwei_wege_zur_selben_datei() {
         let mut s = pair("wege");
-        s.app.tidy.mark(Line::Set(0), true);
+        s.app.tidy.mark(Line::Set(0, false), true);
         let t = &s.app.data.as_ref().unwrap().tree;
         let ids = s.app.tidy.chosen(t);
         let up = t.nodes[ids[0] as usize].parent;
@@ -932,7 +1132,7 @@ mod tests {
         s.app.tidy.find(&d.tree, &ctx);
         drop(d);
         s.settle();
-        s.app.tidy.mark(Line::Set(0), true);
+        s.app.tidy.mark(Line::Set(0, false), true);
         let ids = s.app.tidy.chosen(&s.app.data.as_ref().unwrap().tree);
         // Die andere verschwindet, bevor gelöscht wird: dann bleibt die angekreuzte
         let gone = if s.app.data.as_ref().unwrap().tree.name(ids[0]) == "a.mov" { "b.mov" } else { "a.mov" };

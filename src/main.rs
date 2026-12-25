@@ -20,6 +20,11 @@ fn show(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
 }
 
+/// Das eingebaute `println!` bricht dann ab, womöglich mitten in einer Messung oder beim Umziehen der MFT.
+macro_rules! println {
+    ($($x:tt)*) => { show(&(format!($($x)*) + "\n")) };
+}
+
 fn now() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32)
 }
@@ -99,12 +104,7 @@ fn twins(path: &str, most: usize) -> Result<String, String> {
         }
         return Ok(out);
     }
-    for s in found.sets.iter().take(most) {
-        let _ = writeln!(out, "{:>10}  {} mal {}", human(s.spare()), s.files.len(), human(s.size));
-        for f in &s.files {
-            let _ = writeln!(out, "            {}", t.label(f.id));
-        }
-    }
+    out += &wiz::twins::list(&t, &found.sets, most);
     let _ = writeln!(out, "{:>10}  doppelt in {} Gruppen, {} Dateien nicht lesbar", human(found.sets.iter().map(|s| s.spare()).sum()), found.sets.len(), found.skipped);
     Ok(out)
 }
@@ -363,7 +363,7 @@ fn main() {
             // so ruft Shellport wiz als Plugin auf
             "--shellport" => {
                 match wiz::remote::handle() {
-                    Ok(text) => print!("{text}"),
+                    Ok(text) => show(&text),
                     Err(why) => {
                         eprintln!("{why}");
                         std::process::exit(1);

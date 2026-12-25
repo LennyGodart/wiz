@@ -1,9 +1,10 @@
 //! Doppelte Dateien. Erst zählt die Größe, dann Anfang und Ende, zuletzt jedes einzelne Byte.
 //! Dateien, die nur in der Cloud liegen, bleiben unberührt: Lesen würde sie herunterladen.
 use crate::tree::CLOUD;
-use crate::{clean, sys, Progress, Tree};
+use crate::{clean, human, sys, Progress, Tree};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
@@ -52,6 +53,87 @@ impl Set {
     pub fn spare(&self) -> u64 {
         self.size * (self.files.len() as u64 - 1)
     }
+}
+
+/// Ordner, in denen dieselben Dateien am selben Platz liegen: eine Sicherung, eine zweite Fassung, ein
+/// kopierter Fotoordner. Sonst stünde jede Datei darin als eigene Gruppe da.
+pub struct Folders {
+    /// nach Pfad sortiert
+    pub tops: Vec<u32>,
+    /// je Ordner seine Dateien, in der Reihenfolge von `sets`
+    pub files: Vec<Vec<u32>>,
+    /// Nummern der Gruppen
+    pub sets: Vec<usize>,
+    /// Platz, der frei wird, wenn nur ein Ordner sie behält
+    pub spare: u64,
+}
+
+/// Darunter ist eine Zeile je Datei übersichtlicher.
+const FEW: usize = 3;
+
+/// Gruppen zusammenfassen, deren Dateien sich nur durch den Ordner weiter oben unterscheiden, das meiste zuerst.
+pub fn folders(t: &Tree, sets: &[Set]) -> Vec<Folders> {
+    let mut all: HashMap<Vec<u32>, Folders> = HashMap::new();
+    for (i, s) in sets.iter().enumerate() {
+        // alle zugleich nach oben, solange sie gleich heißen
+        let mut at: Vec<(u32, u32)> = s.files.iter().map(|f| (f.id, f.id)).collect();
+        while at.iter().all(|x| x.0 != t.root && t.name(x.0) == t.name(at[0].0)) {
+            at.iter_mut().for_each(|x| x.0 = t.nodes[x.0 as usize].parent);
+        }
+        if at[0].0 == at[0].1 {
+            continue; // schon die Dateien heißen verschieden
+        }
+        at.sort_unstable();
+        let tops: Vec<u32> = at.iter().map(|x| x.0).collect();
+        let f = all.entry(tops.clone()).or_insert_with(|| Folders { files: vec![vec![]; tops.len()], tops, sets: vec![], spare: 0 });
+        f.files.iter_mut().zip(&at).for_each(|(list, x)| list.push(x.1));
+        f.sets.push(i);
+        f.spare += s.spare();
+    }
+    let mut all: Vec<Folders> = all.into_values().filter(|f| f.sets.len() >= FEW).collect();
+    for f in &mut all {
+        let mut both: Vec<(String, u32, Vec<u32>)> = f.tops.iter().zip(f.files.drain(..)).map(|(&i, list)| (t.label(i), i, list)).collect();
+        both.sort();
+        (f.tops, f.files) = both.into_iter().map(|x| (x.1, x.2)).unzip();
+    }
+    all.sort_by_key(|f| (std::cmp::Reverse(f.spare), f.sets[0]));
+    all
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Row {
+    Folders(usize),
+    Set(usize),
+}
+
+/// Ordner und alle Gruppen, die in keinem davon stecken, das meiste zuerst.
+pub fn rows(sets: &[Set], folders: &[Folders]) -> Vec<Row> {
+    let held: HashSet<usize> = folders.iter().flat_map(|f| f.sets.iter().copied()).collect();
+    let mut all: Vec<(u64, Row)> = folders.iter().enumerate().map(|(i, f)| (f.spare, Row::Folders(i))).collect();
+    all.extend(sets.iter().enumerate().filter(|(i, _)| !held.contains(i)).map(|(i, s)| (s.spare(), Row::Set(i))));
+    all.sort_by_key(|x| std::cmp::Reverse(x.0));
+    all.into_iter().map(|x| x.1).collect()
+}
+
+/// Als Text, für Terminal und KI.
+pub fn list(t: &Tree, sets: &[Set], most: usize) -> String {
+    let folders = folders(t, sets);
+    let rows = rows(sets, &folders);
+    let mut out = String::new();
+    for &r in rows.iter().take(most) {
+        let (spare, what, ids): (u64, String, Vec<u32>) = match r {
+            Row::Folders(i) => (folders[i].spare, format!("{} gleiche Dateien in diesen Ordnern", folders[i].sets.len()), folders[i].tops.clone()),
+            Row::Set(i) => (sets[i].spare(), format!("{} mal {}", sets[i].files.len(), human(sets[i].size)), sets[i].files.iter().map(|f| f.id).collect()),
+        };
+        let _ = writeln!(out, "{:>10} zu viel, {what}", human(spare));
+        for i in ids {
+            let _ = writeln!(out, "            {}", t.label(i));
+        }
+    }
+    if rows.len() > most {
+        let _ = writeln!(out, "… {} weitere", rows.len() - most);
+    }
+    out
 }
 
 struct One {
@@ -289,6 +371,39 @@ fn equal(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Ve
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Zwei Fassungen desselben Ordners stehen einmal da, nicht einmal je Datei.
+    #[test]
+    fn gleiche_ordner() {
+        let top = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/ordner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        let make = |p: &str| {
+            fs::create_dir_all(top.join(p).parent().unwrap()).unwrap();
+            fs::write(top.join(p), "x").unwrap();
+        };
+        // `alt` liegt mitten in `neu`, das vierte Paar nur in zwei anderen Ordnern, das fünfte heißt verschieden
+        let all: [&[&str]; 6] = [
+            &["neu/x/a.bin", "neu/alt/x/a.bin"],
+            &["neu/alt/x/b.bin", "neu/x/b.bin"],
+            &["neu/c.bin", "neu/alt/c.bin"],
+            &["neu/d.bin", "fotos/d.bin"],
+            &["fotos/e.bin", "fotos/e (2).bin"],
+            &["neu/f.bin", "neu/alt/f.bin", "fotos/f.bin"],
+        ];
+        all.iter().flat_map(|s| s.iter()).for_each(|p| make(p));
+        let t = crate::scan(top.to_str().unwrap(), &Progress::default()).unwrap();
+        let id = |p: &str| t.find(&top.join(p).display().to_string().replace('/', std::path::MAIN_SEPARATOR_STR)).unwrap();
+        let sets: Vec<Set> = all.iter().map(|s| Set { size: 10, files: s.iter().map(|p| Twin { id: id(p), mtime: 0, place: 0 }).collect() }).collect();
+        let got = folders(&t, &sets);
+        assert_eq!(got.len(), 1);
+        assert_eq!((&got[0].tops, &got[0].sets, got[0].spare), (&vec![id("neu"), id("neu/alt")], &vec![0, 1, 2], 30));
+        assert_eq!(got[0].files, [["neu/x/a.bin", "neu/x/b.bin", "neu/c.bin"].map(id), ["neu/alt/x/a.bin", "neu/alt/x/b.bin", "neu/alt/c.bin"].map(id)]);
+        assert_eq!(rows(&sets, &got), [Row::Folders(0), Row::Set(5), Row::Set(3), Row::Set(4)]);
+        let text = list(&t, &sets, 2);
+        assert!(text.contains("30 B zu viel, 3 gleiche Dateien in diesen Ordnern\n") && text.contains(&format!("            {}\n", t.label(id("neu/alt")))), "{text}");
+        assert!(text.contains("20 B zu viel, 3 mal 10 B\n") && text.ends_with("… 2 weitere\n") && !text.contains("a.bin"), "{text}");
+        fs::remove_dir_all(&top).unwrap();
+    }
 
     #[test]
     fn nur_wirklich_gleiche() {
