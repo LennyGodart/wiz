@@ -3032,7 +3032,30 @@ fn arguments(path: &str) -> String {
     format!("\"{}\" {gl}", path.trim_matches('"').trim_end_matches('\\'))
 }
 
-fn main() -> eframe::Result {
+/// Ohne Terminal sähe man sonst nur: Es passiert nichts.
+fn main() -> std::process::ExitCode {
+    static SPOT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        *SPOT.lock().unwrap_or_else(|e| e.into_inner()) = p.to_string();
+        usual(p);
+    }));
+    let why = match std::panic::catch_unwind(launch) {
+        Ok(Ok(())) => return std::process::ExitCode::SUCCESS,
+        Ok(Err(e)) => no_window(&e.to_string()),
+        Err(_) => format!("wiz ist abgestürzt.\n\nBitte melde es mit diesem Text (Strg+C kopiert ihn) auf github.com/LennyGodart/wiz/issues:\n\nwiz {}, {}", env!("CARGO_PKG_VERSION"), SPOT.lock().unwrap_or_else(|e| e.into_inner())),
+    };
+    eprintln!("{why}");
+    #[cfg(windows)]
+    sys::alarm(&why);
+    std::process::ExitCode::FAILURE
+}
+
+fn no_window(why: &str) -> String {
+    format!("wiz bekommt hier kein Fenster auf. Meist fehlt ein aktueller Grafiktreiber.\n\nIm Terminal geht es auch ohne: wiz {}\n\nMeldung: {why}", if cfg!(windows) { "C:" } else { "/" })
+}
+
+fn launch() -> eframe::Result {
     let path = std::env::args().skip(1).find(|a| !a.starts_with("--ohne-"));
     #[cfg(windows)]
     let ask = !std::env::args().any(|a| a == "--ohne-admin");

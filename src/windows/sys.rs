@@ -87,6 +87,12 @@ extern "system" {
     fn SetClipboardData(kind: u32, data: isize) -> isize;
     fn CloseClipboard() -> i32;
     fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    fn MessageBoxW(window: isize, text: *const u16, title: *const u16, kind: u32) -> i32;
+}
+
+/// Eine Fehlermeldung von Windows selbst, für den Fall, dass wiz kein eigenes Fenster (mehr) hat.
+pub fn alarm(text: &str) {
+    unsafe { MessageBoxW(0, wide(text).as_ptr(), wide("wiz").as_ptr(), 0x1_0010) }; // rotes Zeichen, nach vorn
 }
 
 /// So liegen Dateien in der Zwischenablage (DROPFILES): ein Kopf, dann alle Pfade, am Ende eine Null mehr.
