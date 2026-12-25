@@ -2213,7 +2213,9 @@ impl App {
             wiz::prof("Endungen", start.elapsed());
             v
         });
-        scroller("endungen").show_rows(ui, ROW, order.len(), |ui, range| {
+        let at = if std::mem::take(&mut self.scroll) { order.iter().position(|x| self.focus == Focus::Ext(x.0)) } else { None };
+        let mut list = None;
+        scrolled(ui, "endungen", ROW, at).show_rows(ui, ROW, order.len(), |ui, range| {
             for &(i, v, files) in &order[range] {
                 let e = &t.exts[i as usize];
                 let on = self.focus == Focus::Ext(i);
@@ -2231,12 +2233,19 @@ impl App {
                 let [c, rim, back] = if on { [th.on_select, th.on_select, th.select] } else { [KINDS[k].1, th.mute, th.well] };
                 meter(ui, Rect::from_min_size(pos2(r.max.x - 180.0, y - 5.0), vec2(48.0, 11.0)), v as f32 / all as f32, c, rim, back);
                 right(ui, r.max.x - 196.0, y, &num(files), font(12.0), soft);
-                if resp.clicked() {
+                if resp.double_clicked() {
+                    list = Some(i); // der erste Klick davon hat schon gefiltert oder wieder nicht mehr
+                } else if resp.clicked() {
                     acts.push(Act::Focus(Focus::Ext(i)));
                 }
+                resp.on_hover_text("Klick hebt sie auf der Karte hervor, Doppelklick listet die Dateien auf");
             }
         });
         self.exts = Some(order);
+        if let Some(i) = list {
+            (self.focus, self.hits) = (Focus::Ext(i), None);
+            self.turn(Tab::Files);
+        }
     }
 
     // ---------- Karte ----------
@@ -3014,6 +3023,15 @@ impl App {
         let step = [(K::ArrowDown, 1), (K::ArrowUp, -1), (K::PageDown, 15), (K::PageUp, -15), (K::End, isize::MAX), (K::Home, isize::MIN)].into_iter().find(|x| hit(x.0));
         if self.tab == Tab::Tidy {
             self.tidy_keys(ctx, t, step.map(|s| s.1), acts);
+        }
+        if let (Tab::Types, Some(list)) = (self.tab, &self.exts) {
+            let here = list.iter().position(|x| self.focus == Focus::Ext(x.0));
+            let to = step.map(|(_, by)| here.map_or(0, |i| i.saturating_add_signed(by).min(list.len().saturating_sub(1))));
+            if let Some(x) = to.and_then(|i| list.get(i)) {
+                (self.focus, self.hits, self.scroll) = (Focus::Ext(x.0), None, true);
+            } else if here.is_some() && hit(K::Enter) {
+                return self.turn(Tab::Files);
+            }
         }
         if let Some((key, by)) = step {
             let list: Vec<u32> = match (&self.rows, &self.hits, self.tab) {
@@ -4400,6 +4418,24 @@ mod tests {
         head(&mut s, "Name");
         let d = s.app.data.clone().unwrap();
         assert_eq!(s.app.exts.as_ref().unwrap().iter().map(|x| d.tree.exts[x.0 as usize].name.as_str()).collect::<Vec<_>>(), ["mp3", "mp4", "txt"]);
+        // mit den Pfeiltasten hindurch, Eingabe listet die Dateien auf
+        let ext = |s: &Stage| if let Focus::Ext(i) = s.app.focus { d.tree.exts[i as usize].name.clone() } else { "-".into() };
+        assert_eq!(ext(&s), "-");
+        for (key, want) in [(K::ArrowDown, "mp3"), (K::ArrowDown, "mp4"), (K::End, "txt"), (K::ArrowDown, "txt"), (K::ArrowUp, "mp4")] {
+            s.key(key);
+            assert_eq!(ext(&s), want);
+        }
+        s.key(K::Enter);
+        s.settle();
+        assert_eq!((s.app.tab, files(&s)), (Tab::Files, vec!["film.mp4".to_owned()]));
+        // Doppelklick ebenso, auch wenn die Endung schon hervorgehoben war
+        s.app.tab = Tab::Types;
+        s.settle();
+        let out = s.step(vec![]);
+        let at = out.shapes.iter().find_map(|c| if let egui::Shape::Text(x) = &c.shape { (x.galley.text() == ".mp4").then(|| x.visual_bounding_rect().center()) } else { None }).unwrap();
+        s.click(at, 2);
+        s.settle();
+        assert_eq!((s.app.tab, files(&s)), (Tab::Files, vec!["film.mp4".to_owned()]));
     }
 
     /// Listen nur für den Ordner, den die Karte zeigt.

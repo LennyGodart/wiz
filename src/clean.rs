@@ -335,11 +335,11 @@ const OLD: Places = Places {
     at: if cfg!(windows) { &["Users/*/Downloads/*", "Downloads/*"] } else { &["home/*/Downloads/*", "root/Downloads/*"] },
 };
 
-/// Liegt darin etwas mit einem Datum in der Zukunft? Wie alt es wirklich ist, weiß dann niemand.
+/// Liegt darin etwas mit einem Datum in der Zukunft oder ein gesperrter Ordner? Wie alt es wirklich ist, weiß dann niemand.
 fn ahead(t: &Tree, i: u32, now: u32) -> bool {
     let mut open = vec![i];
     while let Some(i) = open.pop() {
-        if t.nodes[i as usize].mtime > now.saturating_add(DAY) {
+        if t.locked(i) || t.nodes[i as usize].mtime > now.saturating_add(DAY) {
             return true;
         }
         open.extend(t.kids(i));
@@ -615,6 +615,9 @@ mod tests {
         let mut half = build(r"C:\Users\ich", &half);
         assert_eq!(names(&half)[0].1, ["alt.tmp", "halb"]);
         half.nodes[14].tag |= crate::tree::PART;
+        assert_eq!(names(&half), want);
+        // ebenso ein gesperrter Ordner darin
+        half.nodes[14].tag ^= crate::tree::PART | crate::tree::LOCKED;
         assert_eq!(names(&half), want);
         // eine Datei aus der Zukunft: das Alter ist unklar
         let mut odd = list.clone();

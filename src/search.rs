@@ -135,8 +135,8 @@ impl Wanted {
             && room >= self.min
             && room <= self.max
             && !(dated && (when == 0 || when < self.since || when > self.until))
-            // was darin gesperrt ist, kann neuer sein
-            && !(self.until < u32::MAX && t.partly(i))
+            // was sich nicht lesen ließ, kann neuer sein
+            && !(self.until < u32::MAX && (t.partly(i) || t.locked(i)))
             && self.name.matches(t.arena.get(n.name))
             && !self.unwanted(t, i)
     }
