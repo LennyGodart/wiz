@@ -1,6 +1,7 @@
 //! Der Verzeichnisbaum: flache Tabellen statt Millionen einzelner Objekte.
 //! Ein Knoten = ein MFT-Eintrag (40 Byte), Namen liegen hintereinander in der `Arena`.
 use crate::names::{Arena, ExtTable};
+use crate::nodes::Nodes;
 use rayon::prelude::*;
 use std::cell::UnsafeCell;
 use std::path::PathBuf;
@@ -82,7 +83,7 @@ pub enum Metric {
 
 pub struct Tree {
     pub metric: Metric,
-    pub nodes: Vec<Node>,
+    pub nodes: Nodes,
     pub arena: Arc<Arena>,
     pub table: Arc<ExtTable>,
     /// Stand im Änderungsjournal; None = der nächste Scan muss alles lesen
@@ -183,15 +184,7 @@ fn renew(v: &mut Vec<u32>, n: usize) {
 }
 
 /// So viele Einträge dürfen bis zum nächsten Umzug dazukommen.
-pub(crate) const SPARE: usize = 1 << 16;
-
-/// Platz für `more` weitere Knoten. Wächst sonst auf das Doppelte, und das wären schnell 100 MB.
-#[cfg(windows)]
-pub(crate) fn make_room(nodes: &mut Vec<Node>, more: usize) {
-    if nodes.capacity() - nodes.len() < more {
-        nodes.reserve_exact(more + SPARE);
-    }
-}
+const SPARE: usize = 1 << 16;
 
 /// Auf die `BIGGEST` größten kürzen.
 fn cut(big: &mut Vec<(u64, u32)>) {
@@ -202,10 +195,10 @@ fn cut(big: &mut Vec<(u64, u32)>) {
 }
 
 impl Tree {
-    pub fn new(nodes: Vec<Node>, arena: impl Into<Arc<Arena>>, table: impl Into<Arc<ExtTable>>, root: u32, root_path: PathBuf) -> Self {
+    pub fn new(nodes: impl Into<Nodes>, arena: impl Into<Arc<Arena>>, table: impl Into<Arc<ExtTable>>, root: u32, root_path: PathBuf) -> Self {
         Tree {
             metric: Metric::default(),
-            nodes,
+            nodes: nodes.into(),
             arena: arena.into(),
             table: table.into(),
             mark: None,
@@ -375,7 +368,7 @@ impl Tree {
     /// Zum Ändern: Knoten, Namen und der Inhalt jedes Ordners in beliebiger Reihenfolge. Danach muss
     /// `finish` laufen.
     #[cfg(windows)]
-    pub(crate) fn raw<'a>(&'a mut self) -> (&'a mut Vec<Node>, &'a Arena, impl Fn(u32) -> &'a [u32] + 'a) {
+    pub(crate) fn raw<'a>(&'a mut self) -> (&'a mut Nodes, &'a Arena, impl Fn(u32) -> &'a [u32] + 'a) {
         let Tree { nodes, arena, dir_ix, dirs, kids, .. } = self;
         let (dir_ix, dirs, ids): (&[u32], &[DirAgg], &[u32]) = (dir_ix, dirs, kids.ids.get_mut());
         let inside = move |i: u32| match dir_ix.get(i as usize).and_then(|&d| dirs.get(d as usize)) {

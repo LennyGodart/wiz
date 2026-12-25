@@ -6,6 +6,7 @@
 use crate::disk::{Buf, Device, Event, Lane};
 use crate::live::{self, Live};
 use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
+use crate::nodes::Nodes;
 use crate::ntfs::{self, u32le, u64le, Geometry};
 use crate::tree::{Node, Ptr, Tree, DIR};
 use crate::{prof, Progress};
@@ -224,21 +225,6 @@ fn locate(data: &[(u64, Vec<(u64, u64)>)], pos: u64, cluster: u64) -> Option<u64
     None
 }
 
-/// Genullter Speicher direkt vom System: kostet erst beim Beschreiben etwas, und das tun alle Threads.
-pub fn zeroed(n: usize) -> Vec<Node> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let l = std::alloc::Layout::array::<Node>(n).unwrap();
-    unsafe {
-        let p = std::alloc::alloc_zeroed(l);
-        if p.is_null() {
-            std::alloc::handle_alloc_error(l);
-        }
-        Vec::from_raw_parts(p.cast(), n, n) // Node besteht nur aus Zahlen, 0 ist gültig
-    }
-}
-
 /// Teil einer Datei, der nicht in ihren Haupteintrag passte.
 struct Rest {
     rec: u32,
@@ -249,7 +235,7 @@ struct Rest {
     alloc: u64,
 }
 
-fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Progress, t0: Instant) -> Result<(Vec<Node>, Vec<u32>), String> {
+fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Progress, t0: Instant) -> Result<(Nodes, Vec<u32>), String> {
     let rs = v.geo.record;
     let chunk = (knob("WIZ_BLOCK_KB", 512) as u64) << 10;
     let threads = knob("WIZ_THREADS", std::thread::available_parallelism().map_or(8, |n| n.get()));
@@ -258,7 +244,7 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
     prog.total.store(plan.iter().map(|p| p.2 as u64).sum::<u64>() / rs as u64, Relaxed);
     prof(&format!("{} Einträge, {} Aufträge, {} MB, {threads} Threads x {depth}, Weg: {}", lay.records, plan.len(), plan.iter().map(|p| p.2 as u64).sum::<u64>() >> 20, v.way), t0.elapsed());
 
-    let mut nodes = zeroed(lay.records);
+    let mut nodes = Nodes::empty(lay.records);
     let out = Ptr(nodes.as_mut_ptr());
     let next = AtomicUsize::new(0);
     let rests = Mutex::new(Vec::<Rest>::new());

@@ -9,6 +9,7 @@ pub mod live;
 #[cfg(windows)]
 pub mod mft;
 pub mod names;
+pub mod nodes;
 #[cfg(windows)]
 pub mod ntfs;
 #[cfg(windows)]

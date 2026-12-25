@@ -1,12 +1,13 @@
 //! Ordner für Ordner lesen: ohne Adminrechte, für einzelne Ordner, Netzlaufwerke, exFAT.
-use crate::names::{space, Arena, ExtCache, ExtTable, NameWriter};
-use crate::tree::{Node, Ptr, Tree, DIR, SPARE};
+use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
+use crate::nodes::Store;
+use crate::tree::{Node, Tree, DIR};
 use crate::sys::{self, Edge};
 use crate::Progress;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, MAIN_SEPARATOR};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -22,75 +23,6 @@ pub struct Entry<'a> {
     pub twin: u64,
     /// Kennung, soweit verlangt (nur NTFS)
     pub id: u64,
-}
-
-/// Alle Einträge eines Scans hintereinander. Viele Threads schreiben gleichzeitig, jeder Ordner in
-/// sein eigenes Stück am endgültigen Platz; belegt wird Speicher erst nach Bedarf.
-pub(crate) struct Store {
-    base: *mut Node,
-    next: AtomicUsize,
-    /// so viele Bytes sind belegt
-    ready: AtomicUsize,
-    grow: Mutex<()>,
-}
-unsafe impl Send for Store {}
-unsafe impl Sync for Store {}
-
-impl Store {
-    const CAP: usize = 8 << 30;
-    const STEP: usize = 4 << 20;
-
-    fn new() -> Self {
-        let base = space::reserve(Self::CAP).cast::<Node>();
-        assert!(!base.is_null(), "kein Adressraum für Einträge");
-        Store { base, next: AtomicUsize::new(0), ready: AtomicUsize::new(0), grow: Mutex::new(()) }
-    }
-
-    /// Hinten anhängen; liefert die Nummer des ersten.
-    fn add(&self, items: &[Node]) -> u32 {
-        let at = self.next.fetch_add(items.len(), Relaxed);
-        let end = (at + items.len()) * size_of::<Node>();
-        assert!(end <= Self::CAP, "zu viele Einträge");
-        if end > self.ready.load(Acquire) {
-            let _one = self.grow.lock().unwrap();
-            let have = self.ready.load(Relaxed);
-            if end > have {
-                let want = end.next_multiple_of(Self::STEP);
-                assert!(unsafe { space::commit(self.base.cast::<u8>().add(have), want - have) }, "Speicher voll");
-                self.ready.store(want, Release);
-            }
-        }
-        // dieses Stück gehört nur diesem Aufruf
-        unsafe { std::ptr::copy_nonoverlapping(items.as_ptr(), self.base.add(at), items.len()) };
-        at as u32
-    }
-
-    #[cfg(windows)]
-    pub fn items(&mut self) -> &mut [Node] {
-        unsafe { std::slice::from_raw_parts_mut(self.base, *self.next.get_mut()) }
-    }
-
-    /// Umziehen und dabei den alten Platz Stück für Stück freigeben: So liegt nie alles doppelt im Speicher.
-    fn into_vec(mut self) -> Vec<Node> {
-        const PART: usize = 1 << 15; // geht bei jeder Größe von `Node` auf ganze Seiten auf
-        let n = *self.next.get_mut();
-        let mut out = Vec::with_capacity(n + SPARE);
-        let (from, to) = (Ptr(self.base), Ptr(out.as_mut_ptr()));
-        (0..n).into_par_iter().step_by(PART).for_each(|at| unsafe {
-            std::ptr::copy_nonoverlapping(from.at(at), to.at(at), PART.min(n - at));
-            if at + PART <= n {
-                space::empty(from.at(at).cast(), PART * size_of::<Node>());
-            }
-        });
-        unsafe { out.set_len(n) };
-        out
-    }
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        unsafe { space::release(self.base.cast(), Self::CAP) };
-    }
 }
 
 /// Was alle Threads gemeinsam benutzen.
@@ -135,9 +67,7 @@ pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Result
     if let (Some(t), Some(d)) = (&mut trail, dirs) {
         t.add(d.into_inner().unwrap());
     }
-    let nodes = store.into_vec();
-    crate::prof("zusammengesetzt", t0.elapsed());
-    let mut t = Tree::new(nodes, arena, table, 0, root.to_path_buf());
+    let mut t = Tree::new(store.done(), arena, table, 0, root.to_path_buf());
     t.finish();
     t.trail = trail;
     t.errors = errors.into_inner() + !top.ok as u64;

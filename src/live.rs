@@ -6,7 +6,8 @@ use crate::disk::{Device, Event};
 use crate::mft::Volume;
 use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
 use crate::ntfs::{self, u32le, u64le};
-use crate::tree::{make_room, Node, DIR};
+use crate::nodes::Nodes;
+use crate::tree::{Node, DIR};
 use rayon::prelude::*;
 use std::collections::HashSet;
 
@@ -181,7 +182,7 @@ fn fetch_all(d: &Device, v: &Volume, ids: &[u32], arena: &Arena, table: &ExtTabl
 }
 
 /// `known`: Liste der Ordner (siehe `Tree::known`), neue kommen dazu.
-pub fn apply(nodes: &mut Vec<Node>, known: &mut Vec<u32>, ups: Vec<(u32, Node)>) {
+pub fn apply(nodes: &mut Nodes, known: &mut Vec<u32>, ups: Vec<(u32, Node)>) {
     let had = known.len();
     for (i, n) in ups {
         if n.is_dir() {
@@ -192,8 +193,7 @@ pub fn apply(nodes: &mut Vec<Node>, known: &mut Vec<u32>, ups: Vec<(u32, Node)>)
             if n.name == 0 {
                 continue;
             }
-            make_room(nodes, i + 1 - nodes.len());
-            nodes.resize(i + 1, Node::default());
+            nodes.grow(i + 1);
         }
         nodes[i] = n;
     }

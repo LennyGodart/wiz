@@ -3,8 +3,9 @@
 use crate::names::{Arena, NameWriter};
 use crate::ntfs::{u32le, u64le};
 use crate::sys;
-use crate::tree::{make_room, Node, Tree, NONE};
-use crate::walk::{self, Block, Shared, Store};
+use crate::nodes::Nodes;
+use crate::tree::{Node, Tree, NONE};
+use crate::walk::{self, Block, Shared};
 use crate::{prof, Progress};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -159,9 +160,9 @@ impl Trail {
 /// Neu gelesene Ordner, noch nicht eingetragen.
 pub struct News {
     read: Vec<(u32, Block)>,
-    store: Store,
+    items: Nodes,
     names: Arena,
-    /// (Kennung, Platz in `store`) der neuen Ordner
+    /// (Kennung, Platz in `items`) der neuen Ordner
     fresh: Vec<(u64, u32)>,
     errors: u64,
     /// gilt für ein Ergebnis mit diesem Stand
@@ -201,12 +202,12 @@ pub fn look(old: &Tree, prog: &Progress, t0: Instant) -> Result<News, String> {
 
     let Shared { store, dirs, errors, .. } = all;
     let (fresh, errors) = (dirs.unwrap().into_inner().unwrap(), errors.into_inner());
-    Ok(News { read, store, names, fresh, errors, from: trail.next, next, open, t0 })
+    Ok(News { read, items: store.done(), names, fresh, errors, from: trail.next, next, open, t0 })
 }
 
 /// Eintragen und Summen neu rechnen. Der Baum wird dabei selbst geändert: Eine Kopie bräuchte bei
 /// Millionen Dateien kurz das Doppelte an Speicher.
-pub fn apply(t: &mut Tree, News { read, mut store, names: aside, fresh, errors, from, next, open, t0 }: News) {
+pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, errors, from, next, open, t0 }: News) {
     let mut trail = t.trail.take().filter(|t| t.next == from).expect("Änderungen zu einem anderen Stand");
     let mut known = std::mem::take(&mut t.known);
     let (nodes, arena, kids) = t.raw();
@@ -214,7 +215,6 @@ pub fn apply(t: &mut Tree, News { read, mut store, names: aside, fresh, errors, 
     let mut free: Vec<u32> = Vec::new();
     // ein Bit je Knoten: Ordner, die es nicht mehr gibt
     let mut lost = vec![0u64; nodes.len() / 64 + 1];
-    let items = &*store.items();
     let new: HashSet<u32> = fresh.iter().map(|f| f.1).collect();
     // Wohin jeder gelesene Eintrag kommt: noch offen, nirgendwohin, sonst sein Knoten
     const OFF: u32 = NONE - 1;
@@ -267,7 +267,6 @@ pub fn apply(t: &mut Tree, News { read, mut store, names: aside, fresh, errors, 
     }
     trail.dirs.retain(|d| lost[d.1 as usize / 64] >> (d.1 % 64) & 1 == 0);
     trail.again = trail.dirs.iter().filter(|d| missed.contains(&d.1)).map(|d| d.0).collect();
-    make_room(nodes, items.len().saturating_sub(free.len()));
     let mut names = NameWriter::new(arena);
     let mut put = |i: usize, parent: u32| {
         let n = Node { parent, name: names.push_str(aside.get(items[i].name)).at, ..items[i] };
@@ -300,7 +299,7 @@ pub fn apply(t: &mut Tree, News { read, mut store, names: aside, fresh, errors, 
     known.sort();
     known.dedup(); // eine frei gewordene Nummer, die wieder ein Ordner ist
     (trail.next, trail.open) = (next, Some(open));
-    drop((kids, store, aside));
+    drop((kids, items, aside));
     prof("  eingearbeitet", t0.elapsed());
 
     t.known = known;
