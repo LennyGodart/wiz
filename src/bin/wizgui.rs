@@ -1761,7 +1761,7 @@ impl App {
         let (pane, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
         sunk(ui, &th, pane, th.well);
         let bar = pane.shrink(1.0);
-        let w = bar.width();
+        let w = bar.width().max(0.0);
         let px = |b: u64| b as f64 / total as f64 * w as f64;
         let mut at = 0u64;
         for (k, &s) in sums.iter().enumerate() {
@@ -2293,9 +2293,11 @@ impl App {
         let avail = pane.shrink(1.0);
         // eine alte Grafikkarte kann nur kleinere Bilder, dann eben etwas gröber
         let most = ui.input(|i| i.max_texture_side) as f32;
-        let scale = ui.ctx().pixels_per_point().min(most / avail.size().max_elem());
+        // ist gar kein Platz mehr da, sind beide Seiten negativ und ergäben zusammen ein riesiges Bild
+        let room = avail.size().max(vec2(0.0, 0.0));
+        let scale = ui.ctx().pixels_per_point().min(most / room.max_elem());
         // genau auf Bildschirmpixel legen, sonst verschwimmt alles
-        let px = [(avail.width() * scale).floor().max(1.0) as usize, (avail.height() * scale).floor().max(1.0) as usize];
+        let px = [room.x, room.y].map(|n| (n * scale).floor().max(1.0) as usize);
         let min = pos2((avail.min.x * scale).round() / scale, (avail.min.y * scale).round() / scale);
         let area = Rect::from_min_size(min, vec2(px[0] as f32, px[1] as f32) / scale);
         let resp = ui.interact(area, ui.scope_id().with("karte"), Sense::click());
@@ -4624,6 +4626,25 @@ mod tests {
             s.step(vec![]);
         }
         assert_eq!(s.ctx.zoom_factor(), 2.0, "auf einem großen Bildschirm geht mehr");
+    }
+
+    /// Bleibt für die Karte kein Platz, gibt es ein winziges Bild und kein riesiges.
+    #[test]
+    fn fenster_ohne_platz() {
+        let mut s = Stage::new("winzig");
+        let sizes = [900.0, 320.0, 120.0, 60.0, 20.0, 1.0, 0.0];
+        for (w, h) in sizes.iter().flat_map(|&w| sizes.map(|h| (w, h))) {
+            s.size = vec2(w, h);
+            for _ in 0..2 {
+                s.step(vec![]);
+            }
+            let [x, y] = s.app.map.as_ref().map_or([1, 1], |m| m.key.px);
+            assert!(x <= 2048 && y <= 2048, "{w} x {h}: Bild {x} x {y}");
+        }
+        s.size = vec2(1440.0, 900.0);
+        s.step(vec![]);
+        s.step(vec![]);
+        assert!(s.app.map.as_ref().unwrap().key.px[0] > 400);
     }
 
     /// Neuer Pfad im Feld: Eingabe und der Knopf daneben scannen ihn, F5 bleibt beim gezeigten Ordner.
