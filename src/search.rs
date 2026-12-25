@@ -126,7 +126,8 @@ impl Wanted {
     pub fn fits(&self, t: &Tree, i: u32, n: &Node) -> bool {
         let (room, when) = (t.weight(i), t.mtime(i));
         let dated = self.since > 0 || self.until < u32::MAX;
-        room >= self.min
+        i != t.root // der gescannte Ordner selbst ist kein Fund
+            && room >= self.min
             && room <= self.max
             && !(dated && (when == 0 || when < self.since || when > self.until))
             && self.name.matches(t.arena.get(n.name))
@@ -297,6 +298,8 @@ mod tests {
         assert_eq!(look(t.root, &want("*.tmp", false), 2), (vec!["x.tmp", "z.TMP"], 3, 100_000));
         // der innere cache-Ordner steckt schon im äußeren
         assert_eq!(look(t.root, &want("cache", true), 9), (vec!["cache", "Cache"], 2, 100_000));
+        let all = want("wiz-finden*", true);
+        assert!(!all.fits(&t, t.root, &t.nodes[t.root as usize]));
         let a = t.kids(t.root)[0];
         assert_eq!(look(a, &want("*.tmp", false), 9).1, 2);
         assert_eq!(look(t.root, &Wanted { min: 40_000, ..want("", false) }, 9).0, ["film.mkv", "x.tmp"]);

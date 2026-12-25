@@ -1440,7 +1440,7 @@ impl App {
                     }
                     && (q.is_empty() || want.fits(t, i as u32, n))
                     && t.dir(n.parent).is_some()
-                    && (base == t.root || t.is_under(i as u32, base))
+                    && (base == t.root || i as u32 != base && t.is_under(i as u32, base))
             })
             .map(|(i, n)| {
                 let key = match sort.by {
