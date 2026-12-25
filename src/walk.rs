@@ -5,6 +5,7 @@ use crate::tree::{flags, Node, Tree, DIR, PART, UNREAD};
 use crate::sys::{self, Edge};
 use crate::Progress;
 use rayon::prelude::*;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, MAIN_SEPARATOR};
 use std::sync::atomic::{AtomicU64, Ordering::*};
@@ -62,6 +63,7 @@ pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Result
     let own = if cfg!(windows) { 0 } else { sys::file_size(&rs).map_or(0, |x| x.1) };
     all.store.add(&[Node { alloc: own, name: NameWriter::new(&arena).push_str(&rs).at, tag: DIR, ..Default::default() }]);
     let top = list(&rs, 0, &all, None, Sum::Top);
+    clear();
     prog.go_on()?;
     crate::prof("Ordner gelesen", t0.elapsed());
     #[cfg_attr(not(windows), allow(unused_variables))]
@@ -120,6 +122,21 @@ pub(crate) fn folder(path: &str, parent: u32, all: &Shared, known: Option<&dyn F
     list(path, parent, all, known, Sum::None)
 }
 
+thread_local! {
+    /// angefangene Namensblöcke je Thread wiederverwenden: (Nummer der Arena, Position, Ende)
+    static SPOT: Cell<(u64, usize, usize)> = const { Cell::new((0, 0, 0)) };
+    static ITEMS: RefCell<Vec<Node>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Nach dem Lesen: Was jeder Thread dafür an Platz behalten hat, sind zusammen gut 20 MB.
+pub(crate) fn clear() {
+    rayon::broadcast(|_| {
+        ITEMS.take();
+        #[cfg(windows)]
+        sys::clear();
+    });
+}
+
 fn list(path: &str, parent: u32, all: &Shared, known: Option<&dyn Fn(u64, &str) -> bool>, sum: Sum) -> Block {
     let enough = all.prog.enough.load(Relaxed);
     if enough || all.prog.go_on().is_err() {
@@ -129,11 +146,6 @@ fn list(path: &str, parent: u32, all: &Shared, known: Option<&dyn Fn(u64, &str) 
         return Block { first: 0, len: 0, ok: true };
     }
     let (arena, table) = (all.arena, all.table);
-    thread_local! {
-        // angefangene Namensblöcke je Thread wiederverwenden: (Nummer der Arena, Position, Ende)
-        static SPOT: std::cell::Cell<(u64, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
-        static ITEMS: std::cell::RefCell<Vec<Node>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     let key = arena.id;
     let spot = SPOT.get();
     let w = if spot.0 == key { NameWriter::resume(arena, spot.1, spot.2) } else { NameWriter::new(arena) };

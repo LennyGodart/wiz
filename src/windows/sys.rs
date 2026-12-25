@@ -464,12 +464,18 @@ pub fn fmt_time(unix: u32) -> String {
 }
 
 /// Platz für einen Schwung Einträge, je Thread einmal. `u64`, weil Windows auf 8 Byte ausrichtet.
+#[derive(Default)]
 struct Batch {
     raw: Vec<u64>,
     name: String,
 }
 thread_local! {
-    static BATCH: RefCell<Batch> = RefCell::new(Batch { raw: vec![0; 32 << 10], name: String::new() });
+    static BATCH: RefCell<Batch> = RefCell::default();
+}
+
+/// Diesen Platz wieder hergeben.
+pub fn clear() {
+    BATCH.take();
 }
 
 /// Was mit einem Ordner geschieht, der woanders hinführt.
@@ -500,6 +506,7 @@ pub fn list_dir(path: &str, ids: bool, mut f: impl FnMut(Entry)) -> bool {
     const NOTHING_THERE: u32 = 2; // ganz leeres Laufwerk
     let Some(dir) = open_existing(path, 1, 0) else { return false };
     BATCH.with_borrow_mut(|Batch { raw, name }| {
+        raw.resize(32 << 10, 0);
         let len = raw.len() * 8;
         let mut class = from_start;
         loop {

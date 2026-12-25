@@ -200,6 +200,7 @@ pub fn look(old: &Tree, prog: &Progress, t0: Instant) -> Result<News, String> {
             (id, d, walk::folder(&old.path_of(d).to_string_lossy(), d, &all, Some(&same)))
         })
         .collect();
+    walk::clear();
     prog.go_on()?;
     prof("  Ordner gelesen", t0.elapsed());
 
