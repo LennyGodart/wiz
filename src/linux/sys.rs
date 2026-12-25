@@ -310,6 +310,11 @@ pub fn memory() -> u64 {
     0
 }
 
+/// Unter Linux passt der Desktop das Fenster selbst ein.
+pub fn work_area() -> Option<[f32; 4]> {
+    None
+}
+
 /// Mit dem Standardprogramm öffnen.
 pub fn open(path: &str) {
     let p = path.to_owned();

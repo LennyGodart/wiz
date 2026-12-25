@@ -89,6 +89,16 @@ extern "system" {
     fn CloseClipboard() -> i32;
     fn RegisterClipboardFormatW(name: *const u16) -> u32;
     fn MessageBoxW(window: isize, text: *const u16, title: *const u16, kind: u32) -> i32;
+    fn SystemParametersInfoW(what: u32, number: u32, data: *mut c_void, how: u32) -> i32;
+    fn GetDpiForSystem() -> u32;
+}
+
+/// Platz auf dem Hauptbildschirm ohne die Taskleiste, umgerechnet auf 100 %: links, oben, Breite, Höhe.
+pub fn work_area() -> Option<[f32; 4]> {
+    let mut r = [0i32; 4]; // SPI_GETWORKAREA: links, oben, rechts, unten
+    let (ok, dpi) = unsafe { (SystemParametersInfoW(0x30, 0, r.as_mut_ptr().cast(), 0), GetDpiForSystem()) };
+    let [x, y, right, end] = r.map(|v| v as f32 * 96.0 / dpi.max(96) as f32);
+    (ok != 0 && right > x && end > y).then_some([x, y, right - x, end - y])
 }
 
 /// Eine Fehlermeldung von Windows selbst, für den Fall, dass wiz kein eigenes Fenster (mehr) hat.

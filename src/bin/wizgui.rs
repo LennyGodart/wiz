@@ -3196,10 +3196,27 @@ fn launch() -> eframe::Result {
     open(eframe::Renderer::Wgpu)
 }
 
+/// Kleiner geht das Fenster nicht.
+const SMALL: egui::Vec2 = vec2(960.0, 600.0);
+
+/// Größe und Ort beim Start. Passt das Fenster nicht auf den Bildschirm, füllt es ihn, sonst lägen die Knöpfe
+/// unten hinter der Taskleiste.
+fn place(view: egui::ViewportBuilder, room: Option<[f32; 4]>) -> egui::ViewportBuilder {
+    const SIZE: egui::Vec2 = vec2(1440.0, 900.0);
+    const RIM: egui::Vec2 = vec2(16.0, 39.0); // Rahmen und Titelleiste von Windows
+    let Some([x, y, w, h]) = room else { return view.with_inner_size(SIZE) };
+    let rest = vec2(w, h) - SIZE - RIM;
+    if rest.min_elem() < 0.0 {
+        // die Größe gilt, sobald jemand das Fenster wieder verkleinert
+        return view.with_inner_size((vec2(w, h) * 0.9 - RIM).max(SMALL)).with_maximized(true);
+    }
+    view.with_inner_size(SIZE).with_position(pos2(x, y) + (rest / 2.0).floor())
+}
+
 fn options(renderer: eframe::Renderer) -> eframe::NativeOptions {
     eframe::NativeOptions {
         renderer,
-        viewport: egui::ViewportBuilder::default().with_title("wiz").with_app_id("wiz").with_icon(egui::IconData { rgba: include_bytes!("../../assets/wiz-64.rgba").to_vec(), width: 64, height: 64 }).with_inner_size([1440.0, 900.0]).with_min_inner_size([960.0, 600.0]),
+        viewport: place(egui::ViewportBuilder::default().with_title("wiz").with_app_id("wiz").with_icon(egui::IconData { rgba: include_bytes!("../../assets/wiz-64.rgba").to_vec(), width: 64, height: 64 }).with_min_inner_size(SMALL), sys::work_area()),
         ..Default::default()
     }
 }
@@ -3822,6 +3839,28 @@ mod tests {
         assert!(about("schicht").unwrap().starts_with("overlay2: Images"));
         assert_eq!((about("docker"), about("film.mp4")), (None, None));
         assert!(wiz::known::itself(&d.tree, s.id("overlay2")).is_some() && wiz::known::itself(&d.tree, s.id("schicht")).is_none());
+    }
+
+    /// Auf kleinen Bildschirmen darf beim Start nichts hinter der Taskleiste liegen.
+    #[test]
+    fn fenster_passt_auf_den_bildschirm() {
+        let at = |room| place(Default::default(), room);
+        let big = at(Some([0.0, 0.0, 2560.0, 1392.0]));
+        assert_eq!((big.inner_size, big.maximized), (Some(vec2(1440.0, 900.0)), None));
+        assert_eq!(big.position, Some(pos2(552.0, 226.0)));
+        // Full HD mit 150 %, 3K mit 200 %, alter Laptop
+        for (w, h) in [(1280.0, 672.0), (1440.0, 852.0), (1366.0, 728.0)] {
+            let v = at(Some([0.0, 0.0, w, h]));
+            let size = v.inner_size.unwrap();
+            assert!(v.maximized == Some(true) && size.x <= w && size.x >= SMALL.x && size.y >= SMALL.y, "{w} {h} {size}");
+        }
+        // Taskleiste links
+        assert_eq!(at(Some([80.0, 0.0, 1840.0, 1080.0])).position, Some(pos2(272.0, 70.0)));
+        assert_eq!(at(None).position, None);
+        if cfg!(windows) {
+            let [_, _, w, h] = sys::work_area().unwrap();
+            assert!(w > 500.0 && h > 300.0, "{w} {h}");
+        }
     }
 
     /// Was sich nicht löschen lässt, sagt im Menü auch warum. Vor bekannten Ordnern wird gewarnt.
