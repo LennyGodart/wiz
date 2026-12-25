@@ -80,7 +80,7 @@ wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt 
 
 ## Bedienung
 
-- **Messlatte:** das ganze Laufwerk nach Dateiarten, rechts der freie Platz. Ein Klick filtert Karte und Dateiliste.
+- **Messlatte:** das ganze Laufwerk nach Dateiarten, rechts der freie Platz. Ein Klick filtert Karte und Dateiliste. Mit „Alter“ zeigen Messlatte, Karte und Listen statt der Dateiart, wie lange sich eine Datei nicht geändert hat, von blau (unter 1 Monat) bis rot (über 5 Jahre).
 - **Karte:** jede Datei eine Fläche, so groß wie ihr Platzbedarf. Doppelklick oder Mausrad geht in einen Ordner hinein, Rücktaste wieder hinaus. Die Daumentasten der Maus blättern zurück und vor. Bei einer Suche leuchten nur die Treffer.
 - **Listen:** Ordnerbaum, alle Dateien, Endungen. Zeigt die Karte einen Ordner, lassen sich Dateien und Endungen mit einem Haken auf ihn begrenzen. „Größte Dateien darin“ im Menü der rechten Maustaste macht beides auf einmal. Ein Klick auf einen Spaltenkopf sortiert, ein zweiter dreht um. Strg und Umschalt wählen mehrere Einträge aus, auch auf der Karte, zum Löschen oder Kopieren der Pfade auf einmal.
 - **Suche:** Teile des Namens oder `*.mp4`, Groß und Klein ist egal. Dazu Größe und Alter: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (seitdem nicht geändert), `<7 Tage` (in dieser Zeit geändert). Der Pfeil im Suchfeld zeigt Beispiele zum Anklicken.

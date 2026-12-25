@@ -198,6 +198,30 @@ pub const KINDS: [(&str, Color32); 9] = [
 ];
 pub const OTHER: u8 = 8;
 
+/// Wie lange die letzte Änderung her ist: frisch kühl, alt rot (auch bei Farbfehlsichtigkeit geprüft).
+pub const AGES: [(&str, Color32); 6] = [
+    ("unter 1 Monat", hex(0x4A70B0)),
+    ("unter 1 Jahr", hex(0x45ABA0)),
+    ("1 bis 2 Jahre", hex(0xCDD67C)),
+    ("2 bis 5 Jahre", hex(0xDD8A2E)),
+    ("über 5 Jahre", hex(0xB43B38)),
+    ("ohne Datum", hex(0x7D857F)),
+];
+
+/// Jetzt in Unix-Sekunden.
+pub fn now() -> u32 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32)
+}
+
+/// Platz in `AGES`.
+pub fn age_of(mtime: u32, now: u32) -> u8 {
+    if mtime == 0 {
+        return 5;
+    }
+    let days = now.saturating_sub(mtime) / 86_400;
+    [30, 365, 730, 1826].iter().position(|&end| days < end).unwrap_or(4) as u8
+}
+
 pub fn kind_of(ext: &str) -> u8 {
     const LISTS: [&str; 8] = [
         "mp4 mkv avi mov wmv webm m4v mpg mpeg ts m2ts flv vob 3gp mts bik bk2 braw r3d mxf",
@@ -270,6 +294,13 @@ mod tests {
         assert_eq!(percent(1, 30), "3,3 %");
         assert_eq!(percent(1, 9999), "< 0,1 %");
         assert_eq!(percent(0, 0), "0,0 %");
+    }
+
+    #[test]
+    fn alter() {
+        let (now, day) = (1_800_000_000, 86_400);
+        let ages = [now + day, now, now - 29 * day, now - 30 * day, now - 366 * day, now - 800 * day, now - 4000 * day, 1, 0].map(|m| age_of(m, now));
+        assert_eq!(ages, [0, 0, 0, 1, 2, 3, 4, 4, 5]);
     }
 
     #[test]

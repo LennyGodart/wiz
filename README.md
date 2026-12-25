@@ -82,7 +82,7 @@ wiz reads the file list past the Windows cache, so it does not stay there either
 
 ## Using wiz
 
-- **Gauge:** the whole drive by kind of file, free space on the right. A click filters the map and the file list.
+- **Gauge:** the whole drive by kind of file, free space on the right. A click filters the map and the file list. "Alter" (age) switches gauge, map and lists from the kind of file to how long it has not changed, from blue (less than a month) to red (more than 5 years).
 - **Map:** every file is an area as big as the space it takes. Double-click or the mouse wheel goes into a folder, Backspace goes back out. The side buttons of the mouse go back and forward. During a search only the matches light up.
 - **Lists:** folder tree, all files, extensions. While the map shows a folder, one tick limits files and extensions to it. "Größte Dateien darin" (largest files inside) in the right-click menu does both in one go. A click on a column head sorts, a second one reverses. Ctrl and Shift select several entries, on the map as well, to delete them or copy their paths in one go.
 - **Search:** part of a name or `*.mp4`, case does not matter. Size and age work too: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (not changed for a year), `<7 Tage` (changed in the last 7 days). The units are German: `Tage`, `Wochen`, `Monate`, `Jahre`. The arrow in the search field offers examples to click.

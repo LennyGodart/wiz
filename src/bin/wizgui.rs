@@ -24,7 +24,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use theme::{bytes, font, kind_of, num, percent, secs, strong, Theme, FINAL, KINDS, OTHER};
+use theme::{age_of, bytes, font, kind_of, num, percent, secs, strong, Theme, AGES, FINAL, KINDS, OTHER};
 use wiz::remove::{self, Job, Trouble};
 use wiz::clean;
 use wiz::search::Wanted;
@@ -75,6 +75,22 @@ impl Data {
         for (e, &k) in self.tree.exts.iter().zip(&self.kinds) {
             s[k as usize] += if self.tree.metric == Metric::Alloc { e.alloc } else { e.size };
         }
+        s
+    }
+
+    /// Platzbedarf je Alter.
+    fn ages(&self) -> Vec<u64> {
+        let (t, now) = (&self.tree, theme::now());
+        let start = Instant::now();
+        let none = || vec![0u64; AGES.len()];
+        let sums = t.nodes.par_chunks(1 << 15).fold(none, |mut s, part| {
+            for n in part.iter().filter(|n| n.name != 0 && !n.is_dir() && t.dir(n.parent).is_some()) {
+                s[age_of(n.mtime, now) as usize] += if t.metric == Metric::Alloc { n.alloc } else { n.size };
+            }
+            s
+        });
+        let s = sums.reduce(none, |a, b| a.iter().zip(&b).map(|(a, b)| a + b).collect());
+        wiz::prof("Alter", start.elapsed());
         s
     }
 }
@@ -220,6 +236,8 @@ enum Act {
     /// laufenden Scan abbrechen
     Stop,
     Focus(Focus),
+    /// Farben nach Alter statt nach Art
+    Aged(bool),
     Metric(Metric),
     Dark(bool),
     Admin,
@@ -367,6 +385,9 @@ struct App {
     query: String,
     hits: Option<Hits>,
     focus: Focus,
+    aged: bool,
+    /// Platz je Alter, für welchen Stand
+    ages: (u64, Vec<u64>),
     root: u32,
     /// Ordner, die die Karte davor und danach gezeigt hat
     trip: [Vec<u32>; 2],
@@ -537,6 +558,8 @@ impl App {
             query: String::new(),
             hits: None,
             focus: Focus::All,
+            aged: false,
+            ages: (u64::MAX, vec![]),
             within: false,
             root: 0,
             trip: Default::default(),
@@ -967,6 +990,12 @@ impl App {
                 self.focus = if self.focus == f { Focus::All } else { f };
                 self.hits = None;
             }
+            Act::Aged(on) => {
+                self.aged = on;
+                if matches!(self.focus, Focus::Kind(_) | Focus::Age(_)) {
+                    (self.focus, self.hits) = (Focus::All, None);
+                }
+            }
             Act::Metric(m) => {
                 self.metric = m;
                 if let Some(d) = own(&mut self.data) {
@@ -1026,7 +1055,7 @@ impl App {
     fn find(&self, d: &Data) -> Hits {
         let (t, start) = (&d.tree, Instant::now());
         let (q, focus, sort) = (self.query.trim(), self.focus, self.sort[Tab::Files as usize]);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
+        let now = theme::now();
         let (want, base) = (Wanted::read(q, now), self.base(t));
         let mut all: Vec<(u64, u32)> = t
             .nodes
@@ -1038,6 +1067,7 @@ impl App {
                         Focus::All => want.dirs || !n.is_dir(),
                         Focus::Kind(k) => !n.is_dir() && d.kinds.get(n.ext as usize).copied().unwrap_or(OTHER) == k,
                         Focus::Ext(e) => !n.is_dir() && n.ext == e,
+                        Focus::Age(a) => !n.is_dir() && age_of(n.mtime, now) == a,
                     }
                     && (q.is_empty() || want.fits(t, i as u32, n))
                     && t.dir(n.parent).is_some()
@@ -1173,11 +1203,25 @@ impl App {
 
     // ---------- Messlatte ----------
 
-    /// Das ganze Laufwerk als Lineal: jede Dateiart ein Abschnitt, darunter die Skala, rechts der freie Platz.
+    /// Farbe einer Datei, in Listen wie auf der Karte.
+    fn color(&self, d: &Data, id: u32) -> Color32 {
+        let n = &d.tree.nodes[id as usize];
+        if self.aged { AGES[age_of(n.mtime, theme::now()) as usize].1 } else { KINDS[d.kinds.get(n.ext as usize).copied().unwrap_or(OTHER) as usize].1 }
+    }
+
+    /// Das ganze Laufwerk als Lineal: jede Dateiart (oder jedes Alter) ein Abschnitt, darunter die Skala, rechts der freie Platz.
     fn ruler(&mut self, ui: &mut Ui, d: &Data, acts: &mut Vec<Act>) {
         let th = self.th;
         let t = &d.tree;
-        let sums = d.sums();
+        let (sums, table): (Vec<u64>, &[(&str, Color32)]) = if self.aged {
+            if self.ages.0 != self.version {
+                self.ages = (self.version, d.ages());
+            }
+            (self.ages.1.clone(), &AGES)
+        } else {
+            (d.sums().to_vec(), &KINDS)
+        };
+        let part = |k: usize| if self.aged { Focus::Age(k as u8) } else { Focus::Kind(k as u8) };
         let mine: u64 = sums.iter().sum();
         // Freien Platz gibt es nur für ganze Laufwerke und nur zum belegten Platz passend
         let drive = d.drive.as_ref().filter(|_| t.metric == Metric::Alloc && d.path.len() <= 3);
@@ -1211,14 +1255,15 @@ impl App {
                 continue;
             }
             let resp = ui.interact(r, ui.scope_id().with(("art", k)), Sense::click());
-            let on = matches!(self.focus, Focus::All | Focus::Ext(_)) || self.focus == Focus::Kind(k as u8);
-            let c = if on { KINDS[k].1 } else { map::mix(th.well, KINDS[k].1, 0.25) };
+            let on = matches!(self.focus, Focus::All | Focus::Ext(_)) || self.focus == part(k);
+            let c = if on { table[k].1 } else { map::mix(th.well, table[k].1, 0.25) };
             bevel(ui, &Theme { edge: map::mix(c, Color32::BLACK, 0.55), dark: true, ..th }, r, c, false);
             if resp.hovered() {
                 ui.painter().rect_stroke(r, 0, Stroke::new(2.0, th.text), StrokeKind::Inside);
             }
-            if resp.on_hover_text(format!("{}\n{}, {}", KINDS[k].0, bytes(s), percent(s, used))).clicked() {
-                acts.push(Act::Focus(Focus::Kind(k as u8)));
+            let what = if self.aged { "Letzte Änderung: " } else { "" };
+            if resp.on_hover_text(format!("{what}{}\n{}, {}", table[k].0, bytes(s), percent(s, used))).clicked() {
+                acts.push(Act::Focus(part(k)));
             }
         }
         // was Windows zusätzlich als belegt meldet: Ordnerlisten, Dateisystem, Schattenkopien
@@ -1255,28 +1300,34 @@ impl App {
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+            for (aged, text, hint) in [(false, "Art", "Farben nach der Art der Dateien"), (true, "Alter", "Farben danach, wie lange sich eine Datei nicht geändert hat")] {
+                if (Button { text, hint, down: self.aged == aged, ..Default::default() }).show(ui, &th).clicked() && self.aged != aged {
+                    acts.push(Act::Aged(aged));
+                }
+            }
+            ui.add_space(6.0);
             for (k, &s) in sums.iter().enumerate() {
                 if s == 0 {
                     continue;
                 }
-                let on = self.focus == Focus::Kind(k as u8);
-                let a = ui.painter().layout_no_wrap(KINDS[k].0.into(), font(13.0), th.text);
+                let on = self.focus == part(k);
+                let a = ui.painter().layout_no_wrap(table[k].0.into(), font(13.0), th.text);
                 let b = ui.painter().layout_no_wrap(bytes(s), font(13.0), th.mute);
                 let (wa, wb) = (a.size().x, b.size().x);
                 let (r, resp) = ui.allocate_exact_size(vec2((wa + wb + 40.0).ceil(), 24.0), Sense::click());
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, KINDS[k].0));
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, table[k].0));
                 let down = on || resp.is_pointer_button_down_on();
                 if down || resp.hovered() {
                     bevel(ui, &th, r, th.raised, down);
                 }
                 let y = r.center().y;
-                chip(ui, r.min.x + 13.0, y, KINDS[k].1);
+                chip(ui, r.min.x + 13.0, y, table[k].1);
                 let (ya, yb) = (y - a.size().y / 2.0, y - b.size().y / 2.0);
                 ui.painter().galley(pos2(r.min.x + 25.0, ya).round(), a, th.text);
                 ui.painter().galley(pos2(r.min.x + 31.0 + wa, yb).round(), b, th.mute);
                 focus_ring(ui, &th, &resp);
-                if resp.on_hover_text(if on { "Filter aufheben (Esc)" } else { "Nur diese Art zeigen" }).clicked() {
-                    acts.push(Act::Focus(Focus::Kind(k as u8)));
+                if resp.on_hover_text(if on { "Filter aufheben (Esc)" } else { "Nur diese Dateien zeigen" }).clicked() {
+                    acts.push(Act::Focus(part(k)));
                 }
             }
         });
@@ -1478,8 +1529,7 @@ impl App {
                 if dir {
                     Sign::Folder.paint(p, pos2(x + 24.0, y), 15.0, th.folder);
                 } else {
-                    let k = d.kinds.get(t.nodes[id as usize].ext as usize).copied().unwrap_or(OTHER);
-                    chip(ui, x + 24.0, y, KINDS[k as usize].1);
+                    chip(ui, x + 24.0, y, self.color(d, id));
                 }
                 let name = if id == t.root { d.path.as_str().into() } else { self.title(t, id) };
                 let room = r.max.x - fixed - x - 40.0;
@@ -1556,8 +1606,7 @@ impl App {
                 if t.is_dir(id) {
                     Sign::Folder.paint(ui.painter(), pos2(r.min.x + 15.0, y1), 15.0, th.folder);
                 } else {
-                    let k = d.kinds.get(t.nodes[id as usize].ext as usize).copied().unwrap_or(OTHER);
-                    chip(ui, r.min.x + 15.0, y1, KINDS[k as usize].1);
+                    chip(ui, r.min.x + 15.0, y1, self.color(d, id));
                 }
                 left(ui, r.min.x + 28.0, y1, &self.title(t, id), font(13.0), text, r.width() - 28.0 - 168.0);
                 left(ui, r.min.x + 28.0, y2, &t.label(t.nodes[id as usize].parent), font(11.0), mute, r.width() - 36.0);
@@ -1710,7 +1759,7 @@ impl App {
             ui.painter().text(area.center(), Align2::CENTER_CENTER, "Hier liegt nichts", font(13.0), th.soft);
             return;
         }
-        let key = map::Key { root: self.root, px, focus: self.focus, query: self.query.clone(), dark: th.dark, version: self.version };
+        let key = map::Key { root: self.root, px, focus: self.focus, aged: self.aged, query: self.query.clone(), dark: th.dark, version: self.version };
         if self.map.as_ref().is_none_or(|m| m.key != key) {
             let before = self.map.as_ref().map(|m| m.key.root);
             let fresh = self.map.as_ref().is_none_or(|m| (m.key.root, m.key.version) != (key.root, key.version));
@@ -2530,6 +2579,31 @@ mod tests {
         s.settle();
         press(&mut s, PointerButton::Extra1);
         assert_eq!(s.app.root, s.id("gross"));
+    }
+
+    #[test]
+    fn farben_nach_alter() {
+        let mut s = Stage::new("alter");
+        let old = std::time::SystemTime::now() - Duration::from_secs(1000 * 86_400);
+        std::fs::File::options().write(true).open(s.dir.join("gross/innen/film.mp4")).unwrap().set_modified(old).unwrap();
+        s.key(K::F5);
+        s.settle();
+        let ctx = s.ctx.clone();
+        s.app.act(&ctx, Act::Focus(Focus::Kind(0)));
+        s.app.act(&ctx, Act::Aged(true));
+        s.settle();
+        assert_eq!(s.app.focus, Focus::All, "der Filter gehört zur anderen Ansicht");
+        let d = s.app.data.clone().unwrap();
+        let film = s.id("film.mp4");
+        let (ages, kinds) = (d.ages(), d.sums());
+        assert_eq!(ages.iter().sum::<u64>(), kinds.iter().sum::<u64>());
+        assert_eq!((ages[3], ages[0]), (d.tree.weight(film), ages.iter().sum::<u64>() - d.tree.weight(film)));
+        assert_eq!((s.app.color(&d, film), s.app.color(&d, s.id("ton.mp3"))), (AGES[3].1, AGES[0].1));
+        s.app.turn(Tab::Files);
+        s.app.act(&ctx, Act::Focus(Focus::Age(3)));
+        drop(d);
+        s.settle();
+        assert_eq!(s.app.hits.as_ref().unwrap().ids, [film]);
     }
 
     /// Direkt nach „Stoppen“ hält der alte Scan den Baum noch kurz fest.

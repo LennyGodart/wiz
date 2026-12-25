@@ -1,5 +1,5 @@
 //! Die Karte: jede Datei ein Grundstück, Fläche = Platzbedarf, Ordner liegen ineinander.
-use crate::theme::{bytes, Theme, KINDS};
+use crate::theme::{age_of, bytes, now, Theme, AGES, KINDS};
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect};
 use wiz::clean::{origin, title};
 use wiz::search::Wanted;
@@ -13,6 +13,7 @@ pub enum Focus {
     All,
     Kind(u8),
     Ext(u32),
+    Age(u8),
 }
 
 pub struct Label {
@@ -30,6 +31,8 @@ pub struct Key {
     pub root: u32,
     pub px: [usize; 2],
     pub focus: Focus,
+    /// Farben nach Alter statt nach Art
+    pub aged: bool,
     /// was im Suchfeld steht
     pub query: String,
     pub dark: bool,
@@ -124,6 +127,8 @@ struct Draw<'a> {
     kinds: &'a [u8],
     th: Theme,
     focus: Focus,
+    aged: bool,
+    now: u32,
     want: Option<Wanted>,
     scale: f32,
     cv: Canvas,
@@ -147,13 +152,14 @@ impl Draw<'_> {
             Focus::All => true,
             Focus::Kind(x) => x == self.kind(id),
             Focus::Ext(e) => e == n.ext,
+            Focus::Age(a) => a == age_of(n.mtime, self.now),
         };
         kind && (inside || self.want.as_ref().is_none_or(|w| w.fits(self.t, id, n)))
     }
 
     fn file_color(&self, id: u32, shown: bool) -> Color32 {
         let n = &self.t.nodes[id as usize];
-        let c = KINDS[self.kind(id) as usize].1;
+        let c = if self.aged { AGES[age_of(n.mtime, self.now) as usize].1 } else { KINDS[self.kind(id) as usize].1 };
         if !shown {
             // blasser als der Grund, damit die Kacheln trotzdem zu erkennen sind
             return if self.th.dark { mix(self.th.back, c, 0.10) } else { mix(mix(self.th.back, Color32::WHITE, 0.5), c, 0.10) };
@@ -299,9 +305,9 @@ fn squarify(items: &[(u32, f64)], area: Rect) -> Vec<(u32, Rect)> {
 /// Alles ist bereit zum Zeichnen; `true`: Die ganze Karte steckt in einem gefundenen Ordner.
 fn begin<'a>(t: &'a Tree, kinds: &'a [u8], th: Theme, key: &Key, scale: f32) -> (Draw<'a>, bool) {
     let [w, h] = key.px;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
+    let now = now();
     let want = Some(key.query.trim()).filter(|q| !q.is_empty()).map(|q| Wanted::read(q, now));
-    let d = Draw { t, kinds, th, focus: key.focus, want, scale, cv: Canvas { w, h, px: vec![th.back; w * h] }, hits: Vec::new(), labels: Vec::new() };
+    let d = Draw { t, kinds, th, focus: key.focus, aged: key.aged, now, want, scale, cv: Canvas { w, h, px: vec![th.back; w * h] }, hits: Vec::new(), labels: Vec::new() };
     let (mut up, mut inside) = (key.root, false);
     while up != t.root && !inside {
         up = t.nodes[up as usize].parent;
@@ -341,7 +347,7 @@ mod tests {
         let t = &d.tree;
         let files: Vec<u32> = (0..t.nodes.len() as u32).filter(|&i| t.exists(i) && !t.is_dir(i)).collect();
         let lit = |query: &str, focus: Focus, root: u32| {
-            let key = Key { root, px: [400, 300], focus, query: query.into(), dark: true, version: 0 };
+            let key = Key { root, px: [400, 300], focus, aged: false, query: query.into(), dark: true, version: 0 };
             let (d, inside) = begin(t, &d.kinds, crate::theme::DARK, &key, 1.0);
             let within = |i: u32| {
                 let (mut up, mut on) = (i, inside);
