@@ -334,6 +334,7 @@ struct Ask {
 
 impl Ask {
     /// Geht es hier auch in den Papierkorb?
+    #[cfg(any(windows, test))]
     fn bin(&self) -> bool {
         !self.forever || self.many()
     }
@@ -2373,12 +2374,13 @@ impl App {
         let m = self.map.as_ref().unwrap();
         m.sheet.show(&p, area, Color32::WHITE);
         let pts = |r: Rect| Rect::from_min_max(area.min + r.min.to_vec2() / scale, area.min + r.max.to_vec2() / scale);
+        let mut bright = Vec::new();
         if self.tab == Tab::Tidy && !self.tidy.shine.is_empty() {
-            let shine: std::collections::HashSet<u32> = self.tidy.shine.iter().copied().collect();
-            let bright = m.areas(|i| shine.contains(&i));
+            let shine: HashSet<u32> = self.tidy.shine.iter().copied().collect();
+            bright = m.areas(|i| shine.contains(&i));
             if !bright.is_empty() {
                 p.rect_filled(area, 0, th.back.gamma_multiply(0.8));
-                m.sheet.show_parts(&p, bright.into_iter().map(|r| r.round()).map(|r| (r, pts(r))));
+                m.sheet.show_parts(&p, bright.iter().map(|r| r.round()).map(|r| (r, pts(r))));
             }
         }
         for l in &m.labels {
@@ -2389,9 +2391,12 @@ impl App {
                 let size = if r.width() > 150.0 { right(ui, r.max.x - 6.0, y, &l.size, font(12.0), th.soft) + 8.0 } else { 0.0 };
                 left(ui, x, y, &l.name, font(12.0), l.ink, r.width() - 12.0 - size);
             } else {
-                left(ui, x, r.min.y + 11.0, &l.name, font(12.0), l.ink, r.width() - 10.0);
+                // die Schrift passt zur Farbe der Kachel, nicht zum Grau darüber
+                let gray = !bright.is_empty() && !bright.iter().any(|b| b.contains(l.area.center()));
+                let ink = if gray { th.soft } else { l.ink };
+                left(ui, x, r.min.y + 11.0, &l.name, font(12.0), ink, r.width() - 10.0);
                 if r.height() > 38.0 {
-                    left(ui, x, r.min.y + 26.0, &l.size, font(12.0), l.ink.gamma_multiply(0.8), r.width() - 10.0);
+                    left(ui, x, r.min.y + 26.0, &l.size, font(12.0), ink.gamma_multiply(0.8), r.width() - 10.0);
                 }
             }
         }
