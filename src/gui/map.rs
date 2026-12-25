@@ -1,6 +1,7 @@
 //! Die Karte: jede Datei ein Grundstück, Fläche = Platzbedarf, Ordner liegen ineinander.
 use crate::theme::{bytes, Theme, KINDS};
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect};
+use wiz::clean::{origin, title};
 use wiz::search::Wanted;
 use wiz::Tree;
 
@@ -190,7 +191,7 @@ impl Draw<'_> {
             // was Filter oder Suche ausblenden, bleibt flach
             if shown { self.cv.tile(tile, c) } else { self.cv.fill(tile, c) }
             if w > 64.0 * s && h > 20.0 * s {
-                self.labels.push(Label { area: tile, name: self.t.name(id).to_owned(), size: bytes(self.t.weight(id)), dir: false, ink: ink_on(c) });
+                self.labels.push(Label { area: tile, name: title(self.t, id, origin).into(), size: bytes(self.t.weight(id)), dir: false, ink: ink_on(c) });
             }
             return;
         }
@@ -208,7 +209,7 @@ impl Draw<'_> {
         if head && depth > 0 {
             self.labels.push(Label {
                 area: Rect::from_min_size(tile.min, vec2(tile.width(), HEAD * s)),
-                name: self.t.name(id).to_owned(),
+                name: title(self.t, id, origin).into(),
                 size: bytes(total as u64),
                 dir: true,
                 ink: self.th.text,

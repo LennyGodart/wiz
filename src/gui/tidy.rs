@@ -256,6 +256,10 @@ struct View {
 
 impl App {
     /// Alter Ort und Löschdatum von etwas im Papierkorb, gemerkt bis zum nächsten Scan.
+    pub fn title<'a>(&self, t: &'a Tree, id: u32) -> std::borrow::Cow<'a, str> {
+        clean::title(t, id, |t, i| self.origin(t, i))
+    }
+
     pub fn origin(&self, t: &Tree, id: u32) -> Option<(String, u32)> {
         self.origins.borrow_mut().entry(id).or_insert_with(|| clean::origin(t, id)).clone()
     }

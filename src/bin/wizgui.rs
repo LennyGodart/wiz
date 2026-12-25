@@ -389,6 +389,16 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
     item(ui, (Sign::Close, th.danger), "Endgültig löschen …", "Umschalt+Entf", can, Ask::one(id, true));
 }
 
+/// Was man ins Suchfeld schreiben kann.
+const EXAMPLES: [(Sign, &str, &str); 6] = [
+    (Sign::Search, "Größer als 1 GB", ">1 GB"),
+    (Sign::Search, "Seit 1 Jahr unverändert", ">1 Jahr"),
+    (Sign::Search, "Groß und alt", ">100 MB >1 Jahr"),
+    (Sign::Search, "Diese Woche geändert", "<7 Tage"),
+    (Sign::Search, "Nur eine Endung", "*.iso"),
+    (Sign::Search, "Name und Größe", "backup >10 MB"),
+];
+
 /// Dasselbe für mehrere ausgewählte Einträge.
 fn menu_all(ui: &mut Ui, th: &Theme, t: &Tree, ids: &[u32], acts: &mut Vec<Act>) {
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -674,7 +684,7 @@ impl App {
         }
         let th = self.th;
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-        let text = format!("Nur in „{}“", t.name(self.root));
+        let text = format!("Nur in „{}“", self.title(t, self.root));
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, self.within, &text));
         ui.painter().rect_filled(r, 0, if resp.hovered() { map::mix(th.raised, th.accent, 0.14) } else { th.raised });
         tick(ui, &th, pos2(r.min.x + 16.0, r.center().y), if self.within { Tick::On } else { Tick::Off });
@@ -1224,16 +1234,33 @@ impl App {
         let place = Rect::from_min_max(pos2((x + 12.0).max(all.max.x - 260.0), all.min.y), pos2(all.max.x, all.min.y + BUTTON));
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt("suchfeld").max_rect(place));
         let r = field(&mut c, &mut self.query, id, "Suchen, auch *.mp4 >1 GB", place.width(), 26, 24)
-            .on_hover_text("*.mp4  Name mit Platzhalter\n>1 GB  größer als\n<10 MB  kleiner als\n>1 Jahr  seitdem nicht geändert\n<7 Tage  in dieser Zeit geändert");
+;
         Sign::Search.paint(c.painter(), pos2(r.rect.min.x + 14.0, r.rect.center().y), 13.0, th.mute);
-        if r.changed() {
+        let mut fresh = r.changed();
+        let b = Rect::from_center_size(pos2(r.rect.max.x - 13.0, r.rect.center().y), vec2(22.0, 22.0));
+        if self.query.is_empty() {
+            let x = c.interact(b, id.with("beispiele"), Sense::click());
+            x.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Beispiele für die Suche"));
+            Sign::Down.paint(c.painter(), b.center(), 10.0, if x.hovered() { th.text } else { th.mute });
+            focus_ring(&c, &th, &x);
+            egui::Popup::menu(&x).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (sign, label, query) in EXAMPLES {
+                    if entry(ui, &th, (sign, th.soft), label, query, true) {
+                        self.query = query.into();
+                        fresh = true;
+                    }
+                }
+            });
+            x.on_hover_text("Beispiele");
+        }
+        if fresh {
             self.hits = None;
             if !self.query.is_empty() {
                 self.turn(Tab::Files);
             }
         }
-        if !self.query.is_empty() {
-            let b = Rect::from_center_size(pos2(r.rect.max.x - 13.0, r.rect.center().y), vec2(22.0, 22.0));
+        if !self.query.is_empty() && !fresh {
             let x = c.interact(b, id.with("leeren"), Sense::click());
             x.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Suche leeren"));
             Sign::Close.paint(c.painter(), b.center(), 10.0, if x.hovered() { th.text } else { th.mute });
@@ -1387,9 +1414,9 @@ impl App {
                     let k = d.kinds.get(t.nodes[id as usize].ext as usize).copied().unwrap_or(OTHER);
                     chip(ui, x + 24.0, y, KINDS[k as usize].1);
                 }
-                let name = if id == t.root { d.path.as_str() } else { t.name(id) };
+                let name = if id == t.root { d.path.as_str().into() } else { self.title(t, id) };
                 let room = r.max.x - fixed - x - 40.0;
-                let w0 = left(ui, x + 36.0, y, name, font(13.0), text, room);
+                let w0 = left(ui, x + 36.0, y, &name, font(13.0), text, room);
                 if t.elsewhere(id) {
                     left(ui, x + 46.0 + w0, y, "eigenes Laufwerk, Doppelklick misst es", font(12.0), mute, room - w0 - 10.0);
                 }
@@ -1465,7 +1492,7 @@ impl App {
                     let k = d.kinds.get(t.nodes[id as usize].ext as usize).copied().unwrap_or(OTHER);
                     chip(ui, r.min.x + 15.0, y1, KINDS[k as usize].1);
                 }
-                left(ui, r.min.x + 28.0, y1, t.name(id), font(13.0), text, r.width() - 28.0 - 168.0);
+                left(ui, r.min.x + 28.0, y1, &self.title(t, id), font(13.0), text, r.width() - 28.0 - 168.0);
                 left(ui, r.min.x + 28.0, y2, &t.label(t.nodes[id as usize].parent), font(11.0), mute, r.width() - 36.0);
                 right(ui, r.max.x - 8.0, y1, &bytes(t.weight(id)), font(13.0), text);
                 right(ui, r.max.x - 80.0, y1, sys::fmt_time(t.mtime(id)).get(..10).unwrap_or(""), font(12.0), mute);
@@ -1586,10 +1613,10 @@ impl App {
                     Sign::Right.paint(ui.painter(), r.center(), 8.0, th.mute);
                 }
                 let last = i + 1 == way.len();
-                let name = if id == t.root { d.path.as_str() } else { t.name(id) };
-                let g = fit(ui, name, font(13.0), if last { th.text } else { th.soft }, (end - x - 24.0).min(180.0));
+                let name = if id == t.root { d.path.as_str().into() } else { self.title(t, id) };
+                let g = fit(ui, &name, font(13.0), if last { th.text } else { th.soft }, (end - x - 24.0).min(180.0));
                 let (r, resp) = ui.allocate_exact_size(vec2(g.size().x.ceil() + 10.0, 20.0), if last { Sense::hover() } else { Sense::click() });
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, !last, name));
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, !last, &*name));
                 if resp.hovered() && !last {
                     bevel(ui, &th, r, th.raised, resp.is_pointer_button_down_on());
                 }
@@ -2596,6 +2623,53 @@ mod tests {
         s.app.recount();
         s.step(vec![]);
         assert!(names(&s).len() > 2);
+    }
+
+    /// Gelöschtes heißt überall so wie früher.
+    #[test]
+    #[cfg(windows)]
+    fn namen_im_papierkorb() {
+        let s = Stage::set("altename", |d| {
+            let bin = d.join("$Recycle.Bin/S-1-5-21");
+            std::fs::create_dir_all(bin.join("$RORDNER")).unwrap();
+            let note = |path: &str| {
+                let wide: Vec<u8> = path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+                [2u64.to_le_bytes().to_vec(), vec![0; 16], (path.len() as u32 + 1).to_le_bytes().to_vec(), wide].concat()
+            };
+            for (name, was) in [("FILM.mp4", "D:\\Urlaub\\Strand.mp4"), ("ORDNER", "D:\\Alte Bilder")] {
+                std::fs::write(bin.join(format!("$I{name}")), note(was)).unwrap();
+            }
+            for name in ["$RFILM.mp4", "$ROHNE.txt", "$RORDNER/$Rest.txt"] {
+                std::fs::write(bin.join(name), vec![1; 9_000_000]).unwrap();
+            }
+        });
+        let t = &s.app.data.as_ref().unwrap().tree;
+        for (name, want) in [("$RFILM.mp4", "Strand.mp4"), ("$RORDNER", "Alte Bilder"), ("$ROHNE.txt", "$ROHNE.txt"), ("$Rest.txt", "$Rest.txt"), ("$Recycle.Bin", "$Recycle.Bin"), ("film.mp4", "film.mp4")] {
+            assert_eq!(s.app.title(t, s.id(name)), want);
+        }
+        let labels: Vec<&str> = s.app.map.as_ref().unwrap().labels.iter().map(|l| l.name.as_str()).collect();
+        assert!(labels.contains(&"Strand.mp4") && labels.contains(&"Alte Bilder"), "{labels:?}");
+    }
+
+    #[test]
+    fn beispiele_im_suchfeld() {
+        let everything = Wanted::default();
+        for (_, _, q) in EXAMPLES {
+            let w = Wanted::read(q, 2_000_000_000);
+            assert!((w.min, w.max, w.since, w.until, w.dirs) != (everything.min, everything.max, everything.since, everything.until, false), "{q}");
+        }
+        let mut s = Stage::new("beispiele");
+        let arrow = egui::Id::unique("suche").with("beispiele");
+        let at = s.ctx.read_response(arrow).unwrap().rect.center();
+        s.click(at, 1);
+        s.settle();
+        let list = s.ctx.memory(|m| m.area_rect(arrow.with("popup"))).unwrap();
+        assert!(list.width() > 200.0 && Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0)).contains_rect(list), "{list:?}");
+        // die letzte Zeile
+        s.click(list.center_bottom() - vec2(0.0, 16.0), 1);
+        s.settle();
+        assert_eq!((s.app.query.as_str(), s.app.tab), (EXAMPLES[5].2, Tab::Files));
+        assert_eq!(s.app.hits.as_ref().unwrap().count, 0);
     }
 
     #[test]

@@ -178,6 +178,7 @@ impl Server {
             name: Pattern::new(args["name"].as_str().unwrap_or_default().trim()),
             dirs,
             min: number(args, "min_mb", 0, 1 << 40) << 20,
+            max: args["max_mb"].as_u64().map_or(u64::MAX, |n| n.min(1 << 40) << 20),
             since: ago("newer_than_days").unwrap_or(0),
             until: ago("older_than_days").unwrap_or(u32::MAX),
             ..Default::default()
@@ -331,6 +332,7 @@ fn tools() -> Value {
             "name": {"type": "string", "description": "Part of the name, or a pattern for the whole name with * and ?, e.g. '*.mkv'. Case does not matter. Leave out for all"},
             "kind": {"type": "string", "enum": ["file", "folder"], "description": "Default file"},
             "min_mb": number("Only matches that take up at least this many MB"),
+            "max_mb": number("Only matches that take up at most this many MB"),
             "older_than_days": number("Last changed at least this many days ago. For a folder the newest file in it counts"),
             "newer_than_days": number("Last changed within this many days"),
             "limit": number("How many matches to list (default 30)"),
@@ -441,6 +443,7 @@ mod tests {
         assert!(text.starts_with("2 Treffer"), "{text}");
         assert!(call(&mut s, "find_files", json!({"path": root, "kind": "folder", "name": "alt"})).0.starts_with("1 Treffer"));
         assert!(call(&mut s, "find_files", json!({"path": root, "older_than_days": 5})).0.starts_with("0 Treffer"));
+        assert!(call(&mut s, "find_files", json!({"path": below, "name": "*.mkv", "max_mb": 0})).0.starts_with("0 Treffer"));
         assert!(call(&mut s, "find_files", json!({"path": root, "kind": "x"})).1);
         assert!(call(&mut s, "cleanup_ideas", json!({"path": below})).0.starts_with("Nichts gefunden"));
         assert!(call(&mut s, "find_duplicates", json!({"path": root})).0.starts_with("0 Dateien gibt es mehrfach"));

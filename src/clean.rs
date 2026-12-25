@@ -2,6 +2,7 @@
 //! nur der fertige Baum, gelöscht wird hier nichts.
 use crate::{sys, Tree};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Component;
 
@@ -299,6 +300,13 @@ pub fn origin(t: &Tree, i: u32) -> Option<(String, u32)> {
         path = path + "\\" + name;
     }
     Some((path, when))
+}
+
+/// Der Name, wie ihn Menschen kennen: Im Papierkorb heißt alles `$R…`, gemeint ist der alte Name.
+pub fn title(t: &Tree, i: u32, origin: impl FnOnce(&Tree, u32) -> Option<(String, u32)>) -> Cow<'_, str> {
+    let name = t.name(i);
+    let was = if name.starts_with("$R") { origin(t, i) } else { None };
+    was.and_then(|(path, _)| Some(path.rsplit('\\').find(|p| !p.is_empty())?.to_owned().into())).unwrap_or(name.into())
 }
 
 /// Fassung 1 hat ein festes Feld für den Pfad, Fassung 2 (seit Windows 10) davor die Länge.
