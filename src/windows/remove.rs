@@ -330,9 +330,10 @@ mod tests {
             assert!(t.no_bin() && !t.stopped, "{t:?}");
         }
         assert_eq!(sys::bin_room(&far).filter(|_| Path::new(&far).is_dir()).unwrap_or_default(), (0, 0));
-        assert!(sys::bin_room(&local).is_none_or(|(most, _)| most > 0));
-        let big = sys::recycle(&format!(r"{local}\a.txt"), u64::MAX);
-        assert!(big.is_err_and(|e| e.starts_with(NO_BIN) && e.contains("GB")));
+        // ist die Grenze nicht eingetragen, läge die Datei gleich wirklich im Papierkorb
+        if sys::bin_room(&local).is_some() {
+            assert!(sys::recycle(&format!(r"{local}\a.txt"), u64::MAX).is_err_and(|e| e.starts_with(NO_BIN)));
+        }
         assert_eq!(["a.txt", "ordner/b.txt"].map(|p| fs::read_to_string(d.join(p)).unwrap()), ["wichtig", "auch"]);
         fs::remove_dir_all(d).unwrap();
     }

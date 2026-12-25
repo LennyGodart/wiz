@@ -6,6 +6,7 @@ use super::{odd, wide};
 use crate::remove::NO_BIN;
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 
 type Any = *mut c_void;
@@ -163,6 +164,23 @@ fn limit(path: &str) -> Option<u64> {
     }
 }
 
+/// Liegt hier inzwischen so viel? Hört auf zu zählen, sobald es feststeht.
+fn reaches(path: &Path, most: u64) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(path) else { return false };
+    let mut sum = m.len();
+    let mut open = if m.is_dir() { vec![path.to_owned()] } else { vec![] };
+    while let Some(dir) = open.pop().filter(|_| sum < most) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => open.push(e.path()),
+                Ok(t) if t.is_file() => sum += e.metadata().map_or(0, |m| m.len()),
+                _ => {}
+            }
+        }
+    }
+    sum >= most
+}
+
 /// In den Papierkorb legen, `size` Bytes groß. Geht das nicht, bleibt es liegen, und die Erklärung beginnt
 /// mit `NO_BIN`. Ein leerer Text heißt: im Fenster von Windows abgebrochen.
 pub fn recycle(path: &str, size: u64) -> Result<(), String> {
@@ -173,8 +191,8 @@ pub fn recycle(path: &str, size: u64) -> Result<(), String> {
     if odd(path) {
         return Err(format!("{NO_BIN}, Windows kommt mit dem Namen nicht zurecht"));
     }
-    // Das merkt Windows erst beim Löschen
-    if let Some(mb) = limit(path).filter(|mb| size >> 20 >= *mb) {
+    // Das merkt Windows erst beim Löschen. Seit dem Scan kann es gewachsen sein, darum wird Großes nachgemessen.
+    if let Some(mb) = limit(path).filter(|mb| size >> 20 >= *mb || size >> 18 >= *mb && reaches(Path::new(path), mb << 20)) {
         return Err(if mb == 0 { format!("{NO_BIN}, der ist hier abgeschaltet") } else { format!("{NO_BIN}, der fasst hier höchstens {}", if mb < 1024 { format!("{mb} MB") } else { format!("{} GB", mb / 1024) }) });
     }
     let list: [*const c_void; 19] = [
@@ -228,5 +246,23 @@ fn words(code: i32) -> String {
         0x8027_001D | 0x8027_001E | 0x8007_00CE => format!("{NO_BIN}, der Pfad ist zu lang"),
         0x8007_0002 | 0x8007_0003 | 0x8027_0023 => "gibt es nicht mehr, oder der Pfad ist zu lang".into(),
         x => format!("Windows meldet Fehler {x:#x}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nachmessen() {
+        let d = std::env::temp_dir().join(format!("wiz-messen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        std::fs::write(d.join("a/eins"), vec![1; 700]).unwrap();
+        std::fs::write(d.join("a/b/zwei"), vec![1; 400]).unwrap();
+        let m = std::fs::symlink_metadata(&d).unwrap().len();
+        assert!(reaches(&d, 1100) && !reaches(&d, 1101 + 3 * m));
+        assert!(reaches(&d.join("a/eins"), 700) && !reaches(&d.join("a/eins"), 701) && !reaches(&d.join("fehlt"), 0));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
