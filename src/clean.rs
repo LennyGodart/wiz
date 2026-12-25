@@ -1,6 +1,6 @@
 //! Bekannte Platzfresser: was sich von selbst wieder anlegt oder niemand mehr braucht. Gelesen wird
 //! nur der fertige Baum, gelöscht wird hier nichts.
-use crate::Tree;
+use crate::{sys, Tree};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::Component;
@@ -10,8 +10,8 @@ use std::path::Component;
 pub enum How {
     /// wie jede andere Datei
     Delete,
-    /// Papierkorb leeren
-    EmptyBin,
+    /// nur den Inhalt, der Ordner selbst bleibt samt seinen Rechten
+    Empty,
     /// geschützt, das kann nur die Speicherbereinigung von Windows
     Windows,
 }
@@ -49,7 +49,7 @@ const BIN: (&str, &str) = ("Papierkorb", "Gelöschtes, das noch Platz belegt. Ge
 
 #[cfg(windows)]
 const PLACES: &[Places] = &[
-    Places { name: BIN.0, hint: BIN.1, how: How::EmptyBin, age: 0, ext: &[], at: &["$Recycle.Bin"] },
+    Places { name: BIN.0, hint: BIN.1, how: How::Empty, age: 0, ext: &[], at: &["$Recycle.Bin/*"] },
     Places {
         name: "Temporäre Dateien",
         hint: "Reste von Programmen, seit mindestens einer Woche nicht verändert",
@@ -61,7 +61,7 @@ const PLACES: &[Places] = &[
     Places {
         name: CACHE.0,
         hint: CACHE.1,
-        how: How::Delete,
+        how: How::Empty,
         age: 0,
         ext: &[],
         at: &[
@@ -75,7 +75,7 @@ const PLACES: &[Places] = &[
     Places {
         name: "Zwischenspeicher der Grafikkarte",
         hint: "Entsteht beim Spielen neu. Der nächste Start eines Spiels dauert einmal länger",
-        how: How::Delete,
+        how: How::Empty,
         age: 0,
         ext: &[],
         at: &[
@@ -89,7 +89,7 @@ const PLACES: &[Places] = &[
     Places {
         name: PACKAGES.0,
         hint: PACKAGES.1,
-        how: How::Delete,
+        how: How::Empty,
         age: 0,
         ext: &[],
         at: &[
@@ -106,7 +106,7 @@ const PLACES: &[Places] = &[
     Places {
         name: DUMPS.0,
         hint: DUMPS.1,
-        how: How::Delete,
+        how: How::Empty,
         age: 0,
         ext: &[],
         at: &[
@@ -136,16 +136,16 @@ const PLACES: &[Places] = &[
 
 #[cfg(not(windows))]
 const PLACES: &[Places] = &[
-    Places { name: BIN.0, hint: BIN.1, how: How::EmptyBin, age: 0, ext: &[], at: &["home/*/.local/share/Trash", "root/.local/share/Trash"] },
+    Places { name: BIN.0, hint: BIN.1, how: How::Empty, age: 0, ext: &[], at: &["home/*/.local/share/Trash", "root/.local/share/Trash"] },
     Places {
         name: PACKAGES.0,
         hint: PACKAGES.1,
-        how: How::Delete,
+        how: How::Empty,
         age: 0,
         ext: &[],
         at: &["home/*/.cache/pip|go-build|yarn|uv|pnpm", "home/*/.npm/_cacache", "home/*/.nuget/packages", "home/*/.gradle/caches", "home/*/.cargo/registry/cache|src", "var/cache/apt|dnf|libdnf5|pacman|zypp"],
     },
-    Places { name: CACHE.0, hint: CACHE.1, how: How::Delete, age: 0, ext: &[], at: &["home/*/.cache/*", "root/.cache/*"] },
+    Places { name: CACHE.0, hint: CACHE.1, how: How::Empty, age: 0, ext: &[], at: &["home/*/.cache/*", "root/.cache/*"] },
     Places { name: DUMPS.0, hint: DUMPS.1, how: How::Delete, age: 0, ext: &[], at: &["var/crash/*", "var/lib/systemd/coredump/*"] },
 ];
 
@@ -174,16 +174,19 @@ fn has(t: &Tree, dir: u32, test: impl Fn(&str) -> bool) -> bool {
     t.kids(dir).iter().any(|&k| test(t.name(k)))
 }
 
-/// Hier liegen Programme, keine eigenen Projekte.
-const FOREIGN: [&str; 7] = ["AppData", "Program Files", "Program Files (x86)", "ProgramData", "Windows", "$Recycle.Bin", "WindowsApps"];
+/// Hier liegen Programme und Spiele, keine eigenen Dateien.
+const FOREIGN: [&str; 14] = [
+    "AppData", "Program Files", "Program Files (x86)", "ProgramData", "Windows", "Windows.old", "WindowsApps", "$Recycle.Bin", "System Volume Information", "Recovery",
+    "steamapps", "XboxGames", "Epic Games", "Riot Games",
+];
 
-fn foreign(t: &Tree, mut i: u32) -> bool {
+/// Gehört das zu einem Programm oder zu Windows? Auch alles in versteckten Ordnern wie `.vscode`.
+pub fn foreign(t: &Tree, mut i: u32) -> bool {
     if t.root_path.components().any(|c| c.as_os_str().to_str().is_some_and(|n| FOREIGN.iter().any(|f| same(f, n)))) {
         return true;
     }
     while i != t.root {
         let name = t.name(i);
-        // versteckte Ordner wie .vscode enthalten fertige Erweiterungen
         if FOREIGN.iter().any(|f| same(f, name)) || cfg!(not(windows)) && matches!(name, "usr" | "opt" | "snap") {
             return true;
         }
@@ -230,8 +233,10 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
     let mut taken: HashSet<u32> = HashSet::new();
     for p in PLACES {
         let old = |i: &u32| p.age == 0 || t.mtime(*i) > 0 && t.mtime(*i) < now.saturating_sub(p.age * DAY);
+        // im Papierkorb hat jeder Benutzer seinen eigenen Ordner
+        let mine = |i: &u32| !(cfg!(windows) && p.name == BIN.0) || t.name(*i) == sys::sid();
         let kind = |i: &u32| p.ext.is_empty() || !t.is_dir(*i) && p.ext.iter().any(|e| t.exts.get(t.nodes[*i as usize].ext as usize).is_some_and(|x| x.name == *e));
-        let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(i) && kind(i) && taken.insert(*i)).collect();
+        let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(i) && kind(i) && mine(i) && taken.insert(*i)).collect();
         groups.push(Group { name: p.name, hint: p.hint, how: p.how, ids, sum: 0 });
     }
     // Chrome und seine Verwandten nennen ihren Speicher nur „Cache“, das könnte alles Mögliche sein

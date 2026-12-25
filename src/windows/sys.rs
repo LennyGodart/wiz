@@ -1,5 +1,6 @@
 //! Alles, was wiz unter Windows vom System braucht. Die paar Aufrufe sind von Hand beschrieben,
 //! das spart ein großes Zusatzpaket.
+use crate::disk::Overlapped;
 use crate::ntfs::{u32le, u64le, unix};
 use crate::walk::Entry;
 use std::cell::RefCell;
@@ -33,6 +34,7 @@ extern "system" {
     fn TerminateProcess(h: isize, code: u32) -> i32;
     fn WaitForSingleObject(h: isize, ms: u32) -> u32;
     fn FileTimeToSystemTime(time: *const u64, out: *mut SystemTime) -> i32;
+    fn DeviceIoControl(h: isize, code: u32, input: *const c_void, ilen: u32, out: *mut c_void, olen: u32, got: *mut u32, wait: *mut Overlapped) -> i32;
     fn SystemTimeToTzSpecificLocalTime(zone: *const c_void, utc: *const SystemTime, local: *mut SystemTime) -> i32;
 }
 
@@ -59,6 +61,7 @@ struct FileOp {
 extern "system" {
     fn ShellExecuteW(window: isize, verb: *const u16, file: *const u16, args: *const u16, dir: *const u16, show: i32) -> isize;
     fn SHFileOperationW(op: *mut FileOp) -> i32;
+    fn SHUpdateRecycleBinIcon() -> i32;
 }
 
 /// Text für Windows: UTF-16 mit einer Null am Ende.
@@ -66,6 +69,18 @@ pub fn wide(s: &str) -> Vec<u16> {
     let mut w: Vec<u16> = s.encode_utf16().collect();
     w.push(0);
     w
+}
+
+/// Frage an einen Treiber. Liefert die Zahl der Bytes in `out`.
+pub fn ioctl(h: isize, code: u32, input: &[u64], out: &mut [u64]) -> std::io::Result<usize> {
+    let mut got = 0;
+    let ok = unsafe { DeviceIoControl(h, code, input.as_ptr().cast(), size_of_val(input) as u32, out.as_mut_ptr().cast(), size_of_val(out) as u32, &mut got, null_mut()) };
+    if ok != 0 { Ok(got as usize) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Das Bild des Papierkorbs an seinen Inhalt anpassen.
+pub fn refresh_bin() {
+    unsafe { SHUpdateRecycleBinIcon() };
 }
 
 /// In den Papierkorb legen. Passt es dort nicht hinein, fragt Windows selbst, ob es ganz weg soll.
@@ -239,6 +254,32 @@ pub fn is_admin() -> bool {
     unsafe { GetTokenInformation(token.0, 20, (&raw mut full).cast(), 4, &mut got) != 0 && full != 0 }
 }
 
+/// Kennung des angemeldeten Benutzers, `S-1-5-21-…`. So heißt sein Ordner im Papierkorb.
+pub fn sid() -> &'static str {
+    static SID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SID.get_or_init(|| {
+        let (mut token, mut got, mut out) = (0isize, 0u32, [0u64; 16]);
+        if unsafe { OpenProcessToken(GetCurrentProcess(), 8, &mut token) } == 0 {
+            return String::new();
+        }
+        let token = Handle(token);
+        // TokenUser: Zeiger auf die Kennung, die im selben Puffer steht
+        if unsafe { GetTokenInformation(token.0, 1, out.as_mut_ptr().cast(), 128, &mut got) } == 0 {
+            return String::new();
+        }
+        let b = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), 128) };
+        let at = (out[0] as usize).wrapping_sub(out.as_ptr() as usize);
+        if at > 60 || at + 8 + 4 * b[at + 1] as usize > 128 {
+            return String::new();
+        }
+        let mut s = format!("S-{}-{}", b[at], b[at + 2..at + 8].iter().fold(0u64, |a, &x| a << 8 | x as u64));
+        for i in 0..b[at + 1] as usize {
+            s += &format!("-{}", u32le(b, at + 8 + 4 * i));
+        }
+        s
+    })
+}
+
 /// wiz nochmal starten, diesmal mit der Frage von Windows nach Adminrechten. true = es läuft.
 pub fn relaunch_admin(args: &str) -> bool {
     std::env::current_exe().is_ok_and(|me| {
@@ -325,6 +366,15 @@ pub fn drive_info(root: &str) -> Option<DriveInfo> {
     let (total, free) = disk_space(&w)?;
     let text = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(0)]);
     Some(DriveInfo { root, name: format!("{letter}:"), label: text(&label), fs: text(&fs), total, free })
+}
+
+/// Liegt der Pfad auf einer Festplatte mit beweglichem Kopf? Dort kostet Springen viel Zeit.
+pub fn spins(path: &std::path::Path) -> bool {
+    let Some(letter) = path.to_str().filter(|p| p.get(1..2) == Some(":")).map(|p| &p[..1]) else { return true };
+    let Some(h) = open_existing(&format!(r"\\.\{letter}:"), 0, 0) else { return false };
+    // IOCTL_STORAGE_QUERY_PROPERTY, StorageDeviceSeekPenaltyProperty
+    let mut out = [0u64; 2];
+    ioctl(h.0, 0x002D_1400, &[7, 0], &mut out).is_ok_and(|n| n >= 9) && out[1] & 0xFF != 0
 }
 
 /// Seriennummer des Volumes (untere 32 Bit), um ein physisches Laufwerk sicher zuzuordnen.

@@ -29,6 +29,7 @@ pub(crate) struct Sub {
     /// Platz in `Folder::items`
     pub at: usize,
     /// Kennung bei NTFS
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub id: u64,
     /// None = schon bekannt und deshalb nicht noch einmal gelesen
     pub inside: Option<Folder>,

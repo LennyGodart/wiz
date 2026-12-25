@@ -213,6 +213,17 @@ pub fn mounted_below(path: &Path) -> Option<String> {
 pub fn file_id(path: &str) -> Option<(u64, u64)> {
     std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
+/// Den Papierkorb unterscheidet hier schon sein Ort.
+pub fn sid() -> &'static str {
+    ""
+}
+/// Liegt der Pfad auf einer Festplatte mit beweglichem Kopf? Dort kostet Springen viel Zeit.
+pub fn spins(path: &Path) -> bool {
+    let Ok(dev) = std::fs::metadata(path).map(|m| m.dev()) else { return false };
+    let at = format!("/sys/dev/block/{}:{}", libc::major(dev), libc::minor(dev));
+    // eine Partition erbt das von ihrer Platte
+    ["queue/rotational", "../queue/rotational"].iter().any(|p| std::fs::read_to_string(format!("{at}/{p}")).is_ok_and(|s| s.trim() == "1"))
+}
 /// (Größe, belegt)
 pub fn file_size(path: &str) -> Option<(u64, u64)> {
     std::fs::symlink_metadata(path).ok().map(|m| (m.size(), m.blocks() * 512))

@@ -1,6 +1,5 @@
 //! Rescan ohne Adminrechte. Das Änderungsjournal von NTFS nennt jedem Benutzer, in welchen Ordnern
 //! sich etwas getan hat, nur ohne Namen. Nur diese Ordner werden neu gelesen, der Rest bleibt.
-use crate::disk::Overlapped;
 use crate::names::{Arena, NameWriter};
 use crate::ntfs::{u32le, u64le};
 use crate::sys;
@@ -9,7 +8,6 @@ use crate::walk::{self, Folder, Shared};
 use crate::{prof, Progress};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -50,13 +48,7 @@ fn open(disk: &str) -> Result<File, String> {
 }
 
 fn ioctl(f: &File, code: u32, input: &[u64], out: &mut [u64]) -> Result<usize, String> {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn DeviceIoControl(h: isize, code: u32, input: *const c_void, ilen: u32, out: *mut c_void, olen: u32, got: *mut u32, wait: *mut Overlapped) -> i32;
-    }
-    let mut got = 0;
-    let ok = unsafe { DeviceIoControl(f.as_raw_handle() as isize, code, input.as_ptr().cast(), size_of_val(input) as u32, out.as_mut_ptr().cast(), size_of_val(out) as u32, &mut got, std::ptr::null_mut()) };
-    if ok != 0 { Ok(got as usize) } else { Err(format!("Änderungsjournal: {}", std::io::Error::last_os_error())) }
+    sys::ioctl(f.as_raw_handle() as isize, code, input, out).map_err(|e| format!("Änderungsjournal: {e}"))
 }
 
 /// (Nummer des Journals, älteste und nächste Position)

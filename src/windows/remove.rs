@@ -126,34 +126,43 @@ impl Run<'_> {
     }
 }
 
+/// Ein Durchgang. `true` neben dem Grund heißt: Warten könnte helfen.
+fn round(path: &str, job: &Job) -> Result<(), (Trouble, bool)> {
+    let p = raw(path);
+    let m = match fs::symlink_metadata(&p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err((Trouble { path: path.into(), why: words(&e), left: 1, ..Default::default() }, false)),
+    };
+    let run = Run { job, left: AtomicU64::new(0), bad: Mutex::new(Vec::new()) };
+    run.any(&p, &m);
+    if job.stop.load(Relaxed) {
+        return Err((Trouble { path: path.into(), why: "abgebrochen".into(), stopped: true, ..Default::default() }, false));
+    }
+    let bad = run.bad.into_inner().unwrap();
+    // Was ein Programm offen hat, lässt sich beheben: das zuerst nennen
+    let held = bad.iter().find(|b| passing(&b.1));
+    let Some((at, e)) = held.or(bad.first()) else { return Ok(()) };
+    Err((Trouble { path: plain(at), why: words(e), left: run.left.into_inner(), users: vec![], stopped: false }, held.is_some()))
+}
+
+/// Sofort und endgültig löschen, ohne auf etwas zu warten.
+pub fn once(path: &str, job: &Job) -> Result<(), Trouble> {
+    round(path, job).map_err(|t| t.0)
+}
+
 /// Sofort und endgültig löschen. Kurze Sperren (Vorschaubilder, Virenscanner) wartet es ab.
 pub fn forever(path: &str, job: &Job) -> Result<(), Trouble> {
-    let p = raw(path);
-    let mut trouble = Trouble::default();
-    for round in 0..5 {
-        if round > 0 {
-            std::thread::sleep(Duration::from_millis(400));
+    let mut left = 4;
+    loop {
+        match round(path, job) {
+            Ok(()) => return Ok(()),
+            Err((_, true)) if left > 0 => std::thread::sleep(Duration::from_millis(400)),
+            Err((t, _)) if t.stopped => return Err(t),
+            Err((t, _)) => return Err(Trouble { users: sys::users(&t.path), ..t }),
         }
-        let m = match fs::symlink_metadata(&p) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(Trouble { path: path.into(), why: words(&e), left: 1, ..Default::default() }),
-        };
-        let run = Run { job, left: AtomicU64::new(0), bad: Mutex::new(Vec::new()) };
-        run.any(&p, &m);
-        if job.stop.load(Relaxed) {
-            return Err(Trouble { path: path.into(), why: "abgebrochen".into(), stopped: true, ..Default::default() });
-        }
-        let bad = run.bad.into_inner().unwrap();
-        // Was ein Programm offen hat, lässt sich beheben: das zuerst nennen
-        let Some((at, e)) = bad.iter().find(|b| passing(&b.1)).or(bad.first()) else { return Ok(()) };
-        trouble = Trouble { path: plain(at), why: words(e), left: run.left.into_inner(), users: vec![], stopped: false };
-        if !bad.iter().any(|b| passing(&b.1)) {
-            break;
-        }
+        left -= 1;
     }
-    trouble.users = sys::users(&trouble.path);
-    Err(trouble)
 }
 
 /// In den Papierkorb. Ist eine Datei offen, meldet wiz das selbst, statt Windows fragen zu lassen.

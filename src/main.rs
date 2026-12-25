@@ -33,6 +33,25 @@ fn tidy(path: &str, most: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Dateien mit gleichem Inhalt, gelöscht wird nichts.
+fn twins(path: &str, most: usize) -> Result<(), String> {
+    let t = scan(path, &Progress::default())?;
+    let start = std::time::Instant::now();
+    let search = wiz::twins::Search::new(&t);
+    wiz::prof("Doppelte: Vorauswahl", start.elapsed());
+    let prog = Progress::default();
+    let found = search.run(&prog)?;
+    wiz::prof(&format!("Doppelte: {} verglichen", human(prog.total.load(std::sync::atomic::Ordering::Relaxed))), start.elapsed());
+    for s in found.sets.iter().take(most) {
+        println!("{:>10}  {} mal {}", human(s.spare()), s.files.len(), human(s.size));
+        for f in &s.files {
+            println!("            {}", t.label(f.0));
+        }
+    }
+    println!("{:>10}  doppelt in {} Gruppen, {} Dateien nicht lesbar", human(found.sets.iter().map(|s| s.spare()).sum()), found.sets.len(), found.skipped);
+    Ok(())
+}
+
 /// Mehrere Durchgänge messen, jeder liest alles neu.
 fn bench(path: &str, rounds: usize) -> Result<(), String> {
     let mut t = Vec::new();
@@ -201,6 +220,7 @@ const HELP: &str = "wiz [PFAD | SERVER:/PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDN
   --bench N   N Durchgänge messen
   --endungen N Endungen nach Platzbedarf
   --aufraeumen  zeigen, was sich meistens löschen lässt
+  --doppelte   Dateien mit gleichem Inhalt suchen (ab 1 MB)
   --pruefen N N zufällige Ordner mit Windows vergleichen
   --rescan N  N Rescans messen und mit einem Vollscan vergleichen (legt kurz Testdateien an)
   --mft-probe C:  nachrechnen, ob sich die Dateiliste des Laufwerks frisch ablegen lässt
@@ -212,6 +232,7 @@ const HELP: &str = "wiz [PFAD] [-d TIEFE=2] [-k EINTRÄGE_JE_ORDNER=15] [-f GRÖ
   --bench N   N Durchgänge messen
   --endungen N Endungen nach Platzbedarf
   --aufraeumen  zeigen, was sich meistens löschen lässt
+  --doppelte   Dateien mit gleichem Inhalt suchen (ab 1 MB)
   --mcp       MCP-Server über stdin/stdout";
 
 // Dateiliste und Änderungsjournal gibt es nur bei NTFS unter Windows
@@ -232,7 +253,8 @@ fn main() {
     init_pool();
     let mut path = String::from(".");
     let (mut depth, mut k, mut nfiles, mut rounds, mut probes, mut exts) = (2usize, 15usize, 20usize, 0usize, 0usize, 0usize);
-    let (mut again, mut moving, mut tidying) = (0usize, None, false);
+    let (mut again, mut moving) = (0usize, None);
+    let mut special: Option<fn(&str, usize) -> Result<(), String>> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut num = |flag: &str| -> usize {
@@ -251,7 +273,8 @@ fn main() {
             "--rescan" => again = num("--rescan"),
             "--mft-neu" => moving = Some(false),
             "--mft-probe" => moving = Some(true),
-            "--aufraeumen" => tidying = true,
+            "--aufraeumen" => special = Some(tidy),
+            "--doppelte" => special = Some(twins),
             "--mcp" => return mcp::serve(),
             // nur für das Auto-Update, siehe src/install.rs
             #[cfg(windows)]
@@ -293,7 +316,7 @@ fn main() {
             _ => path = a,
         }
     }
-    let res = if tidying { tidy(&path, k) } else if let Some(dry) = moving { relocate(&path, dry) } else if again > 0 { rescans(&path, again) } else if probes > 0 { check(&path, probes) } else if rounds > 0 { bench(&path, rounds) } else { run(&path, depth, k, nfiles, exts).map(|t| print!("{t}")) };
+    let res = if let Some(f) = special { f(&path, k) } else if let Some(dry) = moving { relocate(&path, dry) } else if again > 0 { rescans(&path, again) } else if probes > 0 { check(&path, probes) } else if rounds > 0 { bench(&path, rounds) } else { run(&path, depth, k, nfiles, exts).map(|t| print!("{t}")) };
     if let Err(e) = res {
         eprintln!("{e}");
         std::process::exit(1);

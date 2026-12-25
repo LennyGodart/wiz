@@ -23,6 +23,7 @@ pub mod sys;
 #[path = "windows/trail.rs"]
 pub mod trail;
 pub mod tree;
+pub mod twins;
 pub mod update;
 pub mod walk;
 
