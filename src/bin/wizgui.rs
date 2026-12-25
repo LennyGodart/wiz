@@ -30,7 +30,7 @@ use wiz::clean;
 use wiz::search::Wanted;
 use wiz::sys::{self, DriveInfo};
 use wiz::twins;
-use wiz::{Metric, Progress, Tree, NONE};
+use wiz::{Metric, News, Progress, Tree, NONE};
 
 const ROW: f32 = 22.0;
 /// Höhe der Reiter links und der Pfadleiste rechts, damit beide Felder auf einer Linie beginnen.
@@ -82,8 +82,19 @@ impl Data {
 struct Running {
     path: String,
     prog: Arc<Progress>,
-    rx: Receiver<Result<Data, String>>,
+    rx: Receiver<Result<Arrival, String>>,
     since: Instant,
+}
+
+enum Arrival {
+    Whole(Data),
+    /// Änderungen zu dem, was schon da ist
+    #[cfg_attr(not(windows), allow(dead_code))]
+    News(News, Option<DriveInfo>),
+}
+
+fn kinds(t: &Tree) -> Vec<u8> {
+    t.exts.iter().map(|e| kind_of(&e.name)).collect()
 }
 
 /// `old`: nur die Änderungen seit diesem Ergebnis holen, wenn das geht.
@@ -94,23 +105,24 @@ fn start(path: &str, metric: Metric, old: Option<Arc<Data>>, ctx: Arc<OnceLock<e
     let (p, pr) = (path.to_owned(), prog.clone());
     std::thread::spawn(move || {
         let image = wiz::is_image(&p);
-        let r = if image {
-            wiz::scan(&p, &pr)
-        } else if let Some(d) = &old {
-            wiz::rescan(&d.tree, &pr)
-        } else {
-            wiz::scan(&p, &pr)
+        let r = match &old {
+            Some(d) if !image => wiz::news(&d.tree, &pr),
+            _ => wiz::scan(&p, &pr).map(News::All),
         };
-        drop(old);
-        let r = r.map(|mut tree| {
+        drop(old); // eintragen geht nur, wenn ihn sonst niemand mehr hält
+        let r = r.map(|news| {
+            let mut tree = match news {
+                News::All(tree) => tree,
+                #[cfg(windows)]
+                news => return Arrival::News(news, sys::drive_info(&p)),
+            };
             if metric != tree.metric {
                 tree.metric = metric;
                 tree.finish();
             }
-            let kinds = tree.exts.iter().map(|e| kind_of(&e.name)).collect();
             let root = tree.root_path.to_string_lossy().into_owned();
             let drive = sys::drive_info(&root);
-            Data { tree, kinds, drive, path: if image { p } else { root } }
+            Arrival::Whole(Data { kinds: kinds(&tree), tree, drive, path: if image { p } else { root } })
         });
         let _ = tx.send(r);
         if let Some(c) = ctx.get() {
@@ -558,36 +570,53 @@ impl App {
         }
     }
 
-    fn arrive(&mut self, d: Data) {
-        let old = self.data.take();
-        let t = &d.tree;
-        let same = old.as_ref().is_some_and(|o| o.path == d.path);
-        // Sind die Nummern dieselben (in der MFT immer), bleiben Auswahl und offene Ordner
-        let keep = same && (t.follows || t.mark.is_some() && old.as_ref().is_some_and(|o| o.tree.mark.is_some()));
-        self.before = if same { old.as_ref().map(|o| o.tree.alloc(o.tree.root)) } else { None };
-        if let Some(o) = old.as_ref().filter(|_| keep) {
-            // Freie Nummern werden neu vergeben. Dasselbe ist nur, was noch am selben Ort liegt
-            let same = |i: u32| t.exists(i) && o.tree.exists(i) && t.is_dir(i) == o.tree.is_dir(i) && t.label(i) == o.tree.label(i);
-            self.open.retain(|&i| same(i) && t.dir(i).is_some());
-            self.sel = self.sel.filter(|&i| same(i));
-            self.anchor = self.anchor.filter(|&i| same(i));
-            self.more.retain(|&i| same(i));
-            self.tidy.keep(same);
-            if !same(self.root) || t.dir(self.root).is_none() {
-                self.root = t.root;
+    fn arrive(&mut self, a: Arrival) {
+        // Sind die Nummern dieselben (in der MFT immer), bleiben Auswahl und offene Ordner. Freie
+        // Nummern werden aber neu vergeben. Dasselbe ist nur, was noch am selben Ort liegt.
+        let (mut before, mut ext, mut places) = (None, None, HashMap::new());
+        if let Some(o) = self.data.as_ref().filter(|o| if let Arrival::Whole(d) = &a { d.path == o.path } else { true }) {
+            let t = &o.tree;
+            before = Some(t.alloc(t.root));
+            if !matches!(&a, Arrival::Whole(d) if d.tree.mark.is_none() || t.mark.is_none()) {
+                let all = self.open.iter().chain(&self.more).chain(self.tidy.marks()).chain(&self.sel).chain(&self.anchor).chain([&self.root]);
+                places = all.filter(|&&i| t.exists(i)).map(|&i| (i, (t.is_dir(i), t.label(i)))).collect();
+                if let Focus::Ext(e) = self.focus {
+                    ext = Some(t.exts[e as usize].name.clone()); // auch Endungen werden neu nummeriert
+                }
             }
-            if let Focus::Ext(e) = self.focus {
-                // Endungen werden bei jedem Scan neu nummeriert
-                let name = &o.tree.exts[e as usize].name;
-                self.focus = t.exts.iter().position(|x| x.name == *name).map_or(Focus::All, |i| Focus::Ext(i as u32));
-            }
-        } else {
-            self.tidy.reset();
-            self.open.clear();
-            self.pick(None);
-            self.root = t.root;
-            self.focus = Focus::All;
         }
+        match a {
+            Arrival::Whole(d) => {
+                let old = self.data.replace(Arc::new(d));
+                // mehrere Millionen Einträge freigeben soll das Bild nicht aufhalten
+                std::thread::spawn(move || drop(old));
+            }
+            Arrival::News(news, drive) => {
+                let Some(d) = self.data.as_mut().and_then(Arc::get_mut) else { return self.scan(self.input.clone(), true) };
+                d.tree.update(news);
+                (d.kinds, d.drive) = (kinds(&d.tree), drive);
+            }
+        }
+        let Some(d) = self.data.clone() else { return };
+        let t = &d.tree;
+        self.before = before;
+        let same = |i: u32| places.get(&i).is_some_and(|(dir, path)| t.exists(i) && t.is_dir(i) == *dir && t.label(i) == *path);
+        self.open.retain(|&i| same(i) && t.dir(i).is_some());
+        self.sel = self.sel.filter(|&i| same(i));
+        self.anchor = self.anchor.filter(|&i| same(i));
+        self.more.retain(|&i| same(i));
+        if places.is_empty() {
+            self.tidy.reset();
+        } else {
+            self.tidy.keep(&same);
+        }
+        if !same(self.root) || t.dir(self.root).is_none() {
+            self.root = t.root;
+        }
+        self.focus = match self.focus {
+            Focus::Ext(_) => ext.and_then(|name| t.exts.iter().position(|x| x.name == name)).map_or(Focus::All, |i| Focus::Ext(i as u32)),
+            f => if places.is_empty() { Focus::All } else { f },
+        };
         self.open.insert(t.root);
         self.ask = None;
         self.anim = None;
@@ -597,10 +626,7 @@ impl App {
                 *x = new.clone();
             }
         }
-        self.data = Some(Arc::new(d));
         self.changed();
-        // mehrere Millionen Einträge freigeben soll das Bild nicht aufhalten
-        std::thread::spawn(move || drop(old));
     }
 
     /// Baum hat sich geändert: alles Abgeleitete neu rechnen.

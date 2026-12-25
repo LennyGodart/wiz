@@ -412,49 +412,38 @@ pub fn scan(letter: char, root_path: &Path, prog: &Progress, t0: Instant) -> Res
     Ok(t)
 }
 
+/// Aktuelle Einträge, noch nicht eingetragen.
+pub struct News {
+    ups: Vec<(u32, Node)>,
+    mark: live::Mark,
+    /// so viele unterscheiden sich wirklich
+    count: usize,
+    t0: Instant,
+}
+
 /// Nur holen, was sich seit `old` geändert hat. Windows führt darüber lückenlos Buch; die Einträge
-/// der betroffenen Dateien werden frisch gelesen, alle Summen neu gerechnet.
-pub fn rescan(letter: char, old: &Tree, t0: Instant) -> Result<Tree, String> {
+/// der betroffenen Dateien werden frisch gelesen.
+pub fn look(letter: char, old: &Tree, t0: Instant) -> Result<News, String> {
     let mark = old.mark.as_ref().ok_or("kein Stand im Änderungsjournal")?;
     if old.arena.crowded() {
         return Err("Namensspeicher voll".into());
     }
-    let (nodes, got) = std::thread::scope(|s| {
-        let got = s.spawn(|| {
-            let mut live = Live::resume(letter, mark)?;
-            let v = Volume::open(letter)?;
-            let ups = live.pull(&v, &old.arena, &old.table)?;
-            prof(&format!("  Journal: {} Einträge aktuell geholt", ups.len()), t0.elapsed());
-            Ok::<_, String>((live.mark, ups))
-        });
-        (copy(&old.nodes), got.join().unwrap_or(Err("abgestürzt".into())))
-    });
-    let (mut nodes, (mark, ups)) = (nodes, got?);
-    prof("Stand übernommen", t0.elapsed());
+    let mut live = Live::resume(letter, mark)?;
+    let ups = live.pull(&Volume::open(letter)?, &old.arena, &old.table)?;
+    prof(&format!("  Journal: {} Einträge aktuell geholt", ups.len()), t0.elapsed());
     let count = ups.iter().filter(|(i, n)| old.nodes.get(*i as usize).copied().unwrap_or_default().differs(n, &old.arena)).count();
-    let mut known = old.known.clone();
-    live::apply(&mut nodes, &mut known, ups);
-    let mut t = Tree::new(nodes, old.arena.clone(), old.table.clone(), old.root, old.root_path.clone());
-    t.known = known;
-    t.metric = old.metric;
+    Ok(News { ups, mark: live.mark, count, t0 })
+}
+
+/// Eintragen, Summen neu rechnen.
+pub fn apply(t: &mut Tree, News { ups, mark, count, t0 }: News) {
+    live::apply(&mut t.nodes, &mut t.known, ups);
     t.finish();
     t.mark = Some(mark);
     t.follows = true;
     t.method = format!("Änderungen seit dem letzten Scan: {count}");
     t.secs = t0.elapsed().as_secs_f64();
     prof("Baum fertig", t0.elapsed());
-    Ok(t)
-}
-
-/// Kopie mit allen Threads, mit etwas Luft für neue Dateien.
-pub(crate) fn copy(from: &[Node]) -> Vec<Node> {
-    use rayon::prelude::*;
-    const CH: usize = 1 << 15;
-    let mut out: Vec<Node> = Vec::with_capacity(from.len() + CH);
-    let p = Ptr(out.as_mut_ptr());
-    from.par_chunks(CH).enumerate().for_each(|(c, x)| unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), p.at(c * CH), x.len()) });
-    unsafe { out.set_len(from.len()) };
-    out
 }
 
 /// Eine MFT-Kopie auswerten (Entwicklung).
@@ -477,6 +466,78 @@ pub fn scan_image(path: &Path, prog: &Progress) -> Result<Tree, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::names::{ExtCache, NameWriter};
+    use std::collections::BTreeMap;
+
+    /// Viele Runden Änderungen im selben Baum: Er muss immer so aussehen wie ein ganz neuer.
+    #[test]
+    fn eintragen_wie_neu_gebaut() {
+        type Disk = BTreeMap<u32, (u32, String, bool, u64)>;
+        fn node(id: u32, disk: &Disk, w: &mut NameWriter, c: &mut ExtCache) -> Node {
+            let Some((parent, name, dir, size)) = disk.get(&id) else { return Node::default() };
+            let s = w.push_str(name);
+            Node { size: *size, alloc: size * 2, parent: *parent, name: s.at, mtime: id, attrs: if *dir { DIR } else { 0 }, ext: if *dir { 0 } else { c.id(s) }, short: 0 }
+        }
+        fn show(t: &Tree) -> Vec<(String, u64, u64, usize)> {
+            let mut v: Vec<_> = (0..t.nodes.len() as u32).filter(|&i| t.dir(t.nodes[i as usize].parent).is_some() && t.exists(i)).map(|i| (t.label(i), t.size(i), t.alloc(i), t.kids(i).len())).collect();
+            v.sort();
+            v
+        }
+        fn exts(t: &Tree) -> Vec<(String, u64, u64)> {
+            let mut v: Vec<_> = t.exts.iter().filter(|e| e.files > 0).map(|e| (e.name.clone(), e.size, e.files)).collect();
+            v.sort();
+            v
+        }
+        let fresh = |disk: &Disk| {
+            let (arena, table) = (Arena::new(), ExtTable::default());
+            let mut nodes = Vec::new();
+            {
+                let (mut w, mut c) = (NameWriter::new(&arena), ExtCache::new(&table, &arena));
+                for id in 0..=*disk.keys().last().unwrap() {
+                    nodes.push(node(id, disk, &mut w, &mut c));
+                }
+            }
+            let mut t = Tree::new(nodes, arena, table, ROOT, "C:\\".into());
+            t.finish();
+            t
+        };
+        let mut disk: Disk = [(ROOT, (ROOT, "C:".into(), true, 0))].into();
+        // eigene Zufallszahlen: jeder Lauf ist derselbe
+        let mut seed = 7u32;
+        let mut dice = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let mut t = fresh(&disk);
+        for round in 0..60u32 {
+            let mut touched = std::collections::BTreeSet::new();
+            for _ in 0..40 {
+                let id = 6 + dice(100 + round * 20);
+                let dirs: Vec<u32> = disk.iter().filter(|d| d.1 .2).map(|d| *d.0).collect();
+                let parent = dirs[dice(dirs.len() as u32) as usize];
+                if disk.get(&id).is_some_and(|d| d.2) && dice(12) > 0 {
+                    continue;
+                }
+                touched.insert(id);
+                if dice(3) == 0 {
+                    disk.remove(&id); // auch ein Ordner samt Inhalt: der hängt dann in der Luft
+                } else {
+                    let dir = dice(4) == 0;
+                    disk.insert(id, (parent, format!("{round}-{id}.{}", ["txt", "mp4", "iso"][dice(3) as usize]), dir, if dir { 0 } else { dice(9000) as u64 }));
+                }
+            }
+            let ups: Vec<(u32, Node)> = {
+                let (mut w, mut c) = (NameWriter::new(&t.arena), ExtCache::new(&t.table, &t.arena));
+                touched.iter().map(|&id| (id, node(id, &disk, &mut w, &mut c))).collect()
+            };
+            apply(&mut t, News { count: ups.len(), ups, mark: Default::default(), t0: Instant::now() });
+            let want = fresh(&disk);
+            assert_eq!(show(&t), show(&want), "Runde {round}");
+            assert_eq!(exts(&t), exts(&want), "Runde {round}");
+            assert!(t.known.windows(2).all(|w| w[0] < w[1]) && t.mark.is_some());
+        }
+        assert!(t.dir(ROOT).unwrap().files > 50);
+    }
 
     #[test]
     fn plan_ueberspringt_leeres_und_trennt_fragmente() {

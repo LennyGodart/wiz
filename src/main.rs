@@ -161,7 +161,7 @@ fn rescans(path: &str, rounds: usize) -> Result<(), String> {
         for f in &mut held {
             let _ = std::io::Write::write_all(f, &[1u8; 50_000]);
         }
-        t = wiz::rescan(&t, &Progress::default())?;
+        t.update(wiz::news(&t, &Progress::default())?);
         println!("Rescan {:>6.1} ms  [{}]", t.secs * 1e3, t.method);
         ms.push(t.secs * 1e3);
         if !t.follows {
@@ -172,7 +172,7 @@ fn rescans(path: &str, rounds: usize) -> Result<(), String> {
     println!("Median Rescan {:.1} ms", ms[ms.len() / 2]);
     // gleicher Zeitpunkt auf beiden Wegen: Vollscan, dann sofort noch ein Rescan des alten Stands
     let full = scan(path, &Progress::default())?;
-    let t = wiz::rescan(&t, &Progress::default())?;
+    t.update(wiz::news(&t, &Progress::default())?);
     if t.trail.is_some() {
         // ohne Adminrechte sind die Nummern jedes Mal andere: nach Pfaden vergleichen
         let list = |t: &wiz::Tree| -> std::collections::HashMap<String, (u64, u64)> {

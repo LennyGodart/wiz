@@ -1,6 +1,6 @@
 //! Ordner für Ordner lesen: ohne Adminrechte, für einzelne Ordner, Netzlaufwerke, exFAT.
 use crate::names::{space, Arena, ExtCache, ExtTable, NameWriter};
-use crate::tree::{Node, Ptr, Tree, DIR};
+use crate::tree::{Node, Ptr, Tree, DIR, SPARE};
 use crate::sys::{self, Edge};
 use crate::Progress;
 use rayon::prelude::*;
@@ -74,7 +74,7 @@ impl Store {
     fn into_vec(mut self) -> Vec<Node> {
         const PART: usize = 1 << 15; // geht bei jeder Größe von `Node` auf ganze Seiten auf
         let n = *self.next.get_mut();
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n + SPARE);
         let (from, to) = (Ptr(self.base), Ptr(out.as_mut_ptr()));
         (0..n).into_par_iter().step_by(PART).for_each(|at| unsafe {
             std::ptr::copy_nonoverlapping(from.at(at), to.at(at), PART.min(n - at));

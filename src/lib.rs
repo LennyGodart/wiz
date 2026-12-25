@@ -103,28 +103,53 @@ pub fn is_image(path: &str) -> bool {
     cfg!(windows) && path.to_lowercase().ends_with(".bin") && Path::new(path).is_file()
 }
 
-/// Auf den neuesten Stand bringen. NTFS: nur die Änderungen holen, Bruchteil einer Sekunde, auch
-/// ohne Adminrechte. Geht das nicht, wird alles neu gelesen.
-pub fn rescan(old: &Tree, prog: &Progress) -> Result<Tree, String> {
+/// Was sich seit einem Ergebnis geändert hat: gelesen, aber noch nicht eingetragen.
+pub enum News {
+    /// Einträge der MFT
+    #[cfg(windows)]
+    Records(mft::News),
+    /// Ordner, die neu gelesen wurden
+    #[cfg(windows)]
+    Folders(trail::News),
+    /// es ging nur mit einem ganzen Scan
+    All(Tree),
+}
+
+impl Tree {
+    /// `news` muss zu genau diesem Stand gehören.
+    pub fn update(&mut self, news: News) {
+        match news {
+            #[cfg(windows)]
+            News::Records(n) => mft::apply(self, n),
+            #[cfg(windows)]
+            News::Folders(n) => trail::apply(self, n),
+            News::All(t) => *self = t,
+        }
+    }
+}
+
+/// Das Neue seit `old` holen. NTFS: nur die Änderungen, Bruchteil einer Sekunde, auch ohne
+/// Adminrechte. Geht das nicht, wird alles neu gelesen.
+pub fn news(old: &Tree, prog: &Progress) -> Result<News, String> {
     let root = old.root_path.to_string_lossy();
     #[cfg(windows)]
     if let (Some(_), Some(letter)) = (&old.mark, drive_letter(&old.root_path)) {
         let start = Instant::now();
-        match mft::rescan(letter, old, start) {
+        match mft::look(letter, old, start) {
             Err(why) => prof(&format!("Vollscan nötig: {why}"), start.elapsed()),
-            fresh => return fresh,
+            Ok(n) => return Ok(News::Records(n)),
         }
     }
     #[cfg(windows)]
     if old.trail.is_some() {
         let start = Instant::now();
-        match trail::rescan(old, prog, start) {
+        match trail::look(old, prog, start) {
             Err(why) if prog.stop.load(Ordering::Relaxed) => return Err(why),
             Err(why) => prof(&format!("Vollscan nötig: {why}"), start.elapsed()),
-            fresh => return fresh,
+            Ok(n) => return Ok(News::Folders(n)),
         }
     }
-    scan(&root, prog)
+    scan(&root, prog).map(News::All)
 }
 
 /// Buchstabe, wenn der Pfad ein ganzes Laufwerk meint (`C:\\`).

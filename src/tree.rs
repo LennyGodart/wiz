@@ -149,6 +149,26 @@ struct Acc {
     ready: AtomicU32,
 }
 
+/// Leeren, Platz für `n`. Der alte Speicher wird weiter benutzt, wenn er reicht.
+fn renew(v: &mut Vec<u32>, n: usize) {
+    v.clear();
+    if v.capacity() < n {
+        *v = vec![];
+        v.reserve_exact(n + SPARE);
+    }
+}
+
+/// So viele Einträge dürfen bis zum nächsten Umzug dazukommen.
+pub(crate) const SPARE: usize = 1 << 16;
+
+/// Platz für `more` weitere Knoten. Wächst sonst auf das Doppelte, und das wären schnell 100 MB.
+#[cfg(windows)]
+pub(crate) fn make_room(nodes: &mut Vec<Node>, more: usize) {
+    if nodes.capacity() - nodes.len() < more {
+        nodes.reserve_exact(more + SPARE);
+    }
+}
+
 /// Auf die `BIGGEST` größten kürzen.
 fn cut(big: &mut Vec<(u64, u32)>) {
     if big.len() > BIGGEST {
@@ -295,6 +315,19 @@ impl Tree {
             .collect()
     }
 
+    /// Zum Ändern: Knoten, Namen und der Inhalt jedes Ordners in beliebiger Reihenfolge. Danach muss
+    /// `finish` laufen.
+    #[cfg(windows)]
+    pub(crate) fn raw<'a>(&'a mut self) -> (&'a mut Vec<Node>, &'a Arena, impl Fn(u32) -> &'a [u32] + 'a) {
+        let Tree { nodes, arena, dir_ix, dirs, kids, .. } = self;
+        let (dir_ix, dirs, ids): (&[u32], &[DirAgg], &[u32]) = (dir_ix, dirs, kids.ids.get_mut());
+        let inside = move |i: u32| match dir_ix.get(i as usize).and_then(|&d| dirs.get(d as usize)) {
+            Some(d) => &ids[d.kid_start as usize..][..d.kid_len as usize],
+            None => &[],
+        };
+        (nodes, arena, inside)
+    }
+
     /// Ordner verknüpfen, Summen bilden, sortieren, Statistik. Darf beliebig oft neu laufen.
     pub fn finish(&mut self) {
         const CH: usize = 1 << 15;
@@ -302,6 +335,10 @@ impl Tree {
         let root = self.root;
         let by_alloc = self.metric == Metric::Alloc;
         let n = self.nodes.len();
+        // Beim nächsten Mal erst freigeben, sonst liegt alles doppelt im Speicher
+        self.dirs = vec![];
+        let (mut dir_ix, mut kids) = (std::mem::take(&mut self.dir_ix), std::mem::take(&mut self.kids).ids.into_inner());
+        renew(&mut dir_ix, n);
         let nodes = &self.nodes[..];
 
         // 1. Ordner durchnummerieren. Wer sie schon kennt, erspart den Gang durch alle Knoten.
@@ -314,7 +351,6 @@ impl Tree {
             k => k.into_par_iter().with_min_len(4096).filter(is).collect(),
         };
         debug_assert!(dir_ids.windows(2).all(|w| w[0] < w[1]));
-        let mut dir_ix: Vec<u32> = Vec::with_capacity(n);
         let p = Ptr(dir_ix.as_mut_ptr());
         (0..n).into_par_iter().step_by(CH).for_each(|c| unsafe { std::ptr::write_bytes(p.at(c), 0xFF, CH.min(n - c)) }); // alles NONE
         unsafe { dir_ix.set_len(n) };
@@ -474,7 +510,7 @@ impl Tree {
         crate::prof("  summen", t0.elapsed());
 
         // 5. Kinder auf ihre Ordner verteilen
-        let mut kids: Vec<u32> = Vec::with_capacity(total as usize);
+        renew(&mut kids, total as usize);
         let op = Ptr(kids.as_mut_ptr());
         parts.par_iter().for_each(|p| {
             for &(d, i) in &p.kids {

@@ -71,6 +71,10 @@ impl Tidy {
         self.marks.clear();
     }
 
+    pub fn marks(&self) -> &HashSet<u32> {
+        &self.marks
+    }
+
     /// Nach einem Rescan: Häkchen nur an dem lassen, was `same` wiedererkennt.
     pub fn keep(&mut self, same: impl Fn(u32) -> bool) {
         self.marks.retain(|&i| same(i));

@@ -135,7 +135,7 @@ impl Server {
             let s = &mut self.seen[i];
             let quick = s.tree.trail.is_some() || s.tree.mark.is_some();
             if quick && (args["fresh"] == true || s.at.elapsed() >= JUST) {
-                s.tree = wiz::rescan(&s.tree, prog)?;
+                s.tree.update(wiz::news(&s.tree, prog)?);
                 s.at = Instant::now();
             }
             if let Some(id) = self.seen[i].folder(&place).filter(|_| quick || args["fresh"] != true) {

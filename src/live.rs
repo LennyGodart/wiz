@@ -6,7 +6,7 @@ use crate::disk::{Device, Event};
 use crate::mft::Volume;
 use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
 use crate::ntfs::{self, u32le, u64le};
-use crate::tree::{Node, DIR};
+use crate::tree::{make_room, Node, DIR};
 use rayon::prelude::*;
 use std::collections::HashSet;
 
@@ -192,6 +192,7 @@ pub fn apply(nodes: &mut Vec<Node>, known: &mut Vec<u32>, ups: Vec<(u32, Node)>)
             if n.name == 0 {
                 continue;
             }
+            make_room(nodes, i + 1 - nodes.len());
             nodes.resize(i + 1, Node::default());
         }
         nodes[i] = n;

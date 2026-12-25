@@ -3,8 +3,8 @@
 use crate::names::{Arena, NameWriter};
 use crate::ntfs::{u32le, u64le};
 use crate::sys;
-use crate::tree::{Node, Tree, NONE};
-use crate::walk::{self, Block, Shared};
+use crate::tree::{make_room, Node, Tree, NONE};
+use crate::walk::{self, Block, Shared, Store};
 use crate::{prof, Progress};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -156,8 +156,23 @@ impl Trail {
     }
 }
 
-/// `old` auf den neuesten Stand bringen. Fehler heißt: nur ein Vollscan hilft.
-pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> {
+/// Neu gelesene Ordner, noch nicht eingetragen.
+pub struct News {
+    read: Vec<(u32, Block)>,
+    store: Store,
+    names: Arena,
+    /// (Kennung, Platz in `store`) der neuen Ordner
+    fresh: Vec<(u64, u32)>,
+    errors: u64,
+    /// gilt für ein Ergebnis mit diesem Stand
+    from: u64,
+    next: u64,
+    open: HashMap<u64, u64>,
+    t0: Instant,
+}
+
+/// Lesen, was sich seit `old` getan hat. Fehler heißt: nur ein Vollscan hilft.
+pub fn look(old: &Tree, prog: &Progress, t0: Instant) -> Result<News, String> {
     let trail = old.trail.as_ref().ok_or("kein Stand im Änderungsjournal")?;
     if old.arena.crowded() {
         return Err("Namensspeicher voll".into());
@@ -171,8 +186,8 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
     prof(&format!("  Journal: {} Ordner neu zu lesen", list.len()), t0.elapsed());
 
     // Namen erst zur Seite schreiben, die meisten gibt es schon
-    let aside = Arena::new();
-    let all = Shared::new(&old.root_path, prog, &aside, &old.table, true);
+    let names = Arena::new();
+    let all = Shared::new(&old.root_path, prog, &names, &old.table, true);
     let read: Vec<(u32, Block)> = list
         .into_par_iter()
         .map(|d| {
@@ -184,11 +199,20 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
     prog.go_on()?;
     prof("  Ordner gelesen", t0.elapsed());
 
-    let mut nodes = crate::mft::copy(&old.nodes);
+    let Shared { store, dirs, errors, .. } = all;
+    let (fresh, errors) = (dirs.unwrap().into_inner().unwrap(), errors.into_inner());
+    Ok(News { read, store, names, fresh, errors, from: trail.next, next, open, t0 })
+}
+
+/// Eintragen und Summen neu rechnen. Der Baum wird dabei selbst geändert: Eine Kopie bräuchte bei
+/// Millionen Dateien kurz das Doppelte an Speicher.
+pub fn apply(t: &mut Tree, News { read, mut store, names: aside, fresh, errors, from, next, open, t0 }: News) {
+    let mut trail = t.trail.take().filter(|t| t.next == from).expect("Änderungen zu einem anderen Stand");
+    let mut known = std::mem::take(&mut t.known);
+    let (nodes, arena, kids) = t.raw();
     let mut count = 0u64;
     let mut free: Vec<u32> = Vec::new();
-    let Shared { mut store, dirs, errors, .. } = all;
-    let (items, fresh) = (&*store.items(), dirs.unwrap().into_inner().unwrap());
+    let items = &*store.items();
     let new: HashSet<u32> = fresh.iter().map(|f| f.1).collect();
     // Wohin jeder gelesene Eintrag kommt: noch offen, nirgendwohin, sonst sein Knoten
     const OFF: u32 = NONE - 1;
@@ -205,13 +229,13 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
         }
         let mut gone: Vec<u32> = Vec::new();
         let mut had: HashMap<&str, u32> = HashMap::new();
-        for &k in old.kids(d) {
+        for &k in kids(d) {
             // Namen mit ungültigen Zeichen können gleich aussehen, die kommen einfach neu dazu
-            gone.extend(had.insert(old.name(k), k));
+            gone.extend(had.insert(arena.get(nodes[k as usize].name), k));
         }
         for i in all.clone() {
             let (n, name) = (&items[i], aside.get(items[i].name));
-            let Some(&k) = had.get(name).filter(|&&k| old.is_dir(k) == n.is_dir() && !new.contains(&(i as u32))) else { continue };
+            let Some(&k) = had.get(name).filter(|&&k| nodes[k as usize].is_dir() == n.is_dir() && !new.contains(&(i as u32))) else { continue };
             had.remove(name);
             let was = nodes[k as usize];
             let now = Node { name: was.name, ..*n };
@@ -228,7 +252,7 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
             nodes[i as usize] = Node::default();
             free.push(i);
             count += 1;
-            gone.extend_from_slice(old.kids(i));
+            gone.extend_from_slice(kids(i));
         }
         tops.push((d, all));
     }
@@ -236,13 +260,17 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
     for (_, all) in tops.extract_if(.., |(d, _)| nodes[*d as usize].name == 0) {
         place[all].fill(OFF);
     }
-    let again = trail.dirs.iter().filter(|d| missed.contains(&d.1) && nodes[d.1 as usize].name != 0).map(|d| d.0).collect();
-    let mut dirs: Vec<(u64, u32)> = trail.dirs.par_iter().copied().filter(|d| nodes[d.1 as usize].name != 0).collect();
-    let mut names = NameWriter::new(&old.arena);
+    trail.dirs.retain(|d| nodes[d.1 as usize].name != 0);
+    trail.again = trail.dirs.iter().filter(|d| missed.contains(&d.1)).map(|d| d.0).collect();
+    make_room(nodes, items.len().saturating_sub(free.len()));
+    let mut names = NameWriter::new(arena);
     let mut put = |i: usize, parent: u32| {
         let n = Node { parent, name: names.push_str(aside.get(items[i].name)).at, ..items[i] };
         count += 1;
         let at = free.pop().unwrap_or(nodes.len() as u32);
+        if n.is_dir() {
+            known.push(at);
+        }
         if at as usize == nodes.len() { nodes.push(n) } else { nodes[at as usize] = n }
         at
     };
@@ -260,21 +288,24 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
             place[i] = if up == OFF { OFF } else { put(i, up) };
         }
     }
-    dirs.extend(fresh.into_iter().map(|(id, i)| (id, place[i as usize])).filter(|d| d.1 != OFF));
+    if !fresh.is_empty() {
+        trail.dirs.extend(fresh.into_iter().map(|(id, i)| (id, place[i as usize])).filter(|d| d.1 != OFF));
+        trail.dirs.sort(); // das meiste liegt schon richtig, das geht schnell
+    }
+    known.sort();
+    known.dedup(); // eine frei gewordene Nummer, die wieder ein Ordner ist
+    (trail.next, trail.open) = (next, Some(open));
+    drop((kids, store, aside));
     prof("  eingearbeitet", t0.elapsed());
 
-    let mut t = Tree::new(nodes, old.arena.clone(), old.table.clone(), old.root, old.root_path.clone());
-    t.metric = old.metric;
+    t.known = known;
     t.finish();
-    let mut trail = Trail { disk: trail.disk.clone(), journal: trail.journal, next, top: trail.top, again, dirs: Vec::new(), open: Some(open) };
-    trail.add(dirs);
     t.trail = Some(trail);
     t.follows = true;
-    t.errors = old.errors + errors.into_inner();
+    t.errors += errors;
     t.method = format!("Änderungen seit dem letzten Scan: {count} (ohne Adminrechte)");
     t.secs = t0.elapsed().as_secs_f64();
     prof("Baum fertig", t0.elapsed());
-    Ok(t)
 }
 
 #[cfg(test)]
@@ -282,6 +313,11 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::Write;
+
+    fn rescan(t: &mut Tree, prog: &Progress) {
+        let news = look(t, prog, Instant::now()).unwrap();
+        apply(t, news);
+    }
 
     /// (Pfad, Ordner?, Größe, belegt, Änderung) von allem, was erreichbar ist
     fn all(t: &Tree) -> Vec<(String, bool, u64, u64, u32)> {
@@ -316,7 +352,7 @@ mod tests {
         assert!(t.trail.is_some(), "Laufwerk ohne Änderungsjournal?");
         let film = t.nodes.iter().position(|n| t.arena.get(n.name) == "7.txt").unwrap();
         let check = |t: &mut Tree, what: &str| {
-            *t = rescan(t, &prog, Instant::now()).unwrap();
+            rescan(t, &prog);
             let full = crate::scan(top.to_str().unwrap(), &prog).unwrap();
             assert_eq!(all(t), all(&full), "{what}");
             assert_eq!((t.alloc(t.root), t.dir(t.root).unwrap().files), (full.alloc(full.root), full.dir(full.root).unwrap().files), "{what}");
@@ -382,7 +418,7 @@ mod tests {
         for round in 1..25 {
             fs::remove_dir_all(top.join("p/bau")).unwrap();
             fill(round);
-            t = rescan(&t, &prog, Instant::now()).unwrap();
+            rescan(&mut t, &prog);
             assert_eq!(all(&t), all(&crate::scan(top.to_str().unwrap(), &prog).unwrap()), "Runde {round}");
         }
         fs::remove_dir_all(&top).unwrap();
@@ -396,17 +432,17 @@ mod tests {
         fs::create_dir_all(&here).unwrap();
         fs::write(here.join("1.txt"), "1").unwrap();
         let prog = Progress::default();
-        let t = crate::scan(here.to_str().unwrap(), &prog).unwrap();
+        let mut t = crate::scan(here.to_str().unwrap(), &prog).unwrap();
         // der Ordner darüber umbenannt: ihn gibt es dort nicht mehr
         fs::rename(top.join("a"), &there).unwrap();
-        assert!(rescan(&t, &prog, Instant::now()).is_err() && crate::rescan(&t, &prog).is_err());
+        assert!(look(&t, &prog, Instant::now()).is_err() && crate::news(&t, &prog).is_err());
         // an seiner Stelle steht ein neuer: alles lesen, danach geht es wieder schnell
         fs::create_dir_all(&here).unwrap();
         fs::write(here.join("2.txt"), "22").unwrap();
-        assert!(rescan(&t, &prog, Instant::now()).is_err());
-        let t = crate::rescan(&t, &prog).unwrap();
+        assert!(look(&t, &prog, Instant::now()).is_err());
+        t.update(crate::news(&t, &prog).unwrap());
         fs::write(here.join("3.txt"), "333").unwrap();
-        let t = rescan(&t, &prog, Instant::now()).unwrap();
+        rescan(&mut t, &prog);
         assert_eq!(all(&t).iter().map(|x| x.2).collect::<Vec<_>>(), [2, 3]);
         fs::remove_dir_all(&top).unwrap();
     }
@@ -425,7 +461,7 @@ mod tests {
         let mut t = crate::scan(top.to_str().unwrap(), &prog).unwrap();
         for i in 0..5 {
             fs::write(top.join(format!("{i}.txt")), "1").unwrap();
-            t = rescan(&t, &prog, Instant::now()).unwrap();
+            rescan(&mut t, &prog);
             assert_eq!(t.dir(t.root).unwrap().files, 3 + i);
         }
         fs::remove_dir_all(&top).unwrap();
