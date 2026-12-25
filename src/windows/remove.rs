@@ -145,6 +145,9 @@ fn round(path: &str, keep: bool, job: &Job) -> Result<(), (Trouble, bool)> {
         return Err(halt());
     }
     let p = raw(path);
+    if crate::twofold(path) {
+        return Err((garbled(path), false));
+    }
     let m = match fs::symlink_metadata(&p) {
         Ok(m) => m,
         // im Baum stehen nur lesbare Namen, der echte sieht dann anders aus
@@ -199,7 +202,7 @@ pub fn to_bin(path: &str, size: u64) -> Result<(), Trouble> {
             }
         }
     }
-    if path.contains('\u{FFFD}') && fs::symlink_metadata(&p).is_err() {
+    if path.contains('\u{FFFD}') && (fs::symlink_metadata(&p).is_err() || crate::twofold(path)) {
         return Err(garbled(path));
     }
     sys::recycle(path, size).map_err(|why| Trouble { stopped: why.is_empty(), ..trouble(&why) })?;
@@ -340,6 +343,12 @@ mod tests {
             assert!(r.is_err_and(|t| t.why.contains("ungültige Zeichen") && t.left == 1));
         }
         assert!(real.exists());
+        // daneben liegt eine, die wirklich so heißt: Gemeint war vielleicht die andere
+        fs::write(&shown, "x").unwrap();
+        for r in [forever(&shown, &Job::default()), to_bin(&shown, 1)] {
+            assert!(r.is_err_and(|t| t.why.contains("ungültige Zeichen")));
+        }
+        assert!(real.exists() && fs::exists(&shown).unwrap());
         // zusammen mit dem Ordner geht es
         assert_eq!(forever(d.to_str().unwrap(), &Job::default()), Ok(()));
         assert!(!d.exists());

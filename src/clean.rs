@@ -310,6 +310,18 @@ const PROJECTS: [(&str, &str); 3] = [
     ("Zwischenspeicher von Steam", "Steam lädt ihn von selbst wieder herunter"),
 ];
 
+/// Liegt darin etwas mit einem Datum in der Zukunft? Wie alt es wirklich ist, weiß dann niemand.
+fn ahead(t: &Tree, i: u32, now: u32) -> bool {
+    let mut open = vec![i];
+    while let Some(i) = open.pop() {
+        if t.nodes[i as usize].mtime > now.saturating_add(DAY) {
+            return true;
+        }
+        open.extend(t.kids(i));
+    }
+    false
+}
+
 /// Alles Gefundene, größte Gruppe zuerst. `now` in Unix-Sekunden. Auf Servern immer leer.
 pub fn find(t: &Tree, now: u32) -> Vec<Group> {
     if t.is_remote() {
@@ -319,7 +331,7 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
     let mut taken: HashSet<u32> = HashSet::new();
     for p in PLACES {
         // in einem Ordner, der nicht ganz gelesen ist, kann auch etwas von heute liegen
-        let old = |i: &u32| p.age == 0 || !t.partly(*i) && t.mtime(*i) > 0 && t.mtime(*i) < now.saturating_sub(p.age * DAY);
+        let old = |i: &u32| p.age == 0 || !t.partly(*i) && t.mtime(*i) > 0 && t.mtime(*i) < now.saturating_sub(p.age * DAY) && !ahead(t, *i, now);
         // im Papierkorb hat jeder Benutzer seinen eigenen Ordner, und `$I…` sind nur die Notizen zu `$R…`
         let bin = cfg!(windows) && p.name == BIN.0;
         // neben den Modellen von Hugging Face liegt die Anmeldung
@@ -518,6 +530,10 @@ mod tests {
         assert_eq!(names(&half)[0].1, ["alt.tmp", "halb"]);
         half.nodes[14].tag |= crate::tree::PART;
         assert_eq!(names(&half), want);
+        // eine Datei aus der Zukunft: das Alter ist unklar
+        let mut odd = list.clone();
+        odd.extend([(14, 4, "uhr", 0, stale), (15, 14, "c", 5 << 20, stale), (16, 14, "d", 1, u32::MAX)]);
+        assert_eq!(names(&build(r"C:\Users\ich", &odd)), want);
         // Browser-Speicher in irgendeinem Programm: nur mit dem richtigen Inhalt, und nicht unter Temp
         let mut web = list.clone();
         web.extend([

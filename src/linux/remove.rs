@@ -118,6 +118,9 @@ fn ready(path: &str) -> Result<bool, Trouble> {
     if let Some(m) = sys::mounted_below(Path::new(path)) {
         return Err(trouble(&m, "dort ist ein Laufwerk eingehängt"));
     }
+    if crate::twofold(path) {
+        return Err(trouble(path, "der Name enthält ungültige Zeichen"));
+    }
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         // im Baum stehen nur lesbare Namen, der echte sieht dann anders aus

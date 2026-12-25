@@ -14,6 +14,8 @@ const SHELVES: [(&str, &str); 12] = [
     ("games", "Ubisoft Game Launcher"), ("Roberts Space Industries", ""), ("Rockstar Games", ""), ("Origin Games", ""),
     ("Library", "Amazon Games"),
 ];
+/// Hier heißen Ordner genauso, darin liegen aber Spielstände, Mitschnitte und Einstellungen.
+const DATA: [&str; 6] = ["Documents", "Dokumente", "Local", "LocalLow", "Roaming", "ProgramData"];
 /// Liegt neben den Spielen, ist aber keins.
 const TOOLS: [&str; 5] = ["Launcher", "DirectXRedist", "Riot Client", "Social Club", "Steamworks Shared"];
 /// Kleiner lohnt sich keine eigene Zeile.
@@ -60,7 +62,8 @@ pub fn folders(t: &Tree, least: u64) -> Vec<u32> {
     let end = |p: Option<&Path>| p.and_then(|p| p.file_name()?.to_str().map(str::to_owned)).unwrap_or_default();
     let name = |i: u32| if i == t.root { end(Some(&t.root_path)) } else { t.name(i).to_owned() };
     let above = |i: u32| if i == t.root { end(t.root_path.parent()) } else { name(t.nodes[i as usize].parent) };
-    let shelf = |i: u32| SHELVES.iter().any(|s| s.0.eq_ignore_ascii_case(&name(i)) && (s.1.is_empty() || s.1.eq_ignore_ascii_case(&above(i))));
+    let data = |i: u32| DATA.iter().any(|d| d.eq_ignore_ascii_case(&above(i)));
+    let shelf = |i: u32| SHELVES.iter().any(|s| s.0.eq_ignore_ascii_case(&name(i)) && if s.1.is_empty() { !data(i) } else { s.1.eq_ignore_ascii_case(&above(i)) });
     let shelves: Vec<u32> = t.known.par_iter().with_min_len(4096).copied().filter(|&i| t.dir(i).is_some() && shelf(i)).collect();
     let mut v: Vec<u32> = shelves.iter().flat_map(|&i| t.kids(i)).copied().filter(|&i| t.is_dir(i) && !TOOLS.iter().any(|n| n.eq_ignore_ascii_case(t.name(i))) && t.nodes[i as usize].tag & (LINK | CLOUD) == 0 && t.alloc(i) >= least).collect();
     v.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
@@ -157,6 +160,20 @@ fn noted(steamapps: &Path) -> Vec<Steam> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Dokumente\Rockstar Games\GTA V` heißt wie ein Spiel, enthält aber die eigenen Clips.
+    #[test]
+    fn eigene_daten_sind_kein_spiel() {
+        let top = std::env::temp_dir().join(format!("wiz-regal-{}", std::process::id()));
+        for p in ["Programme/Rockstar Games/GTA V", "Documents/Rockstar Games/GTA V", "Local/Rockstar Games/GTA V", "Programme/Rockstar Games/Launcher"] {
+            std::fs::create_dir_all(top.join(p)).unwrap();
+            std::fs::write(top.join(p).join("daten"), vec![1; 9000]).unwrap();
+        }
+        let t = crate::scan(top.to_str().unwrap(), &crate::Progress::default()).unwrap();
+        let found: Vec<_> = folders(&t, 5000).into_iter().map(|i| t.label(i)).collect();
+        std::fs::remove_dir_all(&top).unwrap();
+        assert!(found.len() == 1 && found[0].contains("Programme") && found[0].ends_with("GTA V"), "{found:?}");
+    }
 
     #[test]
     fn lesen() {

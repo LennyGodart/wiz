@@ -103,6 +103,15 @@ pub(crate) fn pooled<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     rayon::scope(|_| f())
 }
 
+/// Halbe Zeichen zeigt der Baum als \u{FFFD}. Heißt daneben etwas wirklich so, ist unklar, was von beiden gemeint ist.
+pub(crate) fn twofold(path: &str) -> bool {
+    let same = |p: &Path| {
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name().map(|n| n.to_string_lossy())) else { return false };
+        name.contains('\u{FFFD}') && std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy() == name).count() > 1
+    };
+    path.contains('\u{FFFD}') && Path::new(path).ancestors().any(same)
+}
+
 /// Eingabe -> Pfad. „C:“ allein hieße „aktueller Ordner auf C:“, gemeint ist das ganze Laufwerk.
 pub fn fix_drive(input: &str) -> PathBuf {
     let clean = &spelled(input.trim().trim_matches('"'));

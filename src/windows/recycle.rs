@@ -191,8 +191,10 @@ pub fn recycle(path: &str, size: u64) -> Result<(), String> {
     if odd(path) {
         return Err(format!("{NO_BIN}, Windows kommt mit dem Namen nicht zurecht"));
     }
-    // Das merkt Windows erst beim Löschen. Seit dem Scan kann es gewachsen sein, darum wird Großes nachgemessen.
-    if let Some(mb) = limit(path).filter(|mb| size >> 20 >= *mb || size >> 18 >= *mb && reaches(Path::new(path), mb << 20)) {
+    // Das merkt Windows erst beim Löschen. Seit dem Scan kann es gewachsen sein, darum wird jede Datei und
+    // jeder große Ordner nachgemessen.
+    let here = Path::new(path);
+    if let Some(mb) = limit(path).filter(|mb| size >> 20 >= *mb || (size >> 18 >= *mb || here.is_file()) && reaches(here, mb << 20)) {
         return Err(if mb == 0 { format!("{NO_BIN}, der ist hier abgeschaltet") } else { format!("{NO_BIN}, der fasst hier höchstens {}", if mb < 1024 { format!("{mb} MB") } else { format!("{} GB", mb / 1024) }) });
     }
     let list: [*const c_void; 19] = [

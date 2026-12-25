@@ -117,7 +117,7 @@ pub fn find(text: &str) -> Result<Option<Target>, String> {
 
 /// Kann da überhaupt ein Server gemeint sein? Nachfragen kostet bis zu 10 s.
 fn likely(text: &str) -> bool {
-    text.len() <= 1000 && text.contains(char::is_alphanumeric) && !text.contains(|c: char| c.is_control() || "<>|*".contains(c))
+    text.len() <= 1000 && text.contains(char::is_alphanumeric) && !text.contains(char::is_control) && !text.starts_with(['<', '>', '*', '!', '|'])
 }
 
 /// `NAS` und `NAS:/volume1` sagen schon alles. Ob es den Server gibt, merkt Shellport beim Messen.
@@ -422,10 +422,10 @@ mod tests {
 
     #[test]
     fn unsinn_fragt_nicht_nach() {
-        for text in ["\"", "?", ">1 GB", "*.mkv", "a|b", "\0", &"x".repeat(2000)] {
+        for text in ["\"", "?", ">1 GB", "*.mkv", "a\0b", &"x".repeat(2000)] {
             assert!(!likely(text) && find(text).is_ok_and(|t| t.is_none()), "{text}");
         }
-        for text in ["nas", "10.0.0.5", "\"NUT Server\":/var", "was braucht auf dem nas in /volume2 Platz?"] {
+        for text in ["nas", "10.0.0.5", "\"NUT Server\":/var", "was braucht auf dem nas in /volume2 Platz?", "NAS:/daten/Film <alt> *|neu"] {
             assert!(likely(text), "{text}");
         }
     }
