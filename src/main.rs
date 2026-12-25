@@ -1,11 +1,12 @@
 mod mcp;
 
 use std::fmt::Write;
-use wiz::{human, init_pool, report, scan, Progress};
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+use wiz::{human, init_pool, report, scan, Progress, Tree};
 
 fn run(path: &str, depth: usize, k: usize, nfiles: usize, exts: usize) -> Result<String, String> {
-    let prog = Progress::default();
-    let t = scan(path, &prog)?;
+    let t = read(path)?;
     let mut out = report(&t, t.root, depth, k, nfiles);
     for &e in t.ext_order.iter().take(exts) {
         let e = &t.exts[e as usize];
@@ -29,9 +30,48 @@ fn now() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32)
 }
 
+/// Eine längere Arbeit. Im Terminal zählt nach einer Sekunde eine Zeile mit, die danach wieder verschwindet.
+fn watched<T>(what: &'static str, work: impl FnOnce(&Progress) -> T) -> T {
+    use std::io::{stderr, IsTerminal, Write};
+    let prog = Progress::default();
+    if !stderr().is_terminal() {
+        return work(&prog);
+    }
+    let (end, over) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let (over, start, mut wait, mut wide) = (over, Instant::now(), Duration::from_secs(1), 0);
+            while over.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let text = so_far(what, start.elapsed().as_secs(), &prog);
+                let _ = write!(stderr(), "\r{text:<wide$}");
+                (wait, wide) = (Duration::from_millis(250), text.chars().count());
+            }
+            let _ = write!(stderr(), "\r{:wide$}\r", "");
+        });
+        let _end = end; // auch wenn `work` abstürzt
+        work(&prog)
+    })
+}
+
+fn so_far(what: &str, secs: u64, prog: &Progress) -> String {
+    let (done, room) = (prog.done.load(Relaxed), prog.room.load(Relaxed));
+    let mut text = format!("{what} … {secs} s");
+    if room > 0 {
+        let _ = write!(text, ", {done} Einträge, {}", human(room));
+    }
+    if let Some(part) = prog.share() {
+        let _ = write!(text, ", {:.0} %", part * 100.0);
+    }
+    text
+}
+
+fn read(path: &str) -> Result<Tree, String> {
+    watched("Lese", |prog| scan(path, prog))
+}
+
 /// Bekannte Platzfresser, gelöscht wird nichts.
 fn tidy(path: &str, most: usize) -> Result<String, String> {
-    let (t, mut out) = (scan(path, &Progress::default())?, String::new());
+    let (t, mut out) = (read(path)?, String::new());
     let start = std::time::Instant::now();
     let groups = wiz::clean::find(&t, now());
     wiz::prof("Aufräumen gesucht", start.elapsed());
@@ -59,7 +99,7 @@ fn tidy(path: &str, most: usize) -> Result<String, String> {
 
 /// Dasselbe wie das Suchfeld im Fenster.
 fn seek(path: &str, text: &str, most: usize) -> Result<String, String> {
-    let (t, mut out) = (scan(path, &Progress::default())?, String::new());
+    let (t, mut out) = (read(path)?, String::new());
     let mut want = wiz::search::Wanted::read(text, now());
     // mit Namen geht es auch um Ordner, die zuerst
     for dirs in [true, false] {
@@ -90,13 +130,15 @@ fn seek(path: &str, text: &str, most: usize) -> Result<String, String> {
 
 /// Dateien mit gleichem Inhalt, gelöscht wird nichts.
 fn twins(path: &str, most: usize) -> Result<String, String> {
-    let (t, mut out) = (scan(path, &Progress::default())?, String::new());
+    let (t, mut out) = (read(path)?, String::new());
     let start = std::time::Instant::now();
     let search = wiz::twins::Search::new(&t, t.root, now());
     wiz::prof("Doppelte: Vorauswahl", start.elapsed());
-    let prog = Progress::default();
-    let found = search.run(&prog)?;
-    wiz::prof(&format!("Doppelte: {} verglichen", human(prog.total.load(std::sync::atomic::Ordering::Relaxed))), start.elapsed());
+    let found = watched("Vergleiche", |prog| {
+        let found = search.run(prog);
+        wiz::prof(&format!("Doppelte: {} verglichen", human(prog.total.load(Relaxed))), start.elapsed());
+        found
+    })?;
     if found.sets.is_empty() && found.archives.is_empty() {
         out += "Keine doppelten Dateien ab 1 MB\n";
         if found.skipped > 0 {
@@ -378,7 +420,7 @@ fn main() {
                 }
                 return;
             }
-            "-h" | "--help" | "/?" => return show(&format!("{HELP}\n")),
+            "-h" | "--help" | "--hilfe" | "/?" => return show(&format!("{HELP}\n")),
             "-V" | "--version" => return show(concat!("wiz ", env!("CARGO_PKG_VERSION"), "\n")),
             _ if a.starts_with('-') && !std::path::Path::new(&a).exists() => {
                 eprintln!("{a} kennt wiz nicht. Alles, was geht, zeigt wiz --help");
