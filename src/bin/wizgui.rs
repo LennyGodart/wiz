@@ -1921,8 +1921,7 @@ impl App {
                 } else if t.unread(id) {
                     left(ui, x + 46.0 + w0, y, "noch nicht gelesen", font(12.0), mute, room - w0 - 10.0);
                 } else if t.locked(id) {
-                    let why = if self.admin { "gesperrt" } else if cfg!(windows) { "gesperrt, als Admin sichtbar" } else { "gesperrt" };
-                    left(ui, x + 46.0 + w0, y, why, font(12.0), mute, room - w0 - 10.0);
+                    left(ui, x + 46.0 + w0, y, "gesperrt", font(12.0), mute, room - w0 - 10.0);
                 }
                 let mut cx = r.max.x - 8.0;
                 right(ui, cx, y, &weighed(t, id), font(13.0), text);
@@ -1936,7 +1935,7 @@ impl App {
                 cx -= cols[1].1;
                 if files {
                     if let Some(a) = t.dir(id) {
-                        right(ui, cx, y, &num(a.files as u64), font(12.0), soft);
+                        right(ui, cx, y, &if t.locked(id) && a.files == 0 { "?".into() } else { num(a.files as u64) }, font(12.0), soft);
                     }
                     cx -= cols[2].1;
                 }
