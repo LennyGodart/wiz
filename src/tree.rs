@@ -4,8 +4,8 @@ use crate::names::{Arena, ExtTable};
 use rayon::prelude::*;
 use std::cell::UnsafeCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::Arc;
 
 pub const NONE: u32 = u32::MAX;
 /// Eigenes Bit in `Node::attrs`; Windows benutzt es dort nicht.
@@ -49,6 +49,7 @@ impl Node {
 
 /// Summen eines Ordners samt allem darunter.
 #[derive(Clone, Copy, Default, Debug)]
+#[repr(C)] // siehe `Acc`
 pub struct DirAgg {
     pub size: u64,
     pub alloc: u64,
@@ -128,25 +129,48 @@ impl<T> Ptr<T> {
 #[derive(Default)]
 struct Kids {
     ids: UnsafeCell<Vec<u32>>,
-    /// je Ordner: sortiert und damit ab jetzt unveränderlich
-    done: Vec<AtomicBool>,
-    lock: Mutex<()>,
+    /// je Ordner `RAW`, `BUSY`, `TOP` oder `SORTED`
+    state: Vec<AtomicU8>,
 }
-// Verändert wird ein Bereich nur unter `lock` und nur, solange `done` nicht gesetzt ist; gelesen
-// wird er erst danach. Alles andere braucht &mut.
+const RAW: u8 = 0;
+const BUSY: u8 = 1;
+/// das Größte steht vorn, der Rest noch irgendwie
+const TOP: u8 = 2;
+/// ab jetzt unveränderlich
+const SORTED: u8 = 3;
+// Vor `SORTED` darf einen Bereich nur der Thread anfassen, der ihn auf `BUSY` gestellt hat, auch zum
+// Lesen. Alles andere braucht &mut.
 unsafe impl Sync for Kids {}
 
+/// Ein `DirAgg`, an dem alle Threads gleichzeitig rechnen. Am Ende wird die ganze Liste umgedeutet
+/// statt kopiert, das spart bei Millionen Dateien gut 20 MB.
 #[derive(Default)]
+#[repr(C)]
 struct Acc {
     size: AtomicU64,
     alloc: AtomicU64,
     files: AtomicU32,
     folders: AtomicU32,
     mtime: AtomicU32,
-    kids: AtomicU32,
-    /// Unterordner, und wie viele davon schon fertig summiert sind
+    /// erst die Zahl der Unterordner, am Ende der Anfang in `Kids`
     subs: AtomicU32,
+    kids: AtomicU32,
+    /// so viele Unterordner sind schon fertig summiert
     ready: AtomicU32,
+}
+
+fn settle(acc: Vec<Acc>) -> Vec<DirAgg> {
+    use std::mem::{align_of, offset_of, size_of, ManuallyDrop};
+    const {
+        assert!(size_of::<Acc>() == size_of::<DirAgg>() && align_of::<Acc>() == align_of::<DirAgg>());
+        assert!(offset_of!(Acc, size) == offset_of!(DirAgg, size) && offset_of!(Acc, alloc) == offset_of!(DirAgg, alloc));
+        assert!(offset_of!(Acc, files) == offset_of!(DirAgg, files) && offset_of!(Acc, folders) == offset_of!(DirAgg, folders));
+        assert!(offset_of!(Acc, mtime) == offset_of!(DirAgg, mtime));
+        assert!(offset_of!(Acc, subs) == offset_of!(DirAgg, kid_start) && offset_of!(Acc, kids) == offset_of!(DirAgg, kid_len));
+    }
+    let mut acc = ManuallyDrop::new(acc);
+    // Größe, Ausrichtung und jedes Feld stimmen überein, und Zahlen dürfen jeden Wert haben
+    unsafe { Vec::from_raw_parts(acc.as_mut_ptr().cast(), acc.len(), acc.capacity()) }
 }
 
 /// Leeren, Platz für `n`. Der alte Speicher wird weiter benutzt, wenn er reicht.
@@ -215,23 +239,56 @@ impl Tree {
     /// Inhalt eines Ordners, Größtes zuerst.
     pub fn kids(&self, i: u32) -> &[u32] {
         let Some(&d) = self.dir_ix.get(i as usize).filter(|&&d| d != NONE) else { return &[] };
-        let a = &self.dirs[d as usize];
-        let (from, len) = (a.kid_start as usize, a.kid_len as usize);
-        assert!(from + len <= unsafe { &*self.kids.ids.get() }.len());
-        let at = unsafe { (*self.kids.ids.get()).as_ptr().add(from) };
-        if !self.kids.done[d as usize].load(Acquire) {
-            let _one = self.kids.lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.kids.done[d as usize].load(Relaxed) {
-                let list = unsafe { std::slice::from_raw_parts_mut(at.cast_mut(), len) };
-                let mut keyed: Vec<(u64, u32)> = list.iter().map(|&k| (self.weight(k), k)).collect();
-                keyed.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-                for (to, k) in list.iter_mut().zip(keyed) {
-                    *to = k.1;
+        let (list, state) = self.slot(d);
+        loop {
+            match state.load(Acquire) {
+                SORTED => return unsafe { &*list },
+                now @ (RAW | TOP) if state.compare_exchange(now, BUSY, Acquire, Relaxed).is_ok() => {
+                    let list = unsafe { &mut *list };
+                    let mut keyed: Vec<(u64, u32)> = list.iter().map(|&k| (self.weight(k), k)).collect();
+                    keyed.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                    for (to, k) in list.iter_mut().zip(keyed) {
+                        *to = k.1;
+                    }
+                    state.store(SORTED, Release);
                 }
-                self.kids.done[d as usize].store(true, Release);
+                _ => std::thread::yield_now(), // ein anderer ist gerade dabei
             }
         }
-        unsafe { std::slice::from_raw_parts(at, len) }
+    }
+    /// Das Erste aus `kids`, ohne dafür alles zu sortieren.
+    pub fn heaviest(&self, i: u32) -> Option<u32> {
+        let &d = self.dir_ix.get(i as usize).filter(|&&d| d != NONE)?;
+        let (list, state) = self.slot(d);
+        loop {
+            match state.load(Acquire) {
+                SORTED => return unsafe { &*list }.first().copied(),
+                now @ (RAW | TOP) if state.compare_exchange(now, BUSY, Acquire, Relaxed).is_ok() => {
+                    let list = unsafe { &mut *list };
+                    if now == RAW {
+                        let top = (0..list.len()).max_by_key(|&n| (self.weight(list[n]), std::cmp::Reverse(list[n])));
+                        top.into_iter().for_each(|n| list.swap(0, n));
+                    }
+                    let top = list.first().copied();
+                    state.store(TOP, Release);
+                    return top;
+                }
+                _ => std::thread::yield_now(),
+            }
+        }
+    }
+    fn slot(&self, d: u32) -> (*mut [u32], &AtomicU8) {
+        let a = &self.dirs[d as usize];
+        let ids = unsafe { &*self.kids.ids.get() };
+        assert!((a.kid_start + a.kid_len) as usize <= ids.len());
+        let at = unsafe { ids.as_ptr().add(a.kid_start as usize) };
+        (std::ptr::slice_from_raw_parts_mut(at.cast_mut(), a.kid_len as usize), &self.kids.state[d as usize])
+    }
+    /// Den Inhalt aller Ordner ab `least` Platz vorab sortieren, auf allen Kernen.
+    pub fn sort_ahead(&self, from: u32, least: u64) {
+        let kids = self.kids(from);
+        let big = &kids[..kids.partition_point(|&k| self.weight(k) >= least.max(1))];
+        big.par_iter().filter(|&&k| self.is_dir(k)).for_each(|&k| self.sort_ahead(k, least));
     }
     pub fn size(&self, i: u32) -> u64 {
         self.dir(i).map_or_else(|| self.nodes[i as usize].size, |d| d.size)
@@ -403,15 +460,18 @@ impl Tree {
         struct Part {
             ext: Vec<(u64, u64, u64)>,
             big: Vec<(u64, u32)>,
-            /// (Ordner, Knoten) für Schritt 5: erspart einen weiteren Gang durch alle Knoten
-            kids: Vec<(u32, u32)>,
+            /// Für Schritt 5, erspart einen weiteren Gang durch alle Knoten: ein Ordner (`HEAD`), dann
+            /// was darin liegt, dann der nächste Ordner …
+            kids: Vec<u32>,
         }
+        const HEAD: u32 = 1 << 31;
+        assert!(n < HEAD as usize, "zu viele Dateien");
         let step = n.div_ceil(rayon::current_num_threads() * 4).max(CH);
         let parts: Vec<Part> = nodes
             .par_chunks(step)
             .enumerate()
             .map(|(c, ch)| {
-                let mut p = Part { ext: vec![(0, 0, 0); names.len()], big: Vec::with_capacity(BIGGEST * 4), kids: Vec::with_capacity(ch.len()) };
+                let mut p = Part { ext: vec![(0, 0, 0); names.len()], big: Vec::with_capacity(BIGGEST * 4), kids: Vec::with_capacity(ch.len() + ch.len() / 4) };
                 let mut floor = 0u64; // was kleiner ist, kommt sicher nicht unter die größten
                 // Nachbarn in der MFT haben oft denselben Ordner: erst sammeln, dann einmal buchen
                 let (mut cur, mut cd) = (NONE, NONE);
@@ -439,12 +499,15 @@ impl Tree {
                         (s, a, f, k, m) = (0, 0, 0, 0, 0);
                         cur = x.parent;
                         cd = dir_ix.get(cur as usize).copied().unwrap_or(NONE);
+                        if cd != NONE {
+                            p.kids.push(cd | HEAD);
+                        }
                     }
                     if cd == NONE {
                         continue;
                     }
                     k += 1;
-                    p.kids.push((cd, i));
+                    p.kids.push(i);
                     if x.is_dir() {
                         acc[cd as usize].subs.fetch_add(1, Relaxed);
                         continue;
@@ -499,29 +562,31 @@ impl Tree {
                 break;
             }
         });
-        let mut dirs = vec![DirAgg::default(); nd];
-        dirs.par_chunks_mut(4096).zip(acc.par_chunks(4096)).zip(starts).for_each(|((ds, accs), mut at)| {
-            for (d, a) in ds.iter_mut().zip(accs) {
-                let kid_len = a.kids.swap(0, Relaxed); // danach: Schreibposition
-                *d = DirAgg { size: a.size.load(Relaxed), alloc: a.alloc.load(Relaxed), files: a.files.load(Relaxed), folders: a.folders.load(Relaxed), mtime: a.mtime.load(Relaxed), kid_start: at, kid_len };
-                at += kid_len;
+        let next = fate; // ab hier: wie viele Kinder schon an ihrem Platz sind
+        acc.par_chunks(4096).zip(next.par_chunks(4096)).zip(starts).for_each(|((acc, next), mut at)| {
+            for (a, n) in acc.iter().zip(next) {
+                a.subs.store(at, Relaxed);
+                n.store(0, Relaxed);
+                at += a.kids.load(Relaxed);
             }
         });
+        let dirs = settle(acc);
         crate::prof("  summen", t0.elapsed());
 
         // 5. Kinder auf ihre Ordner verteilen
         renew(&mut kids, total as usize);
         let op = Ptr(kids.as_mut_ptr());
         parts.par_iter().for_each(|p| {
-            for &(d, i) in &p.kids {
-                let k = acc[d as usize].kids.fetch_add(1, Relaxed);
-                assert!(k < dirs[d as usize].kid_len, "Kinder falsch gezählt"); // sonst fremder Speicher
-                unsafe { op.at((dirs[d as usize].kid_start + k) as usize).write(i) };
+            for group in p.kids.chunk_by(|_, b| b & HEAD == 0) {
+                let (d, list) = ((group[0] & !HEAD) as usize, &group[1..]);
+                let k = next[d].fetch_add(list.len() as u32, Relaxed);
+                assert!(k + list.len() as u32 <= dirs[d].kid_len, "Kinder falsch gezählt"); // sonst fremder Speicher
+                unsafe { std::ptr::copy_nonoverlapping(list.as_ptr(), op.at((dirs[d].kid_start + k) as usize), list.len()) };
             }
         });
-        assert_eq!(parts.iter().map(|p| p.kids.len()).sum::<usize>(), total as usize);
+        assert!(next.par_iter().zip(&dirs).with_min_len(4096).all(|(n, d)| n.load(Relaxed) == d.kid_len));
         unsafe { kids.set_len(total as usize) };
-        let done = (0..nd).into_par_iter().with_min_len(65536).map(|_| AtomicBool::new(false)).collect();
+        let state = (0..nd).into_par_iter().with_min_len(65536).map(|_| AtomicU8::new(RAW)).collect();
         crate::prof("  kinder verteilt", t0.elapsed());
 
         // 6. Teilergebnisse der Threads zusammenführen
@@ -542,7 +607,7 @@ impl Tree {
         self.known = dir_ids;
         self.dir_ix = dir_ix;
         self.dirs = dirs;
-        self.kids = Kids { ids: UnsafeCell::new(kids), done, lock: Mutex::new(()) };
+        self.kids = Kids { ids: UnsafeCell::new(kids), state };
         if let Some(c) = &self.counts {
             for (&d, &(files, folders)) in self.dir_ix.iter().zip(c).filter(|(&d, _)| d != NONE) {
                 let d = &mut self.dirs[d as usize];
@@ -551,7 +616,7 @@ impl Tree {
         }
         self.sort_exts();
         // Hunderte MB Arbeitsspeicher zurückzugeben dauert: nicht darauf warten
-        std::thread::spawn(move || drop((acc, parts, fate, up)));
+        std::thread::spawn(move || drop((parts, next, up)));
         crate::prof("  fertig", t0.elapsed());
     }
 
@@ -576,7 +641,9 @@ impl Tree {
             let i = all[at];
             at += 1;
             if self.is_dir(i) {
-                all.extend_from_slice(self.kids(i));
+                if let Some(&DirAgg { kid_start, kid_len, .. }) = self.dir(i) {
+                    all.extend_from_slice(&self.kids.ids.get_mut()[kid_start as usize..][..kid_len as usize]);
+                }
             } else {
                 let n = self.nodes[i as usize];
                 if let Some(e) = self.exts.get_mut(n.ext as usize) {
@@ -595,6 +662,8 @@ impl Tree {
             a.alloc = a.alloc.saturating_sub(alloc);
             a.files = a.files.saturating_sub(files);
             a.folders = a.folders.saturating_sub(folders);
+            // was geschrumpft ist, steht nicht mehr am richtigen Platz
+            *self.kids.state[d as usize].get_mut() = RAW;
             if p == self.root {
                 break;
             }
@@ -636,6 +705,54 @@ mod tests {
         let mut t = Tree::new(nodes, arena, table, 5, "C:\\".into());
         t.finish();
         t
+    }
+
+    #[test]
+    fn reihenfolge_nach_dem_loeschen() {
+        let mut t = build(&[
+            (5, 5, "C:", true, 0),
+            (10, 5, "gross", true, 0),
+            (11, 10, "viel.bin", false, 900),
+            (12, 10, "rest.bin", false, 1),
+            (20, 5, "mittel", true, 0),
+            (21, 20, "b.bin", false, 300),
+            (22, 20, "a.bin", false, 200),
+            (23, 20, "c.bin", false, 300),
+            (30, 5, "leer", true, 0),
+        ]);
+        assert_eq!((t.heaviest(20), t.heaviest(5), t.heaviest(30), t.heaviest(11)), (Some(21), Some(10), None, None));
+        assert_eq!((t.kids(5), t.kids(20)), (&[10, 20, 30][..], &[21, 23, 22][..]));
+        t.remove(11);
+        assert_eq!((t.kids(5), t.heaviest(5), t.kids(10)), (&[20, 10, 30][..], Some(20), &[12][..]));
+        t.remove(21);
+        assert_eq!((t.heaviest(20), t.kids(20)), (Some(23), &[23, 22][..]));
+        t.remove(20);
+        assert_eq!((t.kids(5), t.dir(5).unwrap().size), (&[10, 30][..], 1));
+    }
+
+    /// Viele Kerne wollen gleichzeitig dasselbe sortiert haben.
+    #[test]
+    fn sortieren_auf_allen_kernen() {
+        let names: Vec<String> = (0..60).map(|i| i.to_string()).collect();
+        let list: Vec<(u32, u32, &str, bool, u64)> = std::iter::once((0, 0, "C:", true, 0))
+            .chain((1..60).map(|i| (i, if i < 6 { 0 } else { i % 6 }, &*names[i as usize], i < 6, if i < 6 { 0 } else { (i as u64 * 7919) % 101 })))
+            .collect();
+        for _ in 0..200 {
+            let mut t = build(&list);
+            t.root = 0;
+            t.finish();
+            let t = &t;
+            std::thread::scope(|s| {
+                for n in 0..8 {
+                    s.spawn(move || match n % 3 {
+                        0 => t.sort_ahead(0, 0),
+                        1 => (0..6).for_each(|i| assert!(t.heaviest(i).is_some())),
+                        _ => (0..6).for_each(|i| assert!(t.kids(i).windows(2).all(|w| t.weight(w[0]) >= t.weight(w[1])))),
+                    });
+                }
+            });
+            assert!((0..6).all(|i| t.heaviest(i) == t.kids(i).first().copied()));
+        }
     }
 
     #[test]

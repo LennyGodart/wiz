@@ -1672,7 +1672,8 @@ impl App {
         let key = map::Key { root: self.root, px, focus: self.focus, query: self.query.clone(), dark: th.dark, version: self.version };
         if self.map.as_ref().is_none_or(|m| m.key != key) {
             let before = self.map.as_ref().map(|m| m.key.root);
-            let m = map::build(ui.ctx(), t, &d.kinds, th, key, scale);
+            let fresh = self.map.as_ref().is_none_or(|m| (m.key.root, m.key.version) != (key.root, key.version));
+            let m = map::build(ui.ctx(), t, &d.kinds, th, key, scale, fresh);
             if let Some(a) = self.anim.as_mut().filter(|a| !a.into && a.area == Rect::NOTHING) {
                 let full = vec2(px[0] as f32, px[1] as f32);
                 match before.and_then(|b| m.area(b)) {

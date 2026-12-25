@@ -212,6 +212,8 @@ pub fn apply(t: &mut Tree, News { read, mut store, names: aside, fresh, errors, 
     let (nodes, arena, kids) = t.raw();
     let mut count = 0u64;
     let mut free: Vec<u32> = Vec::new();
+    // ein Bit je Knoten: Ordner, die es nicht mehr gibt
+    let mut lost = vec![0u64; nodes.len() / 64 + 1];
     let items = &*store.items();
     let new: HashSet<u32> = fresh.iter().map(|f| f.1).collect();
     // Wohin jeder gelesene Eintrag kommt: noch offen, nirgendwohin, sonst sein Knoten
@@ -249,6 +251,9 @@ pub fn apply(t: &mut Tree, News { read, mut store, names: aside, fresh, errors, 
             if nodes[i as usize].name == 0 {
                 continue; // `i` lag in einem Ordner, der schon an der Reihe war
             }
+            if nodes[i as usize].is_dir() {
+                lost[i as usize / 64] |= 1 << (i % 64);
+            }
             nodes[i as usize] = Node::default();
             free.push(i);
             count += 1;
@@ -260,7 +265,7 @@ pub fn apply(t: &mut Tree, News { read, mut store, names: aside, fresh, errors, 
     for (_, all) in tops.extract_if(.., |(d, _)| nodes[*d as usize].name == 0) {
         place[all].fill(OFF);
     }
-    trail.dirs.retain(|d| nodes[d.1 as usize].name != 0);
+    trail.dirs.retain(|d| lost[d.1 as usize / 64] >> (d.1 % 64) & 1 == 0);
     trail.again = trail.dirs.iter().filter(|d| missed.contains(&d.1)).map(|d| d.0).collect();
     make_room(nodes, items.len().saturating_sub(free.len()));
     let mut names = NameWriter::new(arena);

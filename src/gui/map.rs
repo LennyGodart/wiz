@@ -171,8 +171,8 @@ impl Draw<'_> {
                 return (self.file_color(id, shown), shown);
             }
             inside |= self.found(id);
-            match self.t.kids(id).first() {
-                Some(&k) => id = k,
+            match self.t.heaviest(id) {
+                Some(k) => id = k,
                 None => break,
             }
         }
@@ -310,13 +310,22 @@ fn begin<'a>(t: &'a Tree, kinds: &'a [u8], th: Theme, key: &Key, scale: f32) -> 
     (d, inside)
 }
 
-pub fn build(ctx: &egui::Context, t: &Tree, kinds: &[u8], th: Theme, key: Key, scale: f32) -> Map {
+/// `fresh`: Diesen Ordner gab es in diesem Stand noch nicht zu sehen.
+pub fn build(ctx: &egui::Context, t: &Tree, kinds: &[u8], th: Theme, key: Key, scale: f32, fresh: bool) -> Map {
+    let start = std::time::Instant::now();
     let [w, h] = key.px;
     let (mut d, inside) = begin(t, kinds, th, &key, scale);
+    if fresh {
+        // was weniger als 25 Pixel bekommt, wird nicht mehr aufgeteilt
+        t.sort_ahead(key.root, (t.weight(key.root) as f64 * 25.0 / (w * h) as f64) as u64);
+        wiz::prof("Karte: sortiert", start.elapsed());
+    }
     d.node(key.root, Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32)), 0, inside);
     let Draw { cv, hits, labels, .. } = d;
+    wiz::prof(&format!("Karte: {} Flächen", hits.len()), start.elapsed());
     let img = egui::ColorImage::new([w, h], cv.px);
     let tex = ctx.load_texture("karte", img, egui::TextureOptions::LINEAR);
+    wiz::prof("Karte fertig", start.elapsed());
     Map { key, tex, hits, labels }
 }
 
