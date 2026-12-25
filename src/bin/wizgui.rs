@@ -1517,8 +1517,24 @@ impl App {
             let slim = names.iter().map(|w| w + 48.0).sum::<f32>() + 674.0 > ui.available_width();
             // reicht auch das nicht, gibt der Knopf zum Scannen seine Beschriftung her
             let tight = names.iter().map(|w| w + 18.0).sum::<f32>() + 674.0 > ui.available_width();
-            let (label, wide, rest) = if tight { ("", 0.0, 490.0) } else { (if busy { "Stoppen" } else if fresh { "Scannen" } else { "Neu scannen" }, 122.0, 584.0) };
-            for (x, &text) in self.drives.iter().zip(&names) {
+            // und bliebe vom Pfadfeld kaum etwas, stehen die Laufwerke in einer Liste
+            let listed = tight && ui.available_width() - names.iter().map(|w| w + 18.0).sum::<f32>() - 496.0 < 160.0;
+            let (label, wide, rest) = if tight && !listed { ("", 0.0, 490.0) } else { (if busy { "Stoppen" } else if fresh { "Scannen" } else { "Neu scannen" }, 122.0, 584.0) };
+            if listed {
+                let inside = |x: &&DriveInfo| now.get(..x.root.len()).is_some_and(|p| p.eq_ignore_ascii_case(&x.root));
+                let here = self.drives.iter().filter(inside).max_by_key(|x| x.root.len());
+                let b = Button { icon: Sign::Down, ink: Some(th.soft), text: here.map_or("Laufwerke", |x| &x.name), hint: "Laufwerk wählen", ..Default::default() }.show(ui, &th);
+                egui::Popup::menu(&b).show(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for x in &self.drives {
+                        let mine = here.is_some_and(|h| h.root == x.root);
+                        if entry(ui, &th, (if mine { Sign::Check } else { Sign::None }, th.accent), &format!("{}  {}", x.name, x.label), &format!("{} frei", bytes(x.free)), !busy) {
+                            acts.push(Act::Scan(x.root.clone()));
+                        }
+                    }
+                });
+            }
+            for (x, &text) in self.drives.iter().zip(&names).filter(|_| !listed) {
                 let (r, resp) = ui.allocate_exact_size(vec2(text + if slim { 16.0 } else { 46.0 }, BUTTON), Sense::click());
                 let here = now.eq_ignore_ascii_case(&x.root);
                 let used = x.total.saturating_sub(x.free);
@@ -3076,6 +3092,7 @@ mod tests {
         pub app: App,
         pub time: f64,
         pub dir: std::path::PathBuf,
+        pub size: egui::Vec2,
     }
 
     impl Stage {
@@ -3100,13 +3117,13 @@ mod tests {
             let p = dir.display().to_string();
             let run = start(&p, Metric::Alloc, None, Arc::new(OnceLock::new()));
             let app = App::blank(Arc::new(OnceLock::new()), theme::DARK, true, p, run, channel().1);
-            let mut s = Stage { ctx, app, time: 0.0, dir };
+            let mut s = Stage { ctx, app, time: 0.0, dir, size: vec2(1440.0, 900.0) };
             s.settle();
             s
         }
         pub fn step(&mut self, events: Vec<Event>) -> egui::FullOutput {
             self.time += 0.05;
-            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(self.time), events, ..Default::default() };
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
             let mut out = self.ctx.run_ui(raw, |ui| self.app.frame(ui));
             out.textures_delta.clear(); // im Test malt niemand
             out
@@ -4224,6 +4241,41 @@ mod tests {
         s.settle();
         assert_eq!((s.app.query.as_str(), s.app.tab), (EXAMPLES[EXAMPLES.len() - 1].2, Tab::Files));
         assert_eq!(s.app.hits.as_ref().unwrap().count, 0);
+    }
+
+    /// Viele Laufwerke im kleinsten Fenster: eine Liste statt Knöpfe, damit das Pfadfeld lesbar bleibt.
+    #[test]
+    fn laufwerke_als_liste() {
+        let mut s = Stage::new("laufwerke");
+        let field = |s: &Stage| s.ctx.read_response(egui::Id::unique("ziel")).unwrap().rect.width();
+        for n in 0..11 {
+            let root = s.dir.join(if n == 10 { "gross" } else { "klein" }).display().to_string();
+            s.app.drives.push(DriveInfo { root, name: format!("{}:", (b'C' + n) as char), label: "Daten".into(), fs: "NTFS".into(), total: 9 << 30, free: 4 << 30 });
+        }
+        let shown = |out: &egui::FullOutput| out.shapes.iter().filter(|x| matches!(&x.shape, egui::Shape::Text(t) if t.galley.text().len() == 2 && t.galley.text().ends_with(':'))).count();
+        s.step(vec![]);
+        assert_eq!(shown(&s.step(vec![])), 11);
+        s.size = vec2(960.0, 600.0);
+        s.step(vec![]);
+        let out = s.step(vec![]);
+        assert_eq!(shown(&out), 0);
+        assert!(field(&s) > 200.0, "{}", field(&s));
+        let at = out.shapes.iter().find_map(|x| match &x.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Laufwerke" => Some(t.pos + t.galley.size() / 2.0),
+            _ => None,
+        });
+        s.click(at.unwrap(), 1);
+        s.step(vec![]);
+        let list = s.step(vec![]);
+        let last = list.shapes.iter().find_map(|x| match &x.shape {
+            egui::Shape::Text(t) if t.galley.text() == "M:  Daten" => Some(t.pos + t.galley.size() / 2.0),
+            _ => None,
+        });
+        s.click(last.expect("steht in der Liste"), 1);
+        s.settle();
+        assert_eq!(s.app.data.as_ref().unwrap().path, s.dir.join("gross").display().to_string());
+        let out = s.step(vec![]);
+        assert!(texts(&out).lines().any(|l| l == "M:"), "zeigt das gewählte Laufwerk: {}", texts(&out));
     }
 
     /// Neuer Pfad im Feld: Eingabe und der Knopf daneben scannen ihn, F5 bleibt beim gezeigten Ordner.

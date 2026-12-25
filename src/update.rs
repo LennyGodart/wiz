@@ -71,15 +71,17 @@ pub fn parse(json: &str) -> Option<Release> {
     })
 }
 
-/// Der Release-Text ohne Markdown und ohne die Download-Tabelle.
+/// Der Release-Text ohne Markdown und ohne die Download-Tabelle. Überschriften, also ganz fette Zeilen, behalten ein `# `.
 pub fn plain(md: &str) -> String {
     let mut out = Vec::new();
     for line in md.lines() {
         let l = line.trim_end();
-        if l.trim_matches('*').trim().eq_ignore_ascii_case("Herunterladen") || l.trim_matches('*').trim().eq_ignore_ascii_case("Download") {
+        if ["Herunterladen", "Download"].iter().any(|w| l.trim_matches(['*', '#', ' ']).eq_ignore_ascii_case(w)) {
             break;
         }
-        out.push(l.trim_start_matches('#').trim_start().replace("**", "").replace('`', ""));
+        let bold = l.strip_prefix("**").and_then(|l| l.strip_suffix("**")).is_some_and(|l| !l.contains("**"));
+        let head = if bold || l.starts_with('#') { "# " } else { "" };
+        out.push(head.to_owned() + &l.trim_start_matches('#').trim_start().replace("**", "").replace('`', ""));
     }
     while out.last().is_some_and(|l| l.trim().is_empty()) {
         out.pop();
@@ -240,7 +242,8 @@ mod tests {
                       {"name":"wiz.exe","size":1,"browser_download_url":"https://x/wiz.exe"}]}"#;
         let r = parse(json).unwrap();
         assert_eq!(r.version, "0.2.5");
-        assert_eq!(r.notes, "Schneller\n\n- Server scan");
+        assert_eq!(r.notes, "# Schneller\n\n- Server scan");
+        assert_eq!(plain("## Neu\n- **F1** hilft, **F2** nicht\n**A** und **B**\n## Download\nx"), "# Neu\n- F1 hilft, F2 nicht\nA und B");
         assert_eq!(r.msi, Some(("https://x/wiz-0.2.5.msi".into(), 4000)));
         assert_eq!(r.sig.as_deref(), Some("https://x/wiz-0.2.5.msi.sig"));
         assert!(parse(&json.replace(r#""draft":false"#, r#""draft":true"#)).is_none());

@@ -208,15 +208,28 @@ impl Updater {
                         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(area.shrink(10.0)));
                         egui::ScrollArea::vertical().id_salt("neu").auto_shrink(false).show(&mut c, |ui| {
                             let notes = if r.notes.is_empty() { "Keine Beschreibung" } else { &r.notes };
-                            text(ui, notes, th.text);
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            for (n, l) in notes.lines().filter(|l| !l.is_empty()).enumerate() {
+                                if let Some(head) = l.strip_prefix("# ") {
+                                    ui.add_space(if n > 0 { 8.0 } else { 0.0 });
+                                    ui.label(egui::RichText::new(head).font(strong(13.0)).color(th.text));
+                                } else if let Some(point) = l.strip_prefix("- ") {
+                                    ui.horizontal_top(|ui| {
+                                        text(ui, "•", th.soft);
+                                        text(ui, point, th.text);
+                                    });
+                                } else {
+                                    text(ui, l, th.text);
+                                }
+                            }
                         });
                         ui.add_space(4.0);
                         if let Some(State::Failed(_, why)) = &self.state {
                             text(ui, why, th.danger);
-                        } else if can_install() {
-                            text(ui, "Danach musst du in Shellport das Plugin wiz einmal neu erlauben, weil sich die Programmdateien geändert haben.", th.soft);
-                        } else {
+                        } else if !can_install() {
                             text(ui, "Zum Aktualisieren die neue Version herunterladen und wie beim ersten Mal installieren.", th.soft);
+                        } else if wiz::remote::plugged() {
+                            text(ui, "Danach musst du in Shellport das Plugin wiz einmal neu erlauben, weil sich die Programmdateien geändert haben.", th.soft);
                         }
                         ui.checkbox(&mut on, egui::RichText::new("Beim Start nach neuen Versionen suchen").font(font(13.0)));
                     }
@@ -236,7 +249,7 @@ impl Updater {
                     }
                     Some(State::Done(t, bad)) => {
                         text(ui, t, if *bad { th.danger } else { th.text });
-                        if !*bad {
+                        if !*bad && wiz::remote::plugged() {
                             text(ui, "In Shellport das Plugin wiz einmal neu erlauben, sonst lassen sich Server nicht messen.", th.soft);
                         }
                     }

@@ -202,11 +202,20 @@ fn edition(script: &str) -> u32 {
     script.lines().next().and_then(|l| l.strip_prefix("# wiz-scan ")?.trim().parse().ok()).unwrap_or(1)
 }
 
+/// Das Skript in der Kopie des Plugins, mit der Shellport arbeitet.
+fn installed() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"Shellport\plugins\wiz\scan.sh")).filter(|f| f.is_file())
+}
+
+/// Ist das Plugin in Shellport eingerichtet?
+pub fn plugged() -> bool {
+    installed().is_some()
+}
+
 /// Shellport arbeitet mit einer Kopie des Plugins. Ist ihr Skript älter, kommt dort das neue hin.
 /// Erlaubt ist es damit nicht: Shellport merkt die Änderung, zeigt sie und fragt den Menschen.
 fn refresh_plugin() {
-    let Some(dir) = std::env::var_os("APPDATA") else { return };
-    let file = PathBuf::from(dir).join(r"Shellport\plugins\wiz\scan.sh");
+    let Some(file) = installed() else { return };
     if std::fs::read_to_string(&file).is_ok_and(|old| edition(&old) < edition(SCRIPT)) {
         let _ = std::fs::write(&file, SCRIPT.replace('\r', ""));
     }
