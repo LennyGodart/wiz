@@ -2099,7 +2099,7 @@ fn quote(path: &str) -> String {
 }
 
 fn main() -> eframe::Result {
-    let path = std::env::args().skip(1).find(|a| a != "--ohne-admin");
+    let path = std::env::args().skip(1).find(|a| !a.starts_with("--ohne-"));
     #[cfg(windows)]
     let ask = !std::env::args().any(|a| a == "--ohne-admin");
     let path = path.unwrap_or_else(|| if cfg!(windows) { std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()) } else { "/".into() });
@@ -2112,11 +2112,36 @@ fn main() -> eframe::Result {
     let ctx = Arc::new(OnceLock::new());
     let path = if wiz::is_image(&path) { path } else { wiz::fix_drive(&path).display().to_string() };
     let run = start(&path, Metric::Alloc, None, ctx.clone());
-    let opt = eframe::NativeOptions {
+    let first = std::rc::Rc::new(std::cell::RefCell::new(Some((path, run, ctx))));
+    let open = |renderer| {
+        let first = first.clone();
+        let make = move |cc: &eframe::CreationContext| {
+            let (path, run, ctx) = first.take().ok_or("wiz läuft schon")?;
+            Ok(Box::new(App::new(cc, path, run, ctx)) as Box<dyn eframe::App>)
+        };
+        eframe::run_native("wiz", options(renderer), Box::new(make))
+    };
+    // OpenGL kommt mit einem Bruchteil des Speichers aus. Fehlt es, bricht eframe ab, je nach Grund
+    // mitten im Aufbau: dann neu starten, mit Vulkan oder DirectX.
+    #[cfg(windows)]
+    if !std::env::args().any(|a| a == "--ohne-opengl") {
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(eframe::Renderer::Glow)));
+        if first.borrow().is_none() {
+            return done.unwrap_or_else(|why| std::panic::resume_unwind(why));
+        }
+        // die Frage nach Adminrechten ist schon beantwortet
+        let again = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(["--ohne-opengl", "--ohne-admin"]).args(std::env::args_os().skip(1)).spawn());
+        return again.map(|_| ()).map_err(|e| eframe::Error::AppCreation(e.into()));
+    }
+    open(eframe::Renderer::Wgpu)
+}
+
+fn options(renderer: eframe::Renderer) -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        renderer,
         viewport: egui::ViewportBuilder::default().with_title("wiz").with_app_id("wiz").with_icon(egui::IconData { rgba: include_bytes!("../../assets/wiz-64.rgba").to_vec(), width: 64, height: 64 }).with_inner_size([1440.0, 900.0]).with_min_inner_size([960.0, 600.0]),
         ..Default::default()
-    };
-    eframe::run_native("wiz", opt, Box::new(move |cc| Ok(Box::new(App::new(cc, path, run, ctx)))))
+    }
 }
 
 #[cfg(test)]

@@ -15,6 +15,10 @@ flate2 = "1"
 rayon = "1"
 serde_json = "1"
 
+# OpenGL braucht viel weniger Speicher als der Standard, der Vulkan, DirectX und OpenGL zugleich lädt
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38.0", features = ["glow"] }
+
 [target.'cfg(not(windows))'.dependencies]
 libc = "0.2"
 rustix = { version = "1.1", features = ["fs", "mm", "process"] }
