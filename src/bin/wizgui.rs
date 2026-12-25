@@ -194,6 +194,8 @@ enum Act {
     Reveal(u32),
     Toggle(u32),
     Zoom(u32),
+    /// was die Karte vorher gezeigt hat (0), und wieder vor (1)
+    Turn(usize),
     /// die größten Dateien in diesem Ordner auflisten
     Largest(u32),
     Open(u32),
@@ -355,6 +357,8 @@ struct App {
     hits: Option<Hits>,
     focus: Focus,
     root: u32,
+    /// Ordner, die die Karte davor und danach gezeigt hat
+    trip: [Vec<u32>; 2],
     map: Option<Map>,
     anim: Option<Anim>,
     wheel: f32,
@@ -524,6 +528,7 @@ impl App {
             focus: Focus::All,
             within: false,
             root: 0,
+            trip: Default::default(),
             map: None,
             anim: None,
             wheel: 0.0,
@@ -578,7 +583,7 @@ impl App {
             let t = &o.tree;
             before = Some(t.alloc(t.root));
             if !matches!(&a, Arrival::Whole(d) if d.tree.mark.is_none() || t.mark.is_none()) {
-                let all = self.open.iter().chain(&self.more).chain(self.tidy.marks()).chain(&self.sel).chain(&self.anchor).chain([&self.root]);
+                let all = self.open.iter().chain(&self.more).chain(self.tidy.marks()).chain(&self.sel).chain(&self.anchor).chain([&self.root]).chain(self.trip.iter().flatten());
                 places = all.filter(|&&i| t.exists(i)).map(|&i| (i, (t.is_dir(i), t.label(i)))).collect();
                 if let Focus::Ext(e) = self.focus {
                     ext = Some(t.exts[e as usize].name.clone()); // auch Endungen werden neu nummeriert
@@ -605,6 +610,7 @@ impl App {
         self.sel = self.sel.filter(|&i| same(i));
         self.anchor = self.anchor.filter(|&i| same(i));
         self.more.retain(|&i| same(i));
+        self.trip.iter_mut().for_each(|way| way.retain(|&i| same(i)));
         if places.is_empty() {
             self.tidy.reset();
         } else {
@@ -674,6 +680,26 @@ impl App {
     }
 
     fn go(&mut self, to: u32) {
+        let from = self.root;
+        self.fly(to);
+        if self.root != from {
+            self.trip[0].push(from);
+            self.trip[1].clear();
+        }
+    }
+
+    /// Zurück (0) oder vor (1) auf der Karte. Was es nicht mehr gibt, wird übersprungen.
+    fn again(&mut self, way: usize) {
+        let from = self.root;
+        while let Some(to) = self.trip[way].pop() {
+            self.fly(to);
+            if self.root != from {
+                return self.trip[1 - way].push(from);
+            }
+        }
+    }
+
+    fn fly(&mut self, to: u32) {
         let Some(d) = self.data.clone() else { return };
         if to == self.root || d.tree.kids(to).is_empty() {
             return;
@@ -850,6 +876,7 @@ impl App {
                 self.rows = None;
             }
             Act::Zoom(id) => self.go(id),
+            Act::Turn(way) => self.again(way),
             Act::Largest(id) => {
                 self.go(id);
                 self.turn(Tab::Files);
@@ -2132,14 +2159,51 @@ impl App {
                 acts.push(Act::Focus(self.focus));
             }
         }
+        for (way, button, key) in [(0, egui::PointerButton::Extra1, K::ArrowLeft), (1, egui::PointerButton::Extra2, K::ArrowRight)] {
+            if ctx.input(|i| i.pointer.button_pressed(button) || i.modifiers.alt && i.key_pressed(key)) {
+                return acts.push(Act::Turn(way));
+            }
+        }
+        for (key, tab) in [(K::Num1, Tab::Folders), (K::Num2, Tab::Files), (K::Num3, Tab::Types), (K::Num4, Tab::Tidy)] {
+            if ctx.input(|i| i.modifiers.command && !i.modifiers.alt && i.key_pressed(key)) {
+                self.turn(tab);
+            }
+        }
         if ctx.egui_wants_keyboard_input() {
             return; // gerade wird getippt
+        }
+        // Einfach lostippen: Das Suchfeld wird erst nach uns gezeichnet und nimmt den Buchstaben gleich mit
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(s) if !s.trim().is_empty()))) && !egui::Popup::is_any_open(ctx) {
+            return ctx.memory_mut(|m| m.request_focus(find));
         }
         let hit = |k| ctx.input(|i| i.key_pressed(k));
         if hit(K::Backspace) && self.root != t.root {
             acts.push(Act::Zoom(t.nodes[self.root as usize].parent));
         }
-        let Some(s) = self.sel.filter(|&s| t.exists(s)) else { return };
+        // hinauf und hinunter in der Liste, die gerade zu sehen ist
+        let sel = self.sel.filter(|&s| t.exists(s));
+        let step = [(K::ArrowDown, 1), (K::ArrowUp, -1), (K::PageDown, 15), (K::PageUp, -15), (K::End, isize::MAX), (K::Home, isize::MIN)].into_iter().find(|x| hit(x.0));
+        if let Some((_, by)) = step {
+            let list: Vec<u32> = match (&self.rows, &self.hits, self.tab) {
+                (Some(rows), _, Tab::Folders) => rows.iter().map(|r| r.0).collect(),
+                (_, Some(h), Tab::Files) => h.ids.clone(),
+                _ => return,
+            };
+            // noch nichts ausgewählt: oben anfangen
+            let to = sel.and_then(|s| list.iter().position(|&i| i == s)).map_or(0, |i| i.saturating_add_signed(by).min(list.len() - 1));
+            if let Some(&to) = list.get(to) {
+                if ctx.input(|i| i.modifiers.shift) { self.span(to) } else { self.pick(Some(to)) }
+                self.scroll = true;
+            }
+            return;
+        }
+        if self.tab == Tab::Files && ctx.input(|i| i.modifiers.command && i.key_pressed(K::A)) {
+            if let Some((first, last)) = self.hits.as_ref().and_then(|h| h.ids.first().copied().zip(h.ids.last().copied())) {
+                self.pick(Some(first));
+                self.span(last);
+            }
+        }
+        let Some(s) = sel else { return };
         // Umschalt+Entf kommt unter Windows als „Ausschneiden“ an, Strg+X aber auch
         let (cut, shift) = ctx.input(|i| (i.events.contains(&egui::Event::Cut), i.modifiers.shift && !i.modifiers.command));
         if (hit(K::Delete) || cut && shift) && self.bin.is_none() {
@@ -2153,27 +2217,6 @@ impl App {
         }
         if hit(K::Enter) {
             acts.extend(self.enter(t, s));
-        }
-        // hinauf und hinunter in der Liste, die gerade zu sehen ist
-        let step = [(K::ArrowDown, 1), (K::ArrowUp, -1), (K::PageDown, 15), (K::PageUp, -15), (K::End, isize::MAX), (K::Home, isize::MIN)].into_iter().find(|x| hit(x.0));
-        if let Some((_, by)) = step {
-            let list: Vec<u32> = match (&self.rows, &self.hits, self.tab) {
-                (Some(rows), _, Tab::Folders) => rows.iter().map(|r| r.0).collect(),
-                (_, Some(h), Tab::Files) => h.ids.clone(),
-                _ => return,
-            };
-            if let Some(i) = list.iter().position(|&i| i == s) {
-                let to = list[i.saturating_add_signed(by).min(list.len() - 1)];
-                if ctx.input(|i| i.modifiers.shift) { self.span(to) } else { self.pick(Some(to)) }
-                self.scroll = true;
-            }
-            return;
-        }
-        if self.tab == Tab::Files && ctx.input(|i| i.modifiers.command && i.key_pressed(K::A)) {
-            if let Some((first, last)) = self.hits.as_ref().and_then(|h| h.ids.first().copied().zip(h.ids.last().copied())) {
-                self.pick(Some(first));
-                self.span(last);
-            }
         }
         if self.tab != Tab::Folders {
             return;
@@ -2435,6 +2478,73 @@ mod tests {
         s.click(s.on_map("film.mp4"), 2);
         s.settle();
         assert_eq!(s.app.root, innen);
+    }
+
+    #[test]
+    fn zurueck_und_vor_auf_der_karte() {
+        let mut s = Stage::new("reise");
+        let (top, gross, innen) = (s.app.root, s.id("gross"), s.id("innen"));
+        let press = |s: &mut Stage, button| {
+            for pressed in [true, false] {
+                s.step(vec![Event::PointerButton { pos: pos2(700.0, 500.0), button, pressed, modifiers: Modifiers::NONE }]);
+            }
+            s.settle();
+        };
+        let ctx = s.ctx.clone();
+        s.app.act(&ctx, Act::Zoom(gross));
+        s.settle();
+        s.app.act(&ctx, Act::Zoom(innen));
+        s.settle();
+        press(&mut s, PointerButton::Extra1);
+        assert_eq!(s.app.root, gross);
+        press(&mut s, PointerButton::Extra1);
+        assert_eq!(s.app.root, top);
+        press(&mut s, PointerButton::Extra1); // weiter zurück geht es nicht
+        assert_eq!(s.app.root, top);
+        press(&mut s, PointerButton::Extra2);
+        assert_eq!(s.app.root, gross);
+        // nach einem Rescan geht es weiter, wo es aufgehört hat
+        s.key(K::F5);
+        s.settle();
+        press(&mut s, PointerButton::Extra2);
+        assert_eq!(s.app.root, s.id("innen"));
+        // was gelöscht ist, wird übersprungen
+        s.app.act(&ctx, Act::Zoom(top));
+        s.settle();
+        std::fs::remove_dir_all(s.dir.join("gross/innen")).unwrap();
+        s.key(K::F5);
+        s.settle();
+        press(&mut s, PointerButton::Extra1);
+        assert_eq!(s.app.root, s.id("gross"));
+    }
+
+    #[test]
+    fn nur_mit_der_tastatur() {
+        let mut s = Stage::new("tasten");
+        assert_eq!(s.app.sel, None);
+        s.key(K::ArrowDown); // nichts ausgewählt: oben anfangen
+        assert_eq!(s.app.sel, Some(s.app.data.as_ref().unwrap().tree.root));
+        s.key(K::ArrowDown);
+        assert_eq!(s.app.sel, Some(s.id("gross")));
+        // einfach lostippen
+        s.step(vec![Event::Text("t".into())]);
+        s.step(vec![Event::Text("on".into())]);
+        s.settle();
+        assert_eq!((s.app.query.as_str(), s.app.tab), ("ton", Tab::Files));
+        assert_eq!(s.app.hits.as_ref().unwrap().ids, vec![s.id("ton.mp3")]);
+        s.key(K::Escape);
+        s.ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("suche")));
+        s.step(vec![Event::ModifiersChanged(Modifiers::CTRL | Modifiers::COMMAND)]);
+        for (key, tab) in [(K::Num3, Tab::Types), (K::Num4, Tab::Tidy), (K::Num1, Tab::Folders), (K::Num2, Tab::Files)] {
+            s.step(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+            assert_eq!(s.app.tab, tab);
+        }
+        // Strg+A geht auch, bevor etwas ausgewählt ist
+        s.settle();
+        s.app.pick(None);
+        s.step(vec![Event::Key { key: K::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+        let t = &s.app.data.as_ref().unwrap().tree;
+        assert_eq!(s.app.picked(t).len(), t.all_files().len());
     }
 
     #[test]
