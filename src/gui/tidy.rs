@@ -84,6 +84,8 @@ pub struct Tidy {
     marks: HashSet<u32>,
     /// Kennung der Zeile, von der aus die Pfeiltasten weitergehen
     at: Option<egui::Id>,
+    /// die wievielte das war
+    row: usize,
     /// was auf der Karte hell bleibt: die Zeile unter der Maus, sonst alles Angekreuzte
     pub shine: Vec<u32>,
 }
@@ -285,6 +287,16 @@ impl Tidy {
 
     pub fn clear_marks(&mut self) {
         self.marks.clear();
+    }
+
+    /// Diese hier sind weg, mitsamt Inhalt.
+    pub fn unmark(&mut self, t: &Tree, ids: &[u32]) {
+        self.marks.retain(|&m| !t.exists(m) || !ids.iter().any(|&i| t.exists(i) && t.is_under(m, i)));
+    }
+
+    /// Steht es in einer der Gruppen oder unter den doppelten Dateien?
+    pub fn lists(&self, id: u32) -> bool {
+        self.whose.contains_key(&id) || self.groups.iter().flatten().any(|g| g.how != How::Windows && g.ids.contains(&id))
     }
 
     /// Ergebnis der Suche abholen. Liefert eine Meldung, wenn etwas schiefging.
@@ -717,14 +729,17 @@ impl App {
         }
         self.tidy.ready(t);
         let lines = self.tidy.lines();
-        let at = || lines.iter().position(|&l| self.tidy.at == Some(self.tidy.key(l)));
-        let here = match self.sel {
-            Some(s) => lines.iter().position(|&l| self.tidy.own(l) == Some(s)),
-            None => at(),
-        };
+        let at = lines.iter().position(|&l| self.tidy.at == Some(self.tidy.key(l)));
+        // Dieselbe Datei kann in zwei Gruppen stehen, dann gilt die Zeile, auf der man ist
+        let here = at.filter(|&i| self.sel.is_none() || self.tidy.own(lines[i]) == self.sel).or_else(|| lines.iter().position(|&l| self.sel.is_some() && self.tidy.own(l) == self.sel));
         if let Some(by) = by {
-            // noch nirgends: oben anfangen
-            let to = here.or_else(at).map_or(0, |i| i.saturating_add_signed(by).min(lines.len() - 1));
+            // noch nirgends: oben anfangen. Gibt es die Zeile nicht mehr, geht es an ihrem Platz weiter
+            let to = match here.or(at) {
+                Some(i) => i.saturating_add_signed(by),
+                None => self.tidy.at.map_or(0, |_| self.tidy.row),
+            };
+            let to = to.min(lines.len() - 1);
+            self.tidy.row = to;
             return self.stand(t, lines[to]);
         }
         let Some(i) = here else { return };
@@ -737,6 +752,11 @@ impl App {
             }
         } else if hit(egui::Key::Enter) || hit(if open { egui::Key::ArrowLeft } else { egui::Key::ArrowRight }) {
             match (v.fold, v.id) {
+                _ if matches!(l, Line::Twins) && self.tidy.found.is_none() => {
+                    if hit(egui::Key::Enter) && !self.tidy.busy() && self.run.is_none() {
+                        self.tidy.find(t, ctx);
+                    }
+                }
                 (Some(f), _) => self.tidy.turn(f),
                 (_, Some(id)) if hit(egui::Key::Enter) => acts.push(Act::Explorer(id)),
                 _ => {}
@@ -988,6 +1008,60 @@ mod tests {
         assert!(s.app.tidy.marks.is_empty() && s.app.tidy.sets().is_empty() && s.app.stuck.is_none());
         let t = &s.app.data.as_ref().unwrap().tree;
         assert_eq!(t.dir(t.root).unwrap().files, 4 + 3);
+    }
+
+    /// Dieselbe Datei in zwei Gruppen: Die Pfeiltasten gehen von der Zeile weiter, auf der man ist. Und Entf hält
+    /// sich an das, was die Gruppe verspricht.
+    #[test]
+    fn dieselbe_datei_in_zwei_gruppen() {
+        let mut s = pair("zweimal");
+        s.app.tab = Tab::Tidy;
+        s.step(vec![]);
+        let copies: Vec<u32> = s.app.tidy.sets()[0].files.iter().map(|f| f.id).collect();
+        let list = |how, name| Group { name, hint: "", how, sum: 1, ids: copies.clone(), age: 0 };
+        s.app.tidy.groups = Some(vec![list(How::Empty, "oben")]);
+        s.app.tidy.open = [Fold::Group("oben"), Fold::Group(TWINS), Fold::Set(copies[0])].into();
+        s.key(K::Home);
+        let mut way = vec![s.app.tidy.at];
+        for _ in 0..6 {
+            s.key(K::ArrowDown);
+            way.push(s.app.tidy.at);
+        }
+        let lines: Vec<_> = s.app.tidy.lines().into_iter().map(|l| Some(s.app.tidy.key(l))).collect();
+        assert!(lines.len() >= 7 && way == lines[..7], "{way:?} {lines:?}");
+        // Verschwindet die Zeile, geht es an ihrem Platz weiter
+        s.app.tidy.open.remove(&Fold::Set(copies[0]));
+        s.app.pick(None);
+        s.key(K::ArrowUp);
+        assert_eq!(s.app.tidy.at, lines[s.app.tidy.lines().len() - 1]);
+
+        s.app.pick(Some(copies[0]));
+        s.key(K::Delete);
+        let ask = s.app.ask.take().unwrap();
+        assert!(ask.tidy && s.app.tidy.inside(ask.ids[0]));
+        // Häkchen an anderen Zeilen bleiben, wenn eine einzelne gelöscht wird
+        s.app.tidy.marks = copies.iter().copied().collect();
+        s.app.tidy.unmark(&s.app.data.clone().unwrap().tree, &copies[..1]);
+        assert_eq!(s.app.tidy.marks, copies[1..].iter().copied().collect());
+    }
+
+    /// Die Suche startet auch mit der Eingabetaste.
+    #[test]
+    fn suche_mit_der_eingabetaste() {
+        let mut s = pair("eingabe");
+        s.app.tidy.found = None;
+        s.app.tidy.arrange(None);
+        s.app.tab = Tab::Tidy;
+        s.step(vec![]);
+        s.key(K::End);
+        for _ in 0..9 {
+            if s.app.tidy.at != Some(egui::Id::unique("zeile").with(TWINS)) {
+                s.key(K::ArrowUp);
+            }
+        }
+        s.key(K::Enter);
+        s.settle();
+        assert_eq!(s.app.tidy.sets().len(), 1);
     }
 
     /// Zwei gleiche Dateien, die Suche ist schon fertig.

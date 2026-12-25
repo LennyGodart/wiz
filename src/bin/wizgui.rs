@@ -574,6 +574,8 @@ struct App {
     stuck: Option<Stuck>,
     /// zur offenen Rückfrage: was der Papierkorb dort fasst und was schon darin liegt, sobald bekannt
     room: Arc<OnceLock<(u64, u64)>>,
+    /// ebenso: was davon geschützt ist und bleibt, als Satz
+    spared: String,
     /// Ordner des Plugins, das in Shellport noch fehlt
     plugin: Option<String>,
     /// Meldung unten, ob es ein Fehler ist, seit wann, und ob „Rückgängig“ danebensteht
@@ -851,6 +853,7 @@ impl App {
             bin: None,
             stuck: None,
             room: Default::default(),
+            spared: String::new(),
             plugin: None,
             note: None,
             gone: Vec::new(),
@@ -1062,6 +1065,11 @@ impl App {
         self.sel = self.sel.and_then(to);
         self.anchor = self.anchor.and_then(to);
         self.more = self.more.iter().filter_map(|&i| to(i)).collect();
+        if self.sel.is_none() {
+            // die zuletzt angeklickte gibt es nicht mehr, die anderen bleiben ausgewählt
+            self.sel = self.more.iter().next().copied();
+            self.sel.map(|s| self.more.remove(&s));
+        }
         self.trip = std::mem::take(&mut self.trip).map(|way| way.into_iter().filter_map(to).collect());
         if stable {
             self.tidy.keep(same);
@@ -1100,6 +1108,10 @@ impl App {
         self.exts = None;
         self.hover = None;
         self.origins.borrow_mut().clear();
+        // Ein offenes Menü gehört zu einer Zeile, und dort steht jetzt vielleicht etwas anderes
+        if let Some(ctx) = self.ctx.get() {
+            egui::Popup::close_all(ctx);
+        }
         if let Some(d) = &self.data {
             self.tidy.refresh(&d.tree);
         }
@@ -1114,13 +1126,18 @@ impl App {
         if d.tree.is_under(self.root, id) {
             self.root = d.tree.nodes[id as usize].parent;
         }
-        let parent = d.tree.nodes[id as usize].parent;
+        // Danach ist die nächste Zeile dran. Der Ordner darüber steht nur in der Ordnerliste
+        let next = match (self.tab, &self.hits) {
+            (Tab::Folders, _) => Some(d.tree.nodes[id as usize].parent),
+            (Tab::Files, Some(h)) => h.ids.iter().position(|&i| i == id).and_then(|at| h.ids[at..].iter().chain(h.ids[..at].iter().rev()).copied().find(|&i| !d.tree.is_under(i, id))),
+            _ => None,
+        };
         d.tree.remove(id);
         let t = &d.tree;
         self.open.retain(|&i| t.dir(i).is_some());
         self.more.retain(|&i| t.exists(i));
         if self.sel.is_some_and(|s| !t.exists(s)) {
-            self.pick(Some(parent));
+            self.pick(next);
         }
         self.changed();
     }
@@ -1388,6 +1405,20 @@ impl App {
                 }
             }
             Act::Ask(mut a) => {
+                self.spared.clear();
+                if let Some(d) = self.data.clone() {
+                    let t = &d.tree;
+                    let (ids, stay): (Vec<u32>, Vec<u32>) = a.ids.iter().filter(|&&i| t.exists(i)).partition(|&&i| removable(t, i));
+                    match (&ids[..], &stay[..]) {
+                        (_, []) => {}
+                        ([], [one, ..]) => return self.say(fixed(t, *one), false),
+                        (_, [one]) => self.spared = format!(" {} ist geschützt und bleibt.", t.label(*one)),
+                        _ => self.spared = format!(" {} weitere sind geschützt und bleiben.", num(stay.len() as u64)),
+                    }
+                    a.ids = ids;
+                }
+                // Hier gilt, was die Gruppe sagt: manche Ordner nur leeren, von gleichen Dateien eine behalten
+                a.tidy |= self.tab == Tab::Tidy && a.ids.iter().all(|&i| self.tidy.lists(i));
                 // was schon im Papierkorb liegt, kann nur noch ganz weg
                 a.forever |= self.data.as_ref().is_some_and(|d| a.ids.iter().any(|&i| d.tree.exists(i) && clean::note(&d.tree, i).is_some()));
                 self.room = Default::default();
@@ -1761,7 +1792,7 @@ impl App {
         // Freien Platz gibt es nur für ganze Laufwerke und nur zum belegten Platz passend
         let drive = d.drive.as_ref().filter(|_| t.metric == Metric::Alloc && d.path.len() <= 3);
         let total = drive.map_or(mine, |x| x.total.max(mine)).max(1);
-        let used = drive.map_or(mine, |x| (x.total - x.free).max(mine));
+        let used = drive.map_or(mine, |x| x.total.saturating_sub(x.free).max(mine));
 
         let w = ui.available_width();
         let (head, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
@@ -2684,7 +2715,7 @@ impl App {
                 (_, true) => ". Platz wird erst frei, wenn der Papierkorb geleert ist.",
                 _ => ".",
             };
-            ui.label(egui::RichText::new(s).color(th.soft));
+            ui.label(egui::RichText::new(s + &self.spared).color(th.soft));
             if let Some(warn) = &warn {
                 ui.label(egui::RichText::new(warn).color(th.danger));
             }
@@ -2742,7 +2773,10 @@ impl App {
                 s += " Von jeder doppelten Datei bleibt eine.";
             }
             s += " Was gerade benutzt wird, bleibt liegen.";
-            ui.label(egui::RichText::new(s).color(th.soft));
+            if ids.iter().all(|&i| ask.tidy && self.tidy.inside(i)) {
+                s += if ids.len() == 1 { " Der Ordner selbst bleibt, er wird nur geleert." } else { " Die Ordner selbst bleiben, sie werden nur geleert." };
+            }
+            ui.label(egui::RichText::new(s + &self.spared).color(th.soft));
             if let Some(warn) = &warn {
                 ui.label(egui::RichText::new(warn).color(th.danger));
             }
@@ -2901,8 +2935,11 @@ impl App {
         let fresh = w.version == self.version;
         if w.several() {
             // von manchem bleibt der Ordner oder etwas Benutztes übrig: nachsehen statt rechnen
+            match self.data.as_ref().filter(|_| fresh) {
+                Some(d) => self.tidy.unmark(&d.tree, &w.ids),
+                None => self.tidy.clear_marks(),
+            }
             self.reload();
-            self.tidy.clear_marks();
             if self.sel.iter().chain(&self.more).any(|i| w.ids.contains(i)) {
                 self.pick(None);
             }
@@ -2979,7 +3016,8 @@ impl App {
                 enter(ctx, id, text);
             }
         }
-        let esc = ctx.input(|i| i.key_pressed(K::Escape));
+        // ein offenes Menü nimmt Esc für sich
+        let esc = ctx.input(|i| i.key_pressed(K::Escape)) && !egui::Popup::is_any_open(ctx);
         if esc && self.run.is_some() {
             acts.push(Act::Stop);
             return;
@@ -3051,6 +3089,10 @@ impl App {
             if let Some((first, last)) = self.hits.as_ref().and_then(|h| h.ids.first().copied().zip(h.ids.last().copied())) {
                 self.pick(Some(first));
                 self.span(last);
+            }
+            if let Some(h) = self.hits.as_ref().filter(|h| h.count > h.ids.len()) {
+                let s = format!("Ausgewählt sind die ersten {} von {}, mehr zeigt die Liste nicht", num(h.ids.len() as u64), num(h.count as u64));
+                self.say(s, false);
             }
         }
         let Some(s) = self.sel.filter(|&s| t.exists(s)) else { return };
@@ -4332,7 +4374,67 @@ mod tests {
         let path = s.app.data.as_ref().unwrap().path.clone();
         s.app.act(&s.ctx.clone(), Act::Full(path));
         s.settle();
-        assert_eq!((s.app.root, s.app.sel), (s.app.data.as_ref().unwrap().tree.root, None));
+        assert_eq!((s.app.root, s.app.sel, s.app.more.len()), (s.app.data.as_ref().unwrap().tree.root, Some(s.id("ton.mp3")), 0), "die andere ausgewählte gibt es noch");
+    }
+
+    /// Tasten und Menüs treffen nur, was in der Liste zu sehen ist.
+    #[test]
+    fn nach_dem_loeschen_die_naechste_zeile() {
+        let mut s = Stage::set("naechste", |d| std::fs::create_dir(d.join("$fest")).unwrap());
+        s.app.turn(Tab::Files);
+        s.step(vec![]);
+        let [film, ton, text] = ["film.mp4", "ton.mp3", "text.txt"].map(|n| s.id(n));
+        assert_eq!(s.app.hits.as_ref().unwrap().ids, [film, ton, text]);
+        s.app.pick(Some(ton));
+        s.app.forget(ton);
+        assert_eq!(s.app.sel, Some(text), "nicht der Ordner darüber, der steht hier nicht");
+        s.step(vec![]);
+        s.app.forget(text);
+        assert_eq!(s.app.sel, Some(film));
+        s.step(vec![]);
+        s.app.forget(film);
+        assert_eq!(s.app.sel, None);
+
+        // Geschütztes fällt gleich aus der Frage heraus, nicht erst stillschweigend beim Löschen
+        if cfg!(windows) {
+            let (fest, gross, klein, ctx) = (s.id("$fest"), s.id("gross"), s.id("klein"), s.ctx.clone());
+            s.app.act(&ctx, Act::Ask(Ask { ids: vec![fest, gross, klein], forever: false, tidy: false }));
+            assert_eq!(s.app.ask.as_ref().unwrap().ids, [gross, klein]);
+            s.step(vec![]);
+            assert!(texts(&s.step(vec![])).contains("$fest ist geschützt und bleibt."));
+            s.app.ask = None;
+            s.app.act(&ctx, Act::Ask(Ask { ids: vec![fest], forever: false, tidy: false }));
+            assert!(s.app.ask.is_none() && s.app.note.as_ref().unwrap().0.starts_with("Geschützt"));
+        }
+    }
+
+    /// Ein offenes Menü gehört zu seiner Zeile. Rückt etwas anderes dorthin, geht es zu, und Esc gilt ihm allein.
+    #[test]
+    fn menue_und_neuer_stand() {
+        let mut s = Stage::new("menue");
+        s.app.ctx.set(s.ctx.clone()).unwrap();
+        let menu = |s: &mut Stage| {
+            s.time += 2.0;
+            let pos = s.on_map("ton.mp3");
+            s.step(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                s.step(vec![Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+            }
+            s.step(vec![]);
+            assert!(egui::Popup::is_any_open(&s.ctx));
+        };
+        menu(&mut s);
+        s.app.query = "ton".into();
+        s.key(K::Escape);
+        assert!(!egui::Popup::is_any_open(&s.ctx) && s.app.query == "ton");
+        s.key(K::Escape);
+        assert!(s.app.query.is_empty());
+        s.settle();
+        menu(&mut s);
+        let film = s.id("film.mp4");
+        s.app.forget(film);
+        s.step(vec![]);
+        assert!(!egui::Popup::is_any_open(&s.ctx));
     }
 
     /// Nach dem Rescan darf eine freie Nummer nicht an der Auswahl hängen bleiben.
