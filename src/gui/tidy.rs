@@ -2,7 +2,7 @@
 //! wenn ihn jemand öffnet, und beim Schließen ist alles weg.
 use super::*;
 use parts::{tick, Tick};
-use wiz::clean::{self, Group, How};
+use wiz::clean::{Group, How};
 use wiz::twins::{self, Found, Search};
 
 const TALL: f32 = 38.0;
@@ -18,7 +18,8 @@ enum Fold {
 #[derive(Clone, Copy)]
 enum Line {
     Group(usize),
-    Item(u32),
+    /// (Gruppe, Knoten)
+    Item(usize, u32),
     Twins,
     Set(usize),
     Copy(u32),
@@ -123,7 +124,7 @@ impl Tidy {
         for (i, g) in self.groups.iter().flatten().enumerate() {
             out.push(Line::Group(i));
             if self.open.contains(&Fold::Group(g.name)) {
-                out.extend(g.ids.iter().map(|&id| Line::Item(id)));
+                out.extend(g.ids.iter().map(|&id| Line::Item(i, id)));
             }
         }
         out.push(Line::Twins);
@@ -142,7 +143,7 @@ impl Tidy {
     fn mark(&mut self, l: Line, on: bool) {
         let ids: Vec<u32> = match l {
             Line::Group(g) => self.groups.as_ref().map_or(vec![], |all| all[g].ids.clone()),
-            Line::Item(id) | Line::Copy(id) => vec![id],
+            Line::Item(_, id) | Line::Copy(id) => vec![id],
             // nicht alle auf einmal: Kopien in Projekten und Spielen sind oft Absicht
             Line::Twins => vec![],
             Line::Set(s) => self.sets()[s].files[on as usize..].iter().map(|f| f.0).collect(),
@@ -219,6 +220,11 @@ struct View {
 }
 
 impl App {
+    /// Alter Ort und Löschdatum von etwas im Papierkorb, gemerkt bis zum nächsten Scan.
+    pub fn origin(&self, t: &Tree, id: u32) -> Option<(String, u32)> {
+        self.origins.borrow_mut().entry(id).or_insert_with(|| clean::origin(t, id)).clone()
+    }
+
     fn view(&self, t: &Tree, l: Line) -> View {
         let y = &self.tidy;
         let key = egui::Id::unique("zeile");
@@ -230,23 +236,33 @@ impl App {
                 let tick = (g.how != How::Windows).then(|| y.state(g.ids.iter().copied(), 0));
                 View { key: key.with(g.name), level: 0.0, name: g.name.into(), below: g.hint.into(), size: Some(g.sum), side: entries(g.ids.len()), tick, fold: Some(Fold::Group(g.name)), id: None }
             }
-            Line::Item(id) => {
-                let tick = (!y.groups.iter().flatten().any(|g| g.how == How::Windows && g.ids.contains(&id))).then(|| y.state([id].into_iter(), 0));
-                View { key: key.with(id), level: 1.0, name: t.name(id).into(), below: t.label(t.nodes[id as usize].parent), size: Some(t.alloc(id)), side: date(id), tick, fold: None, id: Some(id) }
+            Line::Item(g, id) => {
+                let g = &y.groups.as_ref().unwrap()[g];
+                let tick = (g.how != How::Windows).then(|| y.state([id].into_iter(), 0));
+                let up = t.nodes[id as usize].parent;
+                let (mut name, mut below, mut side) = (t.name(id).to_owned(), t.label(up), date(id));
+                if g.name.ends_with("in Projekten") {
+                    // sonst hießen alle Zeilen „target“
+                    name = format!("{}{}{name}", t.name(up), std::path::MAIN_SEPARATOR);
+                } else if let Some((path, when)) = self.origin(t, id) {
+                    let (folder, file) = path.rsplit_once('\\').unwrap_or(("", &path));
+                    (name, below, side) = (file.into(), folder.into(), sys::fmt_time(when).get(..10).unwrap_or("").into());
+                }
+                View { key: key.with(id), level: 1.0, name, below, size: Some(t.alloc(id)), side, tick, fold: None, id: Some(id) }
             }
             Line::Twins => {
                 let sets = y.sets();
                 let (size, side) = if sets.is_empty() { (None, String::new()) } else { (Some(sets.iter().map(|s| s.spare()).sum()), entries(sets.len())) };
                 let below = match (&y.job, &y.found) {
-                    (Some((p, _)), _) => match p.total.load(Relaxed) {
-                        0 => "Dateien mit gleicher Größe werden angesehen".into(),
-                        all => format!("{} von {} verglichen", bytes(p.done.load(Relaxed)), bytes(all)),
+                    (Some((p, _)), _) => match (p.step.load(Relaxed), p.done.load(Relaxed), p.total.load(Relaxed)) {
+                        (0, done, all) => format!("{} von {} gleich großen Dateien angesehen", num(done), num(all)),
+                        (_, done, all) => format!("{} von {} verglichen", bytes(done), bytes(all)),
                     },
                     (_, Some(f)) => {
-                        let skipped = if f.skipped > 0 { format!(". {} ließen sich nicht lesen", num(f.skipped)) } else { String::new() };
-                        if sets.is_empty() { format!("Keine gefunden{skipped}") } else { format!("Byte für Byte gleich. In Projekten und Spielen sind Kopien oft Absicht{skipped}") }
+                        let skipped = if f.skipped > 0 { format!(". {} nicht lesbar", num(f.skipped)) } else { String::new() };
+                        if sets.is_empty() { format!("Keine gefunden{skipped}") } else { format!("Genau gleicher Inhalt. In Projekten sind Kopien oft Absicht{skipped}") }
                     }
-                    _ => "Vergleicht den Inhalt aller Dateien ab 1 MB. Programme und Spiele bleiben außen vor".into(),
+                    _ => "Vergleicht alle Dateien ab 1 MB, ohne Programme und Spiele".into(),
                 };
                 View { key: key.with(TWINS), level: 0.0, name: TWINS.into(), below, size, side, tick: None, fold: (!sets.is_empty()).then_some(Fold::Group(TWINS)), id: None }
             }
@@ -390,8 +406,9 @@ impl App {
         let cut = fit(ui, &v.below, font(11.0), mute, room).elided;
         left(ui, x, y2, &v.below, font(11.0), mute, room);
         if let (Line::Twins, Some((p, _))) = (l, &self.tidy.job) {
-            let all = p.total.load(Relaxed);
-            let share = (all > 0).then(|| p.done.load(Relaxed) as f32 / all as f32);
+            // zwei Schritte auf einem Balken, damit er nicht zurückspringt
+            let part = p.done.load(Relaxed) as f32 / p.total.load(Relaxed).max(1) as f32;
+            let share = Some(if p.step.load(Relaxed) == 0 { part * 0.4 } else { 0.4 + part * 0.6 });
             progress(ui, &th, Rect::from_min_max(pos2(x + 130.0, r.min.y + 4.0), pos2(end, y1 + 7.0)), share);
         }
         focus_ring(ui, &th, &resp);

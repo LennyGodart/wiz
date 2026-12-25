@@ -26,7 +26,7 @@ fn tidy(path: &str, most: usize) -> Result<(), String> {
     for g in &groups {
         println!("{:>10}  {}\n            {}", human(g.sum), g.name, g.hint);
         for &i in g.ids.iter().take(most) {
-            println!("{:>22}  {}", human(t.alloc(i)), t.label(i));
+            println!("{:>22}  {}", human(t.alloc(i)), wiz::clean::origin(&t, i).map_or_else(|| t.label(i), |o| o.0));
         }
         if g.ids.len() > most {
             println!("{:>22}  … {} weitere", "", g.ids.len() - most);

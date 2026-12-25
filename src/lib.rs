@@ -41,7 +41,7 @@ pub struct Trail;
 
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,8 @@ pub struct Progress {
     pub done: AtomicU64,
     /// erwartete Einträge, 0 = unbekannt
     pub total: AtomicU64,
+    /// der wievielte Schritt gerade gezählt wird, wenn eine Arbeit mehrere hat
+    pub step: AtomicU32,
     /// abbrechen, das Ergebnis will niemand mehr
     pub stop: AtomicBool,
 }

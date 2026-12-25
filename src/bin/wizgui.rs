@@ -19,13 +19,14 @@ use map::{Focus, Map};
 use parts::{bevel, chip, dialog, entry, field, fit, focus_ring, gap, left, meter, progress, right, rule, sunk, tabs, title_bar, whole, Button, BUTTON};
 use rayon::prelude::*;
 use signs::Sign;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use theme::{bytes, font, kind_of, num, percent, secs, strong, Theme, FINAL, KINDS, OTHER};
 use wiz::remove::{self, Job, Trouble};
+use wiz::clean;
 use wiz::search::Pattern;
 use wiz::sys::{self, DriveInfo};
 use wiz::twins::still;
@@ -339,6 +340,7 @@ struct App {
     hover: Option<u32>,
     ask: Option<Ask>,
     tidy: tidy::Tidy,
+    origins: std::cell::RefCell<HashMap<u32, Option<(String, u32)>>>,
     bin: Option<Deleting>,
     stuck: Option<Stuck>,
     /// Ordner des Plugins, das in Shellport noch fehlt
@@ -460,6 +462,7 @@ impl App {
             hover: None,
             ask: None,
             tidy: Default::default(),
+            origins: Default::default(),
             bin: None,
             stuck: None,
             plugin: None,
@@ -544,6 +547,7 @@ impl App {
         self.hits = None;
         self.exts = None;
         self.hover = None;
+        self.origins.borrow_mut().clear();
         if let Some(d) = &self.data {
             self.tidy.refresh(&d.tree);
         }
@@ -637,7 +641,11 @@ impl App {
                 ctx.copy_text(path(self, id));
                 self.say("Pfad kopiert", false);
             }
-            Act::Ask(a) => self.ask = Some(a),
+            Act::Ask(mut a) => {
+                // was schon im Papierkorb liegt, kann nur noch ganz weg
+                a.forever |= self.data.as_ref().is_some_and(|d| a.ids.iter().any(|&i| d.tree.exists(i) && clean::note(&d.tree, i).is_some()));
+                self.ask = Some(a);
+            }
             Act::Delete(Ask { mut ids, forever, tidy }) => {
                 let Some(d) = self.data.clone() else { return };
                 let t = &d.tree;
@@ -648,10 +656,13 @@ impl App {
                     inside: tidy && self.tidy.inside(i),
                     twin: self.tidy.other(i, &ids).filter(|_| tidy).map(|(size, mine, keep, theirs)| (size, mine, t.label(keep), theirs)),
                 };
+                let mut list: Vec<Target> = ids.iter().map(target).collect();
+                // zu einem Stück aus dem Papierkorb gehört die Notiz daneben
+                list.extend(ids.iter().filter_map(|&i| clean::note(t, i)).map(|path| Target { path, inside: false, twin: None }));
                 let w = Wish {
                     version: self.version,
-                    list: ids.iter().map(target).collect(),
-                    name: if ids.len() == 1 { t.name(first).to_owned() } else { format!("{} Einträge", num(ids.len() as u64)) },
+                    list,
+                    name: if ids.len() == 1 { self.origin(t, first).map_or_else(|| t.name(first).to_owned(), |o| o.0) } else { format!("{} Einträge", num(ids.len() as u64)) },
                     dir: ids.len() > 1 || t.is_dir(first),
                     files: ids.iter().map(|&i| t.dir(i).map_or(1, |x| x.files as u64)).sum(),
                     size: ids.iter().map(|&i| t.alloc(i)).sum(),
@@ -1493,7 +1504,7 @@ impl App {
         let mut end = r.max.x;
         if let Some(b) = &self.bin {
             let (w, done) = (&b.wish, b.job.done.load(Relaxed));
-            let is = if w.list.len() > 1 { "werden" } else { "wird" };
+            let is = if w.ids.len() > 1 { "werden" } else { "wird" };
             let s = match (w.forever, w.dir) {
                 (false, _) => format!("{} {is} in den Papierkorb gelegt", w.name),
                 (true, false) => format!("{} {is} gelöscht", w.name),
@@ -1553,7 +1564,8 @@ impl App {
             end = x0.round() - 2.0;
         }
         let (x, y, w) = cell(ui, r.min.x, end);
-        left(ui, x, y, &t.label(id), font(13.0), th.text, w);
+        let label = self.origin(t, id).map_or_else(|| t.label(id), |o| format!("Im Papierkorb: {}", o.0));
+        left(ui, x, y, &label, font(13.0), th.text, w);
     }
 
     /// Solange es noch nichts zu sehen gibt: die Uhr läuft.
@@ -1633,7 +1645,7 @@ impl App {
         let th = self.th;
         let ids: Vec<u32> = ask.ids.iter().copied().filter(|&i| t.exists(i)).collect();
         // Geleerte Zwischenspeicher im Papierkorb brächten keinen Platz
-        let bin = !ids.iter().any(|&i| ask.tidy && self.tidy.inside(i));
+        let bin = !ids.iter().any(|&i| ask.tidy && self.tidy.inside(i) || clean::note(t, i).is_some());
         let twins = ask.tidy && ids.iter().any(|&i| self.tidy.other(i, &ids).is_some());
         let title = if ids.len() == 1 { "1 Eintrag löschen".to_owned() } else { format!("{} Einträge löschen", num(ids.len() as u64)) };
         let body = |ui: &mut Ui| {
@@ -1642,7 +1654,7 @@ impl App {
             for &i in ids.iter().take(if ids.len() > LINES { LINES - 1 } else { LINES }) {
                 let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
                 let size = right(ui, r.max.x, r.center().y, &bytes(t.alloc(i)), font(13.0), th.soft);
-                left(ui, r.min.x, r.center().y, &t.label(i), font(13.0), th.text, w - size - 12.0);
+                left(ui, r.min.x, r.center().y, &self.origin(t, i).map_or_else(|| t.label(i), |o| o.0), font(13.0), th.text, w - size - 12.0);
             }
             if ids.len() > LINES {
                 ui.label(egui::RichText::new(format!("und {} weitere", num((ids.len() - LINES + 1) as u64))).color(th.soft));
@@ -1901,7 +1913,7 @@ impl App {
                         ui.label(format!("{} Ordner gehören anderen Benutzern und fehlen hier. Alles misst im Terminal: sudo wiz {}", num(locked), d.as_ref().map_or("/", |d| &d.path)));
                         return;
                     }
-                    ui.label("Ohne Adminrechte liest wiz Ordner für Ordner. Das dauert deutlich länger und überspringt gesperrte Ordner");
+                    ui.label("Ohne Adminrechte dauert der erste Scan länger, und gesperrte Ordner fehlen");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if (Button { text: "Als Admin neu starten", ..Default::default() }).show(ui, &th).clicked() {
                             acts.push(Act::Admin);

@@ -7,6 +7,7 @@ use std::fs::File;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 
 /// Kleinere Dateien bringen kaum Platz.
 pub const LEAST: u64 = 1 << 20;
@@ -75,18 +76,26 @@ impl Search {
             groups.clear();
         }
         groups.reverse(); // Großes zuerst
-        Search { groups, threads: if sys::spins(&t.root_path) { 1 } else { 4 } }
+        Search { groups, threads: if sys::spins(&t.root_path) { 1 } else { 8 } }
     }
 
-    /// Dauert, je nachdem wie viel zu lesen ist. `prog` zählt Bytes.
+    /// Dauert, je nachdem wie viel zu lesen ist. `prog` zählt im Schritt 0 Dateien, im Schritt 1 Bytes.
     pub fn run(self, prog: &Progress) -> Result<Found, String> {
         // eigene Threads: Die gemeinsamen braucht die Oberfläche zum Suchen und Zeichnen
         let pool = rayon::ThreadPoolBuilder::new().num_threads(self.threads).build().map_err(|e| e.to_string())?;
         let skipped = AtomicU64::new(0);
+        let start = Instant::now();
+        let begin = |step: u32, total: u64| {
+            prog.done.store(0, Relaxed);
+            prog.total.store(total.max(1), Relaxed);
+            prog.step.store(step, Relaxed);
+        };
+        begin(0, self.groups.iter().map(|g| g.1.len() as u64).sum());
         let mut sets: Vec<Set> = pool.install(|| {
-            let alike: Vec<(u64, Vec<One>)> = self.groups.into_par_iter().flat_map_iter(|(size, g)| alike(size, g, &skipped, prog).into_iter().map(move |c| (size, c))).collect();
-            prog.total.store(alike.iter().map(|(size, g)| size * g.len() as u64).sum::<u64>().max(1), Relaxed);
-            alike.into_par_iter().flat_map_iter(|(size, g)| equal(size, g, &skipped, prog).into_iter().map(move |files| Set { size, files })).collect()
+            let alike: Vec<(u64, Vec<One>)> = self.groups.into_par_iter().with_max_len(1).flat_map_iter(|(size, g)| alike(size, g, &skipped, prog).into_iter().map(move |c| (size, c))).collect();
+            crate::prof("Doppelte: Anfang und Ende verglichen", start.elapsed());
+            begin(1, alike.iter().map(|(size, g)| size * g.len() as u64).sum());
+            alike.into_par_iter().with_max_len(1).flat_map_iter(|(size, g)| equal(size, g, &skipped, prog).into_iter().map(move |files| Set { size, files })).collect()
         });
         prog.go_on().map_err(|_| "Suche gestoppt")?;
         sets.sort_by_key(|s| (std::cmp::Reverse(s.spare()), s.files[0].0));
@@ -94,14 +103,40 @@ impl Search {
     }
 }
 
-/// Zum Lesen öffnen, ohne dass etwas aus der Cloud geladen wird. Hat sie sich seit dem Scan geändert, zählt sie nicht mit.
-fn open(f: &One, size: u64) -> Option<File> {
+/// Speicher zum Lesen. Unter Windows an ganzen Blöcken ausgerichtet, das verlangt `raw`.
+#[cfg(windows)]
+use crate::disk::Buf;
+#[cfg(not(windows))]
+struct Buf(Vec<u8>);
+#[cfg(not(windows))]
+impl Buf {
+    fn new(n: usize) -> Self {
+        Buf(vec![0; n])
+    }
+}
+#[cfg(not(windows))]
+impl std::ops::Deref for Buf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+#[cfg(not(windows))]
+impl std::ops::DerefMut for Buf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+/// Zum Lesen öffnen, ohne dass etwas aus der Cloud geladen wird. Hat sie sich seit dem Scan geändert, zählt
+/// sie nicht mit. `raw` liest unter Windows am Zwischenspeicher vorbei: schneller, und er bleibt, wie er ist.
+fn open(f: &One, size: u64, raw: bool) -> Option<File> {
     let mut o = File::options();
     o.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        o.share_mode(7).custom_flags(0x0800_0000 | 0x0010_0000); // SEQUENTIAL_SCAN, OPEN_NO_RECALL
+        o.share_mode(7).custom_flags(0x0010_0000 | if raw { 0x2000_0000 } else { 0 }); // OPEN_NO_RECALL, NO_BUFFERING
     }
     let file = o.open(&f.path).ok()?;
     let m = file.metadata().ok()?;
@@ -124,7 +159,7 @@ fn alike(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Ve
         if prog.go_on().is_err() {
             return vec![];
         }
-        let hash = open(&f, size).and_then(|mut file| {
+        let hash = open(&f, size, false).and_then(|mut file| {
             let (mut b, mut h) = ([0u8; ENDS], DefaultHasher::new());
             file.read_exact(&mut b).ok()?;
             h.write(&b);
@@ -137,6 +172,7 @@ fn alike(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Ve
             Some(h) => by.entry(h).or_default().push(f),
             None => _ = skipped.fetch_add(1, Relaxed),
         }
+        prog.done.fetch_add(1, Relaxed);
     }
     let mut out = Vec::new();
     for mut c in by.into_values().filter(|c| c.len() > 1) {
@@ -150,20 +186,33 @@ fn alike(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Ve
     out
 }
 
+/// Das nächste Stück mit `n` Bytes. Verlangt wird immer ein voller Puffer, am Ende der Datei kommt weniger.
+fn fill(file: &mut File, buf: &mut [u8], n: usize) -> bool {
+    let mut got = 0;
+    while got < n {
+        match file.read(&mut buf[got..]) {
+            Ok(more) if more > 0 => got += more,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Alle nebeneinander lesen und trennen, sobald sich ein Stück unterscheidet.
 fn equal(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Vec<(u32, u32)>> {
     struct Open {
         one: One,
         file: File,
-        buf: Vec<u8>,
+        buf: Buf,
     }
     let all = size * g.len() as u64;
-    let part = ((4 << 20) / g.len()).clamp(16 << 10, 1 << 20);
+    let part = ((4 << 20) / g.len()).clamp(16 << 10, 1 << 20) & !4095;
     let bad = || skipped.fetch_add(1, Relaxed);
     let first: Vec<Open> = g
         .into_iter()
-        .filter_map(|one| match open(&one, size) {
-            Some(file) => Some(Open { one, file, buf: vec![0; part] }),
+        .filter_map(|one| match open(&one, size, true) {
+            Some(file) => Some(Open { one, file, buf: Buf::new(part) }),
             None => {
                 bad();
                 None
@@ -177,7 +226,7 @@ fn equal(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Ve
         for c in classes {
             let from = next.len();
             for mut f in c {
-                if f.file.read_exact(&mut f.buf[..n]).is_err() {
+                if !fill(&mut f.file, &mut f.buf, n) {
                     bad();
                     continue;
                 }

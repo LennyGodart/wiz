@@ -217,7 +217,8 @@ impl Server {
             }
             let _ = writeln!(out, "{}, {} in {} Einträgen\n  {}", g.name, human(ids.iter().map(|&i| t.alloc(i)).sum()), ids.len(), g.hint);
             for &i in ids.iter().take(most) {
-                let _ = writeln!(out, "{:>12}  {}", human(t.alloc(i)), t.label(i));
+                let was = clean::origin(t, i).map_or(String::new(), |o| format!("  (vorher {})", o.0));
+                let _ = writeln!(out, "{:>12}  {}{was}", human(t.alloc(i)), t.label(i));
             }
             if ids.len() > most {
                 let _ = writeln!(out, "              … {} weitere", ids.len() - most);
@@ -234,9 +235,6 @@ impl Server {
             return Err("only for this computer, not for servers".into());
         }
         let search = Search::new(t, id, now);
-        for n in [&prog.done, &prog.total] {
-            n.store(0, Relaxed);
-        }
         let found = search.run(prog)?;
         let most = number(args, "limit", 20, 500) as usize;
         let mut out = format!("{} Dateien gibt es mehrfach, {} zu viel\n\n", found.sets.len(), human(found.sets.iter().map(|s| s.spare()).sum()));

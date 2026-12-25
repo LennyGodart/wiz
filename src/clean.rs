@@ -42,14 +42,14 @@ struct Places {
     at: &'static [&'static str],
 }
 
-const CACHE: (&str, &str) = ("Zwischenspeicher von Programmen", "Browser und Programme legen ihn von selbst neu an. Vorher schließen, sonst ist er in Benutzung");
+const CACHE: (&str, &str) = ("Zwischenspeicher von Programmen", "Browser und Programme legen ihn neu an. Vorher schließen, sonst in Benutzung");
 const PACKAGES: (&str, &str) = ("Paketspeicher für Entwickler", "npm, pip, Cargo und andere laden beim nächsten Bau wieder aus dem Internet");
 const DUMPS: (&str, &str) = ("Absturzberichte", "Hilft nur, solange jemand den Absturz untersucht");
-const BIN: (&str, &str) = ("Papierkorb", "Gelöschtes, das noch Platz belegt. Geleert ist es endgültig weg");
+const BIN: (&str, &str) = ("Papierkorb", "Gelöschtes, das noch Platz belegt. Von hier ist es endgültig weg");
 
 #[cfg(windows)]
 const PLACES: &[Places] = &[
-    Places { name: BIN.0, hint: BIN.1, how: How::Empty, age: 0, ext: &[], at: &["$Recycle.Bin/*"] },
+    Places { name: BIN.0, hint: BIN.1, how: How::Delete, age: 0, ext: &[], at: &["$Recycle.Bin/*/*"] },
     Places {
         name: "Temporäre Dateien",
         hint: "Reste von Programmen, seit mindestens einer Woche nicht verändert",
@@ -118,7 +118,7 @@ const PLACES: &[Places] = &[
     },
     Places {
         name: "Alte Installationsdateien",
-        hint: "Programme und Installer im Ordner Downloads, älter als einen Monat. Vorher durchsehen, sie kommen nicht von selbst zurück",
+        hint: "In den Downloads, älter als einen Monat. Sie kommen nicht von selbst zurück",
         how: How::Delete,
         age: 30,
         ext: &["exe", "msi", "msix", "msixbundle", "appx"],
@@ -126,7 +126,7 @@ const PLACES: &[Places] = &[
     },
     Places {
         name: "Reste von Windows-Updates",
-        hint: "Die vorige Windows-Version und alte Updates entfernt nur die Speicherbereinigung von Windows",
+        hint: "Entfernt nur die Speicherbereinigung von Windows",
         how: How::Windows,
         age: 0,
         ext: &[],
@@ -221,7 +221,7 @@ fn project(t: &Tree, i: u32) -> Option<usize> {
 
 const PROJECTS: [(&str, &str); 3] = [
     ("Bibliotheken in Projekten", "Ordner node_modules. Im Projekt holt npm install sie zurück"),
-    ("Bauergebnisse in Projekten", "Entstehen beim nächsten Bau neu, der dauert dann länger. Fertige Programme daraus vorher sichern"),
+    ("Bauergebnisse in Projekten", "Entstehen beim nächsten Bauen neu. Fertige Programme vorher sichern"),
     ("Zwischenspeicher von Steam", "Steam lädt ihn von selbst wieder herunter"),
 ];
 
@@ -234,8 +234,9 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
     let mut taken: HashSet<u32> = HashSet::new();
     for p in PLACES {
         let old = |i: &u32| p.age == 0 || t.mtime(*i) > 0 && t.mtime(*i) < now.saturating_sub(p.age * DAY);
-        // im Papierkorb hat jeder Benutzer seinen eigenen Ordner
-        let mine = |i: &u32| !(cfg!(windows) && p.name == BIN.0) || t.name(*i) == sys::sid();
+        // im Papierkorb hat jeder Benutzer seinen eigenen Ordner, und `$I…` sind nur die Notizen zu `$R…`
+        let bin = cfg!(windows) && p.name == BIN.0;
+        let mine = |i: &u32| !bin || t.name(t.nodes[*i as usize].parent) == sys::sid() && t.name(*i).starts_with("$R");
         let kind = |i: &u32| p.ext.is_empty() || !t.is_dir(*i) && p.ext.iter().any(|e| t.exts.get(t.nodes[*i as usize].ext as usize).is_some_and(|x| x.name == *e));
         let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(i) && kind(i) && mine(i) && taken.insert(*i)).collect();
         groups.push(Group { name: p.name, hint: p.hint, how: p.how, ids, sum: 0 });
@@ -260,14 +261,55 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
                     return false;
                 }
             }
-            t.alloc(i) >= LEAST
+            t.alloc(i) >= LEAST || g.name == BIN.0
         });
         g.ids.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
         g.sum = g.ids.iter().map(|&i| t.alloc(i)).sum();
     }
-    groups.retain(|g| !g.ids.is_empty());
+    groups.retain(|g| g.sum >= LEAST);
     groups.sort_by_key(|g| std::cmp::Reverse(g.sum));
     groups
+}
+
+/// Die kleine Datei, in der Windows zu einem Stück im Papierkorb den alten Ort vermerkt.
+pub fn note(t: &Tree, i: u32) -> Option<String> {
+    let user = t.nodes[i as usize].parent;
+    let inside = cfg!(windows) && i != t.root && user != t.root && t.name(t.nodes[user as usize].parent) == "$Recycle.Bin";
+    let name = t.name(i).strip_prefix("$R").filter(|_| inside)?;
+    Some(format!("{}\\$I{name}", t.label(user)))
+}
+
+/// Wo etwas aus dem Papierkorb vorher lag und wann es gelöscht wurde. Gilt auch für alles, was in
+/// einem gelöschten Ordner steckt.
+pub fn origin(t: &Tree, i: u32) -> Option<(String, u32)> {
+    let (mut top, mut below) = (i, Vec::new());
+    let note = loop {
+        if top == t.root {
+            return None;
+        }
+        if let Some(n) = note(t, top) {
+            break n;
+        }
+        below.push(t.name(top));
+        top = t.nodes[top as usize].parent;
+    };
+    let (mut path, when) = parse(&std::fs::read(note).ok()?)?;
+    for name in below.iter().rev() {
+        path = path + "\\" + name;
+    }
+    Some((path, when))
+}
+
+/// Fassung 1 hat ein festes Feld für den Pfad, Fassung 2 (seit Windows 10) davor die Länge.
+fn parse(b: &[u8]) -> Option<(String, u32)> {
+    let long = |at: usize| Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?));
+    let from = match long(0)? {
+        1 => 24,
+        2 => 28,
+        _ => return None,
+    };
+    let path: Vec<u16> = b.get(from..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+    (!path.is_empty()).then_some((String::from_utf16_lossy(&path), (long(16)? / 10_000_000).saturating_sub(11_644_473_600) as u32))
 }
 
 #[cfg(test)]
@@ -300,6 +342,18 @@ mod tests {
         fs::remove_dir_all(&top).unwrap();
         let got: Vec<(&str, Vec<String>)> = find(&t, u32::MAX).iter().map(|g| (g.name, g.ids.iter().map(|&i| t.label(i)[t.label(t.root).len() + 1..].replace('\\', "/")).collect())).collect();
         assert_eq!(got, [("Bauergebnisse in Projekten", vec!["rust/target".into(), "web/.next".into()]), ("Bibliotheken in Projekten", vec!["web/node_modules".into()])]);
+    }
+
+    #[test]
+    fn notiz_im_papierkorb() {
+        let path: Vec<u8> = "C:\\Fotos\\Käse.jpg\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let head = |v: u64| [v, 5000, 133_485_408_000_000_000].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let want = Some(("C:\\Fotos\\Käse.jpg".to_owned(), 1_704_067_200));
+        assert_eq!(parse(&[head(1), path.clone(), vec![0; 100]].concat()), want);
+        assert_eq!(parse(&[head(2), vec![18, 0, 0, 0], path].concat()), want);
+        for bad in [vec![], vec![2; 7], head(2), head(3), [head(2), vec![0; 9]].concat()] {
+            assert_eq!(parse(&bad), None);
+        }
     }
 
     #[cfg(windows)]
