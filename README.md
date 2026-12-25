@@ -106,6 +106,7 @@ wiz reads the file list past the Windows cache, so it does not stay there either
 | Del | move the selection to the recycle bin, asks first |
 | Shift+Del | delete the selection for good, asks first |
 | Ctrl+X | cut. Pasted in Explorer, Windows moves the files there |
+| F1 | all keys and search examples inside the app |
 | Esc | stop a running scan, otherwise clear search or filter |
 
 If a file is still open on Windows, wiz names the program and offers to close it. When deleting for good, only a link itself is removed, its target stays untouched, and wiz does not go into mounted drives. The base folders of the system and your own user folder cannot be deleted as a whole.

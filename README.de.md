@@ -104,6 +104,7 @@ wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt 
 | Entf | Auswahl in den Papierkorb, mit Rückfrage |
 | Umschalt+Entf | Auswahl endgültig löschen, mit Rückfrage |
 | Strg+X | ausschneiden. Im Explorer eingefügt, verschiebt Windows die Dateien |
+| F1 | alle Tasten und Beispiele für die Suche im Programm |
 | Esc | laufenden Scan stoppen, sonst Suche oder Filter aufheben |
 
 Ist eine Datei unter Windows noch geöffnet, nennt wiz das Programm und bietet an, es zu beenden. Beim endgültigen Löschen werden Verknüpfungen nur selbst entfernt, ihr Ziel bleibt unberührt, und in eingehängte Laufwerke geht wiz nicht hinein. Die Grundordner des Systems und das eigene Benutzerverzeichnis lassen sich nicht als Ganzes löschen.

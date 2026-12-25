@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"] // kein Konsolenfenster hinter der Oberfläche
 //! Das Fenster. Der Scan startet, bevor es überhaupt gezeichnet wird.
 
+#[path = "../gui/help.rs"]
+mod help;
 #[path = "../gui/map.rs"]
 mod map;
 #[path = "../gui/parts.rs"]
@@ -433,6 +435,8 @@ struct App {
     /// Ordner, die die Karte davor und danach gezeigt hat
     trip: [Vec<u32>; 2],
     map: Option<Map>,
+    /// die Hilfe ist offen
+    help: bool,
     anim: Option<Anim>,
     /// Beim Zoomen sind zwei Bilder der Karte zu sehen, danach wartet eins hier auf das nächste Mal
     spare: Option<map::Sheet>,
@@ -636,6 +640,7 @@ impl App {
             root: 0,
             trip: Default::default(),
             map: None,
+            help: false,
             anim: None,
             spare: None,
             wheel: 0.0,
@@ -1288,10 +1293,10 @@ impl App {
             let now = self.run.as_ref().map(|r| r.path.clone()).or(d.map(|d| d.path.clone())).unwrap_or_default();
             // bei vielen Laufwerken im kleinen Fenster nur die Buchstaben
             let names: Vec<f32> = self.drives.iter().map(|x| fit(ui, &x.name, strong(13.0), th.text, 90.0).size().x.ceil().max(16.0)).collect();
-            let slim = names.iter().map(|w| w + 48.0).sum::<f32>() + 644.0 > ui.available_width();
+            let slim = names.iter().map(|w| w + 48.0).sum::<f32>() + 674.0 > ui.available_width();
             // reicht auch das nicht, gibt der Knopf zum Scannen seine Beschriftung her
-            let tight = names.iter().map(|w| w + 18.0).sum::<f32>() + 644.0 > ui.available_width();
-            let (label, wide, rest) = if tight { ("", 0.0, 460.0) } else { (if busy { "Stoppen" } else { "Neu scannen" }, 122.0, 554.0) };
+            let tight = names.iter().map(|w| w + 18.0).sum::<f32>() + 674.0 > ui.available_width();
+            let (label, wide, rest) = if tight { ("", 0.0, 490.0) } else { (if busy { "Stoppen" } else { "Neu scannen" }, 122.0, 584.0) };
             for (x, &text) in self.drives.iter().zip(&names) {
                 let (r, resp) = ui.allocate_exact_size(vec2(text + if slim { 16.0 } else { 46.0 }, BUTTON), Sense::click());
                 let here = now.eq_ignore_ascii_case(&x.root);
@@ -1372,6 +1377,7 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.help |= Button { text: "?", hint: "Hilfe: Tasten, Maus und Suche (F1)", min: 28.0, ..Default::default() }.show(ui, &th).clicked();
                 if (Button { icon: if th.dark { Sign::Sun } else { Sign::Moon }, hint: if th.dark { "Helle Farben" } else { "Dunkle Farben" }, ..Default::default() }).show(ui, &th).clicked() {
                     acts.push(Act::Dark(!th.dark));
                 }
@@ -2452,7 +2458,11 @@ impl App {
             let p = if p.is_dir() { p } else { p.parent().map(Into::into).unwrap_or(p) };
             acts.push(Act::Scan(p.display().to_string()));
         }
-        if self.ask.is_some() || self.stuck.is_some() || self.plugin.is_some() {
+        if self.ask.is_some() || self.stuck.is_some() || self.plugin.is_some() || self.updates.showing() {
+            return;
+        }
+        self.help ^= ctx.input(|i| i.key_pressed(K::F1));
+        if self.help {
             return;
         }
         let find = egui::Id::unique("suche");
@@ -2650,8 +2660,11 @@ impl App {
             egui::CentralPanel::default().frame(frame(0, 0, 0, 0)).show(ui, |ui| self.waiting(ui, &mut acts));
         }
         self.set_up(&ctx, &mut acts);
-        let free = self.run.is_none() && self.ask.is_none() && self.stuck.is_none() && self.plugin.is_none() && self.bin.is_none();
+        let free = self.run.is_none() && self.ask.is_none() && self.stuck.is_none() && self.plugin.is_none() && self.bin.is_none() && !self.help;
         self.updates.show(&ctx, &th, free);
+        if self.help && help::show(&ctx, &th) {
+            self.help = false;
+        }
         drop(d); // damit Löschen und Umrechnen den Baum ändern dürfen
         for a in acts {
             self.act(&ctx, a);
@@ -3115,6 +3128,36 @@ mod tests {
         assert!(about("overlay2").unwrap().starts_with("Images und Container"));
         assert!(about("schicht").unwrap().starts_with("overlay2: Images"));
         assert_eq!((about("docker"), about("film.mp4")), (None, None));
+    }
+
+    #[test]
+    fn hilfe() {
+        let mut s = Stage::new("hilfe");
+        s.app.query = "ton".into();
+        s.key(K::F1);
+        assert!(s.app.help);
+        s.step(vec![]);
+        // alles passt in seine Zeile und auch in das kleinste Fenster
+        let out = s.step(vec![]);
+        let texts: Vec<_> = out.shapes.iter().filter_map(|x| if let egui::Shape::Text(t) = &x.shape { Some(t) } else { None }).collect();
+        for want in ["Umschalt+Entf", "Daumentasten", EXAMPLES[7].2, "Schließen"] {
+            assert!(texts.iter().any(|t| t.galley.text() == want), "{want}");
+        }
+        let area = s.ctx.memory(|m| m.area_rect(egui::Id::unique("hilfe"))).unwrap();
+        let cut: Vec<&str> = texts.iter().filter(|t| t.galley.elided && area.contains(t.pos)).map(|t| t.galley.text()).collect();
+        assert!(cut.is_empty() && area.width() < 960.0 && area.height() < 600.0, "{cut:?} {area:?}");
+        // Tasten gelten so lange nur für die Hilfe, und Esc macht erst sie zu
+        s.key(K::F5);
+        assert!(s.app.run.is_none());
+        s.key(K::Escape);
+        assert!(!s.app.help && s.app.query == "ton");
+        s.key(K::F1);
+        s.key(K::F1);
+        assert!(!s.app.help);
+        s.key(K::F1);
+        s.step(vec![]);
+        s.key(K::Enter); // der Knopf ist schon gewählt
+        assert!(!s.app.help && s.app.run.is_none());
     }
 
     /// Stürzt der Scan ab, bleibt der alte Stand stehen, und es geht weiter.
