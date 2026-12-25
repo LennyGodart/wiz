@@ -441,23 +441,25 @@ mod tests {
     #[test]
     fn sehr_tief() {
         let d = place("ebenen");
+        // unoptimiert braucht jede Ebene ein Vielfaches, und im Test ist auch der Stapel der Rechner klein
+        const LEVELS: usize = if cfg!(debug_assertions) { 120 } else { 400 };
         let deep = |n: usize| raw(&format!("{}{}", d.display(), r"\a".repeat(n)));
-        fs::create_dir_all(deep(400)).unwrap();
-        fs::write(deep(400).join("ende"), vec![1; 5000]).unwrap();
+        fs::create_dir_all(deep(LEVELS)).unwrap();
+        fs::write(deep(LEVELS).join("ende"), vec![1; 5000]).unwrap();
         let top = d.display().to_string();
         let small = |f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().stack_size(160 << 10).spawn(f).unwrap().join().unwrap();
         let (tree, late) = (std::sync::Arc::new(Mutex::new(None)), deep(1).join("neu"));
         let (t, p) = (tree.clone(), top.clone());
         small(Box::new(move || *t.lock().unwrap() = Some(crate::scan(&p, &Default::default()).unwrap())));
         // noch einmal so tief, neu dazugekommen
-        fs::create_dir_all(raw(&format!("{}{}", late.display(), r"\b".repeat(400)))).unwrap();
+        fs::create_dir_all(raw(&format!("{}{}", late.display(), r"\b".repeat(LEVELS)))).unwrap();
         let t = tree.clone();
         small(Box::new(move || {
             let mut t = t.lock().unwrap();
             let t = t.as_mut().unwrap();
             if let Some(news) = crate::changes(t, &Default::default()).unwrap() {
                 t.update(news);
-                assert_eq!(t.dir(t.root).unwrap().folders, 801);
+                assert_eq!(t.dir(t.root).unwrap().folders as usize, 2 * LEVELS + 1);
             }
         }));
         assert_eq!(tree.lock().unwrap().as_ref().unwrap().dir(0).unwrap().files, 1);

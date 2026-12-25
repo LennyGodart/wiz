@@ -468,6 +468,82 @@ mod tests {
         fs::remove_dir_all(&top).unwrap();
     }
 
+    /// Es wird weiter geschrieben, umbenannt und gelöscht, während wiz liest. Ist Ruhe, stimmt nach
+    /// einem Rescan wieder alles. `WIZ_FEUER=<Zufallszahl>,<Runden>` prüft länger.
+    #[test]
+    fn dauerfeuer() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let want = std::env::var("WIZ_FEUER").unwrap_or_default();
+        let mut want = want.split(',').map(|n| n.parse::<u64>().ok());
+        let (seed, rounds) = (want.next().flatten().unwrap_or(1), want.next().flatten().unwrap_or(5));
+        let top = std::env::temp_dir().join(format!("wiz-feuer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(&top).unwrap();
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut roll = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        // Wenige Namen, damit sich alles in die Quere kommt. Zweite Namen (Hardlinks) fehlen: Deren Größe
+        // trägt Windows erst irgendwann im Ordner nach, das sieht auch ein frischer Scan nicht.
+        let mut one = |held: &mut Vec<File>| {
+            let mut dir = |deep: u64| (0..roll(deep)).fold(top.clone(), |p, _| p.join(["a", "b", "c", "d"][roll(4) as usize]));
+            let (from, to) = (dir(5), dir(5));
+            let (kind, big, n) = (roll(15), roll(60_000) as usize, roll(6));
+            let (file, other) = (from.join(format!("{n}.x")), to.join(format!("{}.x", roll(6))));
+            let _ = match kind {
+                0..=2 => fs::create_dir_all(&from),
+                3..=5 => fs::create_dir_all(&from).and_then(|()| fs::write(&file, vec![1u8; big])),
+                6 => File::options().append(true).open(&file).and_then(|mut f| f.write_all(&vec![2u8; big])),
+                7 => File::options().write(true).open(&file).and_then(|f| f.set_len(big as u64 / 9)),
+                8 | 9 => fs::rename(&file, &other),
+                10 if from != top => fs::rename(&from, &to),
+                11 => fs::remove_file(&file),
+                12 if from != top && n < 3 => fs::remove_dir_all(&from),
+                13 => File::options().append(true).create(true).open(&file).map(|mut f| {
+                    let _ = f.write_all(&vec![3u8; big]);
+                    held.push(f)
+                }),
+                _ => {
+                    held.clear();
+                    Ok(())
+                }
+            };
+        };
+        let mut held = Vec::new();
+        (0..300).for_each(|_| one(&mut held));
+        let prog = Progress::default();
+        let mut t = crate::scan(top.to_str().unwrap(), &prog).unwrap();
+        let mut during = 0;
+        for round in 0..rounds {
+            let quiet = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    (0..400).for_each(|_| one(&mut held));
+                    held.clear();
+                    quiet.store(true, Relaxed);
+                });
+                while !quiet.load(Relaxed) {
+                    match look(&t, &prog, Instant::now()) {
+                        Ok(news) => apply(&mut t, news),
+                        Err(_) => t = crate::scan(top.to_str().unwrap(), &prog).unwrap(), // so macht es auch das Fenster
+                    }
+                    during += 1;
+                }
+            });
+            rescan(&mut t, &prog);
+            let full = crate::scan(top.to_str().unwrap(), &prog).unwrap();
+            let (now, real) = (all(&t), all(&full));
+            let wrong: Vec<_> = now.iter().filter(|x| !real.contains(x)).map(|x| ("wiz", x)).chain(real.iter().filter(|x| !now.contains(x)).map(|x| ("echt", x))).collect();
+            assert!(wrong.is_empty(), "Zufall {seed}, Runde {round}: {wrong:#?}");
+            assert_eq!((t.alloc(t.root), t.dir(t.root).unwrap().files), (full.alloc(full.root), full.dir(full.root).unwrap().files), "Zufall {seed}, Runde {round}");
+        }
+        eprintln!("Zufall {seed}: {during} Rescans unter Feuer, zuletzt {} Einträge", all(&t).len());
+        fs::remove_dir_all(&top).unwrap();
+    }
+
     /// In wiz gelöscht, dann aus dem Papierkorb zurückgeholt: Es sind wieder dieselben Ordner.
     /// Ordner, die gerade niemand lesen darf: Sie zählen genau einmal, und nichts darin steht doppelt da.
     #[test]
