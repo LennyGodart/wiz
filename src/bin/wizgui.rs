@@ -140,6 +140,10 @@ fn start(path: &str, metric: Metric, old: Option<Arc<Data>>, ctx: Arc<OnceLock<e
     let since = Instant::now();
     let (p, pr) = (path.to_owned(), prog.clone());
     std::thread::spawn(move || {
+        let t0 = Instant::now();
+        struct Z(Instant, String); impl Drop for Z { fn drop(&mut self) { if self.0.elapsed().as_millis() > 500 { eprintln!("WW Scan-Thread {:?} {}", self.0.elapsed(), self.1); } } }
+        if since.elapsed().as_millis() > 300 { eprintln!("WW Thread kam erst nach {:?}", since.elapsed()); }
+        let _z = Z(t0, p.clone());
         let image = wiz::is_image(&p);
         // „Als Pfad kopieren“ im Explorer: Bei einer Datei ist ihr Ordner gemeint
         let p = match std::path::Path::new(&wiz::fix_drive(&p)) {
@@ -3290,13 +3294,17 @@ mod tests {
         pub fn step(&mut self, events: Vec<Event>) -> egui::FullOutput {
             self.time += 0.05;
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
+            let t0 = Instant::now();
             let mut out = self.ctx.run_ui(raw, |ui| self.app.frame(ui));
+            if t0.elapsed().as_millis() > 400 { eprintln!("WW Bild dauerte {:?} in {:?}", t0.elapsed(), std::thread::current().name()); }
             out.textures_delta.clear(); // im Test malt niemand
             out
         }
         /// Warten, bis Scan und Animation fertig sind.
         pub fn settle(&mut self) {
+            let t0 = Instant::now(); let mut told = false;
             for i in 0.. {
+                if !told && t0.elapsed().as_millis() > 700 { told = true; let a = &self.app; eprintln!("WW wartet: Scan {} Karte {} Aufraeumen {} in {:?}", a.run.is_some(), a.anim.is_some(), a.tidy.busy(), std::thread::current().name()); }
                 self.step(vec![]);
                 if self.app.run.is_none() && self.app.anim.is_none() && !self.app.tidy.busy() && i > 3 {
                     return;
