@@ -118,9 +118,22 @@ pub struct Edges {
     real: PathBuf,
     disks: HashSet<PathBuf>,
     mounts: HashSet<PathBuf>,
+    /// Ordner desselben Laufwerks, die hier ein zweites Mal hängen (mount --bind)
+    again: HashSet<PathBuf>,
     /// btrfs: jeder Teil hat eine eigene Gerätenummer. Hier steht, unter welchem Pfad er zählt.
     parts: Option<HashMap<u64, PathBuf>>,
     seen: Mutex<HashSet<u64>>,
+}
+
+/// Wo ein anderer Teil desselben Laufwerks noch einmal hängt. NixOS hängt `/nix/store` auf sich selbst ein, um es zu
+/// schützen: Das ist derselbe Ort und kein zweiter.
+fn twice(all: &[Mount]) -> impl Iterator<Item = &Path> {
+    all.iter().filter_map(|m| {
+        let at = Path::new(&m.at);
+        let up = all.iter().filter(|q| at.parent().is_some_and(|p| p.starts_with(&q.at))).max_by_key(|q| q.at.len())?;
+        let here = Path::new(&up.root).join(at.strip_prefix(&up.at).ok()?);
+        (up.dev == m.dev && here != Path::new(&m.root)).then_some(at)
+    })
 }
 
 fn dev(p: &Path) -> Option<u64> {
@@ -146,8 +159,15 @@ impl Edges {
             parts
         });
         let disks = all.iter().filter(|m| m.is_disk()).map(|m| PathBuf::from(&m.at)).collect();
+        let same = |p: &&Path| *p != real && dev(p).is_some() && dev(p) == p.parent().and_then(dev);
+        let again = twice(&all).filter(same).filter_map(|p| Some(top.join(p.strip_prefix(&real).ok()?))).collect();
         let mounts = all.into_iter().map(|m| m.at.into()).collect();
-        Edges { top: top.into(), real, disks, mounts, parts, seen: Mutex::default() }
+        Edges { top: top.into(), real, disks, mounts, again, parts, seen: Mutex::default() }
+    }
+
+    /// Dieselbe Gerätenummer wie der Ordner darüber und trotzdem ein eigener Einhängepunkt.
+    pub fn again(&self, path: &str) -> bool {
+        !self.again.is_empty() && self.again.contains(Path::new(path))
     }
 
     pub fn at(&self, path: &str) -> Edge {
@@ -157,7 +177,7 @@ impl Edges {
             match parts.get(&dev) {
                 Some(owner) => return if *owner == path { Edge::Into } else { Edge::Hide },
                 // nicht eingehängt: ein Teil mitten im Baum
-                None if !self.mounts.contains(&path) => return if !is_snapshot(&path) && self.seen.lock().unwrap().insert(dev) { Edge::Into } else { Edge::Hide },
+                None if !self.mounts.contains(&path) => return if std::fs::File::open(&path).is_ok_and(|f| !is_snapshot(f.as_raw_fd())) && self.seen.lock().unwrap().insert(dev) { Edge::Into } else { Edge::Hide },
                 None => {}
             }
         }
@@ -167,13 +187,12 @@ impl Edges {
 
 /// Schnappschüsse teilen sich den Platz mit dem Original, mitgezählt käme ein Vielfaches der Platte heraus.
 /// Im Zweifel ja.
-fn is_snapshot(path: &Path) -> bool {
+pub fn is_snapshot(dir: i32) -> bool {
     const GET_SUBVOL_INFO: u64 = 2 << 30 | 504 << 16 | 0x94 << 8 | 60;
     const PARENT: std::ops::Range<usize> = 312..328; // Kennung des Originals, sonst lauter Nullen
-    let Ok(f) = std::fs::File::open(path) else { return true };
     let mut info = [0u64; 63];
     // gelingt es, kommt je nach Kernel 0 oder 1 zurück
-    if unsafe { libc::ioctl(f.as_raw_fd(), GET_SUBVOL_INFO as _, info.as_mut_ptr()) } < 0 {
+    if unsafe { libc::ioctl(dir, GET_SUBVOL_INFO as _, info.as_mut_ptr()) } < 0 {
         return true;
     }
     info.iter().flat_map(|w| w.to_ne_bytes()).skip(PARENT.start).take(PARENT.len()).any(|b| b != 0)
@@ -197,9 +216,11 @@ pub fn drives() -> Vec<String> {
 
 pub fn drive_info(root: &str) -> Option<DriveInfo> {
     let m = mounts().into_iter().rfind(|m| m.at == root)?;
-    let StatVfs { f_frsize, f_blocks, f_bavail, .. } = statvfs(root).ok()?;
+    let StatVfs { f_frsize, f_blocks, f_bfree, f_bavail, .. } = statvfs(root).ok()?;
+    // Was nur root noch füllen darf (bei ext4 meist 5 %), ist weder frei noch belegt
+    let total = f_blocks - f_bfree.saturating_sub(f_bavail).min(f_blocks);
     let name = root.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("/");
-    Some(DriveInfo { root: root.into(), name: name.into(), label: root.into(), fs: m.fs, total: f_blocks * f_frsize, free: f_bavail * f_frsize })
+    Some(DriveInfo { root: root.into(), name: name.into(), label: root.into(), fs: m.fs, total: total * f_frsize, free: f_bavail * f_frsize })
 }
 
 /// So viele Einträge hat das Laufwerk, 0 = unbekannt: in einem Unterordner, und btrfs zählt sie nicht.
@@ -210,7 +231,16 @@ pub fn entries(root: &Path) -> u64 {
 
 /// Hängt unter diesem Pfad ein eigenes Laufwerk?
 pub fn mounted_below(path: &Path) -> Option<String> {
-    mounts().into_iter().map(|m| m.at).find(|m| Path::new(m).starts_with(path))
+    let real = settled(path);
+    mounts().into_iter().map(|m| m.at).find(|m| Path::new(m).starts_with(path) || Path::new(m).starts_with(&real))
+}
+
+/// Derselbe Pfad ohne Verknüpfungen in den Ordnern darüber. Ist er selbst eine, bleibt er es: Gelöscht wird dann nur sie.
+fn settled(path: &Path) -> PathBuf {
+    match (path.parent().and_then(|up| up.canonicalize().ok()), path.file_name()) {
+        (Some(up), Some(name)) => up.join(name),
+        _ => path.into(),
+    }
 }
 
 // ---------- Dateien ----------
@@ -247,8 +277,14 @@ pub fn list_dir(path: &str, _: bool, mut f: impl FnMut(Entry)) -> (bool, u32) {
             ok = false;
             break;
         };
-        // zwischendurch gelöscht: kein Fehler
-        let Ok(m) = e.metadata() else { continue };
+        let m = match e.metadata() {
+            Ok(m) => m,
+            // zwischendurch gelöscht: kein Fehler. Sonst fehlt das Recht, in den Ordner hineinzugehen
+            Err(why) => {
+                ok &= why.kind() == std::io::ErrorKind::NotFound;
+                continue;
+            }
+        };
         let attrs = match (m.is_dir(), m.dev() == me.dev()) {
             (true, true) => 0x10,
             (true, false) => 0x410,
@@ -291,15 +327,20 @@ pub fn protected(path: &str) -> bool {
     const BASE: [&str; 22] = [
         "bin", "boot", "dev", "efi", "etc", "home", "lib", "lib32", "lib64", "media", "mnt", "nix", "opt", "proc", "root", "run", "sbin", "snap", "srv", "sys", "usr", "var",
     ];
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    let base = match parts[..] {
-        [] => true,
-        [a] => BASE.contains(&a) || a == "tmp",
-        ["usr" | "home" | "boot" | "media", _] | ["var", "lib" | "log" | "cache" | "spool" | "tmp"] => true,
-        _ => false,
+    let base = |path: &Path| {
+        let parts: Vec<&str> = path.to_str().unwrap_or_default().split('/').filter(|p| !p.is_empty()).collect();
+        match parts[..] {
+            [] => true,
+            [a] => BASE.contains(&a) || a == "tmp",
+            ["usr" | "home" | "boot" | "media", _] | ["var", "lib" | "log" | "cache" | "spool" | "tmp"] => true,
+            _ => false,
+        }
     };
-    let home = std::env::var("HOME").is_ok_and(|h| !h.is_empty() && Path::new(&h).starts_with(path));
-    base || home || mounted_below(Path::new(path)).is_some()
+    let (path, real) = (Path::new(path), settled(Path::new(path)));
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let above = |h: &Path| h.starts_with(path) || h.starts_with(&real);
+    let home = home.is_some_and(|h| above(&h) || h.canonicalize().is_ok_and(|h| above(&h)));
+    base(path) || base(&real) || home || mounted_below(path).is_some()
 }
 
 // ---------- Öffnen ----------
@@ -387,6 +428,31 @@ kaputte zeile";
 61 60 0:33 /home /home rw - btrfs /dev/nvme0n1p3 rw
 62 60 259:2 / /boot rw - ext4 /dev/nvme0n1p2 rw";
         assert_eq!(real(parse_mounts(text)).into_iter().map(|m| m.at).collect::<Vec<_>>(), ["/"]);
+    }
+
+    #[test]
+    fn zweimal_eingehaengt() {
+        let text = "22 1 8:2 / / rw - ext4 /dev/sda2 rw
+23 22 8:2 /nix/store /nix/store ro - ext4 /dev/sda2 rw
+24 22 8:2 /home/u/a /home/u/b rw - ext4 /dev/sda2 rw
+25 22 8:17 / /mnt/x rw - xfs /dev/sdb1 rw
+26 25 8:17 /filme /mnt/x/filme rw - xfs /dev/sdb1 rw
+27 25 8:17 /filme /mnt/x/nochmal rw - xfs /dev/sdb1 rw";
+        assert_eq!(twice(&parse_mounts(text)).collect::<Vec<_>>(), [Path::new("/home/u/b"), Path::new("/mnt/x/nochmal")]);
+    }
+
+    /// Wer über eine Verknüpfung scannt, darf trotzdem weder /usr noch etwas Eingehängtes löschen.
+    #[test]
+    fn verknuepfungen_schuetzen_nicht_weniger() {
+        let d = std::env::temp_dir().join(format!("wiz-umweg-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("innen")).unwrap();
+        std::os::unix::fs::symlink("/", d.join("wurzel")).unwrap();
+        let at = |p: &str| d.join(p).display().to_string();
+        assert!(protected(&at("wurzel/usr")) && protected(&at("wurzel/proc")) && protected(&at("wurzel/usr/lib")));
+        assert!(mounted_below(&d.join("wurzel/proc")).is_some());
+        // die Verknüpfung selbst darf weg
+        assert!(!protected(&at("wurzel")) && !protected(&at("innen")) && mounted_below(&d.join("wurzel")).is_none());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// Braucht root und btrfs-progs: ein Laufwerk aufgebaut wie bei Fedora, dazu Schnappschuss und fremde Platte.

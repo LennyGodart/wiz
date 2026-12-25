@@ -170,6 +170,10 @@ fn list(path: &str, parent: u32, all: &Shared, known: Option<&dyn Fn(u64, &str) 
             let Entry { name, mut attrs, size, mut alloc, mtime, twin, id } = e;
             let dir = attrs & 0x10 != 0;
             let mut inside = dir;
+            #[cfg(not(windows))]
+            if dir && attrs & 0x400 == 0 && all.edges.again(&join(path, name)) {
+                attrs |= 0x400;
+            }
             if dir && attrs & 0x400 != 0 {
                 match all.edges.at(&join(path, name)) {
                     Edge::Into => attrs &= !0x400,

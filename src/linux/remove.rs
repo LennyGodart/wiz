@@ -8,7 +8,7 @@ use rustix::io::Errno;
 use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{self, Write};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -29,7 +29,7 @@ fn words(e: Errno) -> String {
         Errno::BUSY => "wird vom System gerade benutzt".into(),
         Errno::NOTEMPTY => "der Ordner ist nicht leer".into(),
         Errno::LOOP => "dort liegt jetzt eine Verknüpfung".into(),
-        Errno::XDEV => "dort ist ein anderes Laufwerk eingehängt".into(),
+        Errno::XDEV => "dort beginnt ein anderes Laufwerk oder ein Schnappschuss".into(),
         e => io::Error::from(e).to_string(),
     }
 }
@@ -43,6 +43,8 @@ fn enter(parent: BorrowedFd, name: &CString) -> Result<OwnedFd, Errno> {
             let fd = rfs::openat(parent, name, flags, Mode::empty())?;
             if rfs::fstat(&fd)?.st_dev != rfs::fstat(parent)?.st_dev { Err(Errno::XDEV) } else { Ok(fd) }
         }
+        // btrfs: Schnappschüsse sind nicht eingehängt. In der Liste fehlen sie, also darf sie auch niemand ahnungslos löschen
+        Ok(fd) if rfs::fstat(&fd)?.st_dev != rfs::fstat(parent)?.st_dev && sys::is_snapshot(fd.as_raw_fd()) => Err(Errno::XDEV),
         r => r,
     }
 }
@@ -166,7 +168,12 @@ pub fn once(path: &str, keep: bool, job: &Job) -> Result<(), Trouble> {
             _ => Ok(run.file(up.as_fd(), &name, at)),
         }
     };
+    let note = in_bin(p);
     if crate::pooled(go).map_err(|e| trouble(path, words(e)))? {
+        // aus dem Papierkorb gelöscht: Die Notiz zeigte sonst auf nichts mehr
+        if let Some(n) = note.filter(|_| !keep) {
+            let _ = fs::remove_file(n);
+        }
         return Ok(());
     }
     if job.stop.load(Relaxed) {
@@ -188,21 +195,40 @@ fn bin_for(p: &Path) -> Result<(PathBuf, PathBuf), String> {
     p.file_name().ok_or("das lässt sich nicht löschen")?;
     // beim Zurückholen kann der Ordner darüber inzwischen fehlen
     let up = p.ancestors().skip(1).find(|d| fs::metadata(d).is_ok()).ok_or("das lässt sich nicht löschen")?;
+    // `sudo` behält manchmal den Benutzerordner. Dort als root etwas anzulegen, nähme dem Benutzer seinen Papierkorb
+    let mine = fs::metadata(&home).map_or(true, |m| m.uid() == rustix::process::geteuid().as_raw());
     let dev = |p: &Path| fs::metadata(p).map(|m| m.dev()).map_err(|e| e.to_string());
     let real = fs::canonicalize(up).map_err(|e| e.to_string())?.join(p.strip_prefix(up).map_err(|e| e.to_string())?);
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(&data).map_err(|e| e.to_string())?;
-    if dev(up)? == dev(&data)? {
-        return Ok((data.join("Trash"), real));
+    if !mine && dev(up)? == dev(&home)? {
+        return Err(format!("{NO_BIN}, {} gehört einem anderen Benutzer", home.display()));
+    }
+    if mine {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&data).map_err(|e| e.to_string())?;
+        if dev(up)? == dev(&data)? {
+            return Ok((data.join("Trash"), real));
+        }
     }
     let top = sys::mounts().into_iter().map(|m| PathBuf::from(m.at)).filter(|m| real.starts_with(m)).max_by_key(|m| m.components().count()).ok_or("kein Papierkorb gefunden")?;
     let inside = real.strip_prefix(&top).map_err(|e| e.to_string())?.to_owned();
     Ok((top.join(format!(".Trash-{}", rustix::process::getuid().as_raw())), inside))
 }
 
+/// Liegt das direkt in einem Papierkorb? Dann die Notiz mit dem alten Ort dazu.
+fn in_bin(p: &Path) -> Option<PathBuf> {
+    let files = p.parent().filter(|d| d.file_name().is_some_and(|n| n == "files"))?;
+    let bin = files.parent().filter(|b| b.file_name().and_then(OsStr::to_str).is_some_and(|n| n == "Trash" || n.starts_with(".Trash-")))?;
+    let mut note = p.file_name()?.to_owned();
+    note.push(".trashinfo");
+    Some(bin.join("info").join(note)).filter(|n| n.is_file())
+}
+
 fn bin(path: &str) -> Result<(), String> {
     let p = Path::new(path);
     let (bin, note) = bin_for(p)?;
-    let none = |_| "auf diesem Laufwerk lässt sich kein Papierkorb anlegen".to_owned();
+    let none = |_| format!("{NO_BIN}, auf diesem Laufwerk lässt sich keiner anlegen");
+    if in_bin(p).is_some() {
+        return Err(format!("{NO_BIN}, es liegt schon darin"));
+    }
     for d in [bin.clone(), bin.join("files"), bin.join("info")] {
         match fs::DirBuilder::new().mode(0o700).create(&d) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(none(e)),
@@ -211,7 +237,7 @@ fn bin(path: &str) -> Result<(), String> {
         // keine untergeschobene Verknüpfung, nicht der Ordner von jemand anderem
         let m = fs::symlink_metadata(&d).map_err(none)?;
         if !m.is_dir() || m.uid() != rustix::process::geteuid().as_raw() {
-            return Err(format!("{} gehört jemand anderem", d.display()));
+            return Err(format!("{NO_BIN}, {} gehört jemand anderem", d.display()));
         }
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -382,6 +408,28 @@ mod tests {
         assert_eq!(run.bad.into_inner().unwrap(), Some((m.clone(), Errno::XDEV)));
         assert!(m.join("wichtig").exists());
         assert!(std::process::Command::new("umount").arg(&m).status().unwrap().success());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn aus_dem_papierkorb_geloescht() {
+        let d = place("korb");
+        let bin = d.join(".Trash-1000");
+        fs::create_dir_all(bin.join("files/ordner")).unwrap();
+        fs::create_dir_all(bin.join("info")).unwrap();
+        fs::write(bin.join("files/ordner/1"), "1").unwrap();
+        let note = bin.join("info/ordner.trashinfo");
+        fs::write(&note, "[Trash Info]\nPath=x\n").unwrap();
+        let p = bin.join("files/ordner");
+        let p = p.to_str().unwrap();
+        // noch einmal hinein geht nicht, aber wiz bietet an, es ganz zu löschen
+        assert!(to_bin(p, 0).unwrap_err().no_bin());
+        assert!(in_bin(&bin.join("files/ordner/1")).is_none() && in_bin(&d.join("files")).is_none());
+        // geleert bleibt der Ordner samt Notiz, gelöscht gehen beide
+        assert_eq!(once(p, true, &Job::default()), Ok(()));
+        assert!(note.exists() && Path::new(p).exists());
+        assert_eq!(forever(p, &Job::default()), Ok(()));
+        assert!(!note.exists() && !Path::new(p).exists());
         fs::remove_dir_all(d).unwrap();
     }
 
