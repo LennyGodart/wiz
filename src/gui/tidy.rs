@@ -114,9 +114,9 @@ impl Tidy {
 
     /// Ergebnis der Suche abholen. Liefert eine Meldung, wenn etwas schiefging.
     pub fn poll(&mut self, t: Option<&Tree>) -> Option<String> {
-        let res = self.job.as_ref()?.1.try_recv().ok()?;
+        let res = sent(&self.job.as_ref()?.1)?;
         self.job = None;
-        match res {
+        match res.unwrap_or_else(|| Err("Beim Vergleichen ist etwas schiefgegangen, bitte noch einmal versuchen".into())) {
             Ok(f) => {
                 self.found = Some(f);
                 self.open.insert(Fold::Group(TWINS));

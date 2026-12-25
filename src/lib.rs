@@ -194,7 +194,9 @@ pub fn scan(path: &str, prog: &Progress) -> Result<Tree, String> {
     let mut method = String::from("Ordner für Ordner");
     #[cfg(windows)]
     if let Some(letter) = drive_letter(&folder) {
-        let direct = if sys::is_admin() { mft::scan(letter, &folder, prog, start).map_err(|e| format!("MFT: {e}")) } else { Err("ohne Adminrechte".into()) };
+        // Eine beschädigte MFT darf nicht das Ende sein: Ordner für Ordner geht dann immer noch
+        let read = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mft::scan(letter, &folder, prog, start))).unwrap_or(Err("beschädigt".into()));
+        let direct = if sys::is_admin() { read().map_err(|e| format!("MFT: {e}")) } else { Err("ohne Adminrechte".into()) };
         match direct {
             Ok(t) => return Ok(t),
             Err(_) if prog.stop.load(Ordering::Relaxed) => return Err("Scan gestoppt".into()),

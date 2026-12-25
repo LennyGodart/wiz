@@ -70,6 +70,10 @@ impl Volume {
     /// Datenläufe von der Platte holen, mehrere gleichzeitig.
     pub fn read_runs(&self, runs: &[(u64, u64)], size: usize) -> Result<Vec<u8>, String> {
         const PART: usize = 256 << 10;
+        // steht so auf der Platte und kann also auch Unsinn sein
+        if size > 1 << 30 {
+            return Err("MFT-Eintrag beschädigt".into());
+        }
         let mut out = vec![0u8; size];
         let mut jobs = Vec::new(); // (Position, Ziel, Länge)
         let mut at = 0;
@@ -165,7 +169,7 @@ impl Layout {
         let mut left = size;
         let mut segs = Vec::new();
         for &(lcn, n) in data.iter().flat_map(|d| &d.1) {
-            let b = (n * cl).min(left);
+            let b = n.saturating_mul(cl).min(left);
             if lcn == u64::MAX {
                 return Err("MFT mit Lücke".into());
             }
@@ -174,7 +178,7 @@ impl Layout {
             }
             left -= b;
         }
-        if left > 0 || size == 0 {
+        if left > 0 || size == 0 || size / rs as u64 > u32::MAX as u64 {
             return Err("Lage der MFT unvollständig".into());
         }
         if !bits.is_empty() {
@@ -521,6 +525,314 @@ mod tests {
             assert!(t.known.windows(2).all(|w| w[0] < w[1]) && t.mark.is_some());
         }
         assert!(t.dir(ROOT).unwrap().files > 50);
+    }
+
+    /// Eine MFT als Bytes. `attrs` je Eintrag: fertige Attribute, nach Typ sortiert.
+    fn record(base: u32, dir: bool, attrs: &[Vec<u8>]) -> Vec<u8> {
+        let mut r = vec![0u8; 0x38];
+        r[..4].copy_from_slice(b"FILE");
+        (r[4], r[6], r[0x14]) = (0x30, 3, 0x38);
+        r[0x16] = 1 | (dir as u8) << 1;
+        r[0x20..0x24].copy_from_slice(&base.to_le_bytes());
+        r[0x26] = 1; // Folgenummer, gehört nicht zur Nummer
+        attrs.iter().for_each(|a| r.extend(a));
+        r.extend([0xFF; 4]);
+        assert!(r.len() <= 1022, "passt nicht in einen Eintrag");
+        r.resize(1024, 0);
+        // die letzten 2 Bytes jedes 512er-Blocks gegen die Prüfzahl tauschen
+        (r[0x30], r[0x31]) = (0xAB, 0xCD);
+        for i in 1..3 {
+            let end = i * 512 - 2;
+            (r[0x30 + i * 2], r[0x31 + i * 2]) = (r[end], r[end + 1]);
+            (r[end], r[end + 1]) = (0xAB, 0xCD);
+        }
+        r
+    }
+
+    /// Attribut, dessen Inhalt gleich dabeisteht.
+    fn inside(ty: u32, named: bool, v: &[u8]) -> Vec<u8> {
+        let at = if named { 0x20 } else { 0x18 };
+        let mut a = vec![0u8; at];
+        a[..4].copy_from_slice(&ty.to_le_bytes());
+        a[9] = named as u8 * 4;
+        a[0x10..0x14].copy_from_slice(&(v.len() as u32).to_le_bytes());
+        a[0x14] = at as u8;
+        a.extend(v);
+        a.resize(a.len().next_multiple_of(8), 0);
+        let len = a.len() as u32;
+        a[4..8].copy_from_slice(&len.to_le_bytes());
+        a
+    }
+
+    /// Attribut, dessen Inhalt woanders auf der Platte liegt: `runs` ab Cluster `vcn` der Datei.
+    fn outside(ty: u32, named: bool, vcn: u64, (size, alloc): (u64, u64), packed: Option<u64>, runs: &[(u64, u64)]) -> Vec<u8> {
+        let mut a = vec![0u8; if packed.is_some() { 0x48 } else { 0x40 }];
+        a[..4].copy_from_slice(&ty.to_le_bytes());
+        (a[8], a[9], a[0x20]) = (1, named as u8 * 4, a.len() as u8);
+        a[0x10..0x18].copy_from_slice(&vcn.to_le_bytes());
+        a[0x28..0x30].copy_from_slice(&alloc.to_le_bytes());
+        a[0x30..0x38].copy_from_slice(&size.to_le_bytes());
+        if let Some(p) = packed {
+            a[0x0C] = 1;
+            a[0x40..0x48].copy_from_slice(&p.to_le_bytes());
+        }
+        let mut last = 0i64;
+        for &(lcn, n) in runs {
+            a.push(0x44);
+            a.extend((n as u32).to_le_bytes());
+            a.extend(((lcn as i64 - last) as i32).to_le_bytes());
+            last = lcn as i64;
+        }
+        a.push(0);
+        a.resize(a.len().next_multiple_of(8), 0);
+        let len = a.len() as u32;
+        a[4..8].copy_from_slice(&len.to_le_bytes());
+        a
+    }
+
+    fn named(parent: u32, kind: u8, name: &str) -> Vec<u8> {
+        let mut v = vec![0u8; 0x42];
+        v[..4].copy_from_slice(&parent.to_le_bytes());
+        v[6] = 3;
+        let text: Vec<u16> = name.encode_utf16().collect();
+        (v[0x40], v[0x41]) = (text.len() as u8, kind);
+        v.extend(text.iter().flat_map(|x| x.to_le_bytes()));
+        inside(0x30, false, &v)
+    }
+
+    fn basics(mtime: u32, attrs: u32) -> Vec<u8> {
+        let mut v = [0u8; 0x30];
+        v[8..16].copy_from_slice(&((mtime as u64 + 11_644_473_600) * 10_000_000).to_le_bytes());
+        v[0x20..0x24].copy_from_slice(&attrs.to_le_bytes());
+        inside(0x10, false, &v)
+    }
+
+    fn dice() -> impl FnMut(u32) -> u32 {
+        let mut seed = 99u32;
+        move |n| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        }
+    }
+
+    /// Eintrag 0 beschreibt die MFT selbst. Hier liegt sie zerstückelt, und ein Teil ihrer Lage
+    /// steht in Eintrag 24. Dazu kommt die Karte der benutzten Einträge.
+    fn disk(mut recs: Vec<Vec<u8>>, used: &[bool]) -> Vec<u8> {
+        const PIECE: usize = 256; // Einträge je Stück
+        const CLUSTERS: u64 = PIECE as u64 / 4;
+        recs.resize(recs.len().next_multiple_of(PIECE), vec![0; 1024]);
+        let pieces = recs.len() / PIECE;
+        // das erste Stück liegt vorn, danach abwechselnd von hinten und vorn, mit Lücken dazwischen
+        let place = |i: usize| (if i == 0 { 0 } else if i % 2 == 0 { i } else { 2 * pieces - i }) as u64 * 2 * CLUSTERS;
+        let runs: Vec<(u64, u64)> = (0..pieces).map(|i| (place(i), CLUSTERS)).collect();
+        let bits: Vec<u8> = (0..recs.len().div_ceil(8)).map(|b| (0..8).filter(|k| used.get(b * 8 + k) == Some(&true)).map(|k| 1 << k).sum()).collect();
+        let bits_at = 2 * pieces as u64 * 2 * CLUSTERS;
+        let size = recs.len() as u64 * 1024;
+        let cut = pieces / 2;
+        let entry = |ty: u32, rec: u64| {
+            let mut e = vec![0u8; 0x20];
+            e[..4].copy_from_slice(&ty.to_le_bytes());
+            e[4] = 0x20;
+            e[0x10..0x18].copy_from_slice(&(rec | 7 << 48).to_le_bytes());
+            e
+        };
+        let list = [entry(0x10, 0), entry(0x80, 0), entry(0x80, 24), entry(0xB0, 0)].concat();
+        let map = outside(0xB0, false, 0, (bits.len() as u64, bits.len().next_multiple_of(4096) as u64), None, &[(bits_at, bits.len().div_ceil(4096) as u64)]);
+        recs[0] = record(0, false, &[basics(1, 6), inside(0x20, false, &list), named(ROOT, 3, "$MFT"), outside(0x80, false, 0, (size, size), None, &runs[..cut]), map]);
+        recs[24] = record(0, false, &[outside(0x80, false, cut as u64 * CLUSTERS, (0, 0), None, &runs[cut..])]);
+        let mut out = vec![0x5Au8; (bits_at as usize + bits.len().div_ceil(4096)) * 4096];
+        for (i, r) in recs.iter().enumerate() {
+            let at = place(i / PIECE) as usize * 4096 + i % PIECE * 1024;
+            out[at..at + 1024].copy_from_slice(r);
+        }
+        out[bits_at as usize * 4096..][..bits.len()].copy_from_slice(&bits);
+        out
+    }
+
+    fn read(bytes: &[u8], tag: &str) -> Result<Tree, String> {
+        let file = std::env::temp_dir().join(format!("wiz-mft-{tag}-{}", std::process::id()));
+        std::fs::write(&file, bytes).unwrap();
+        let r = (|| {
+            let v = Volume::image(&file)?;
+            let (arena, table) = (Arena::new(), ExtTable::default());
+            let (nodes, known) = read_all(&v, &Layout::read(&v)?, &arena, &table, &Progress::default(), Instant::now())?;
+            let mut t = Tree::new(nodes, arena, table, ROOT, "C:\\".into());
+            t.known = known;
+            t.finish();
+            Ok(t)
+        })();
+        std::fs::remove_file(&file).unwrap();
+        r
+    }
+
+    /// Eine ganze erfundene Platte durch denselben Weg wie eine echte: Jede Datei muss mit Pfad,
+    /// Größe, Platz, Datum und Merkmalen genau so herauskommen.
+    #[test]
+    fn erfundene_platte() {
+        use crate::tree::{CLOUD, LINK};
+        let mut dice = dice();
+        const N: u32 = 9000;
+        let mut recs: Vec<Vec<u8>> = vec![vec![0; 1024]; N as usize];
+        let mut used = vec![false; N as usize];
+        used[..32].fill(true);
+        recs[ROOT as usize] = record(0, true, &[basics(5, 6), named(ROOT, 3, ".")]);
+        // $BadClus tut so, als wäre es so groß wie die Platte
+        recs[BAD as usize] = record(0, false, &[basics(5, 6), named(ROOT, 3, "$BadClus"), outside(0x80, true, 0, (1 << 40, 1 << 40), None, &[])]);
+        type Want = (u64, u64, u32, u32); // Größe, Platz, Datum, Merkmale
+        let mut want: BTreeMap<u32, (u32, String, bool, Want)> = [(ROOT, (ROOT, "C:".into(), true, (0, 0, 5, 0)))].into();
+        want.insert(BAD, (ROOT, "$BadClus".into(), false, (0, 0, 5, 0)));
+        want.insert(0, (ROOT, "$MFT".into(), false, (0, 0, 1, 0)));
+        let mut dirs = vec![ROOT];
+        let mut id = 32;
+        while id + 3 < N {
+            if dice(40) == 0 {
+                id += 1 + dice(90); // unbenutzt, manchmal steht noch die gelöschte Datei darin
+                if id < N && dice(2) == 0 {
+                    let mut r = record(0, false, &[basics(9, 0x20), named(ROOT, 1, "gelöscht.txt")]);
+                    r[0x16] = 0;
+                    recs[id as usize] = r;
+                    id += 1;
+                }
+                continue;
+            }
+            let parent = dirs[dice(dirs.len() as u32) as usize];
+            let dir = dice(4) == 0;
+            let name = match dice(6) {
+                0 => "index.js".to_owned(),
+                1 => format!("Übung {id} 🎄.pdf"),
+                2 => "x".repeat(200) + &format!("{id}.tar.gz"),
+                3 => format!("ohne Endung {id}"),
+                _ => format!("datei-{id}.{}", ["mp4", "ZIP", "txt"][dice(3) as usize]),
+            };
+            let mtime = 1_600_000_000 + dice(200_000_000);
+            let (bits, flags) = [(0x20, 0), (0x420, LINK), (0x40_0020, CLOUD), (0x20, 0)][dice(4) as usize];
+            let mut attrs = vec![basics(mtime, bits | if dir { 0x1000_0000 } else { 0 })];
+            let mut rest = Vec::new(); // was in den Folgeeintrag kommt
+            let short = name.len() > 12 && dice(2) == 0;
+            if short {
+                attrs.push(named(parent, 2, &format!("KURZ~{}.TXT", id % 9)));
+            }
+            // der lange Name steht manchmal nur im Folgeeintrag
+            if short && dice(2) == 0 { rest.push(named(parent, 1, &name)) } else { attrs.push(named(parent, 1, &name)) }
+            let (mut size, mut alloc) = (0u64, 0u64);
+            if dir {
+                if dice(2) == 0 {
+                    alloc = (1 + dice(9) as u64) * 4096;
+                    attrs.push(outside(0xA0, true, 0, (alloc, alloc), None, &[(77, alloc / 4096)]));
+                }
+            } else {
+                size = [dice(600) as u64, dice(1 << 24) as u64, (dice(1 << 24) as u64) << 14][dice(3) as usize];
+                let data = if size < 100 {
+                    inside(0x80, false, &vec![7; size as usize])
+                } else {
+                    alloc = size.next_multiple_of(4096);
+                    let packed = (dice(4) == 0).then_some(alloc / 4096 / 3 * 4096);
+                    let data = outside(0x80, false, 0, (size, alloc), packed, &[(99, alloc / 4096)]);
+                    alloc = packed.unwrap_or(alloc);
+                    data
+                };
+                if dice(8) == 0 { rest.push(data) } else { attrs.push(data) }
+                if dice(6) == 0 {
+                    // Nebenstrom: belegt Platz, zählt aber nicht zur Größe
+                    let (n, list) = (4096 * (1 + dice(20) as u64), if rest.is_empty() { &mut attrs } else { &mut rest });
+                    list.push(outside(0x80, true, 0, (n - 5, n), None, &[(55, n / 4096)]));
+                    alloc += n;
+                }
+            }
+            let main = id;
+            if !rest.is_empty() {
+                // der Folgeeintrag liegt mal davor, mal dahinter
+                let (a, b) = if dice(2) == 0 { (id, id + 1) } else { (id + 1, id) };
+                recs[b as usize] = record(a, false, &rest);
+                used[b as usize] = true;
+                id += 1;
+                recs[a as usize] = record(0, dir, &attrs);
+                used[a as usize] = true;
+                want.insert(a, (parent, name, dir, (size, alloc, mtime, flags)));
+                if dir {
+                    dirs.push(a);
+                }
+            } else {
+                recs[main as usize] = record(0, dir, &attrs);
+                used[main as usize] = true;
+                want.insert(main, (parent, name, dir, (size, alloc, mtime, flags)));
+                if dir {
+                    dirs.push(main);
+                }
+            }
+            id += 1;
+        }
+        // Ordner löschen, ohne den Inhalt anzufassen: Der hängt dann in der Luft und zählt nicht
+        for _ in 0..40 {
+            let d = dirs.remove(dirs.len() - 1 - dice(dirs.len() as u32 / 2) as usize); // eher tiefe, sonst bleibt nichts übrig
+            recs[d as usize][0x16] = 0;
+            want.remove(&d);
+        }
+        let hangs = |mut i: u32| loop {
+            if i == ROOT {
+                break true;
+            }
+            let Some(x) = want.get(&i) else { break false };
+            i = x.0;
+        };
+        let bytes = disk(recs, &used);
+        let t = read(&bytes, "platte").unwrap();
+        let (mut files, mut sum, mut space) = (0, 0, 0);
+        for i in 0..t.nodes.len() as u32 {
+            let n = &t.nodes[i as usize];
+            let there = i == ROOT || t.exists(i) && t.dir(n.parent).is_some();
+            assert_eq!(there, want.contains_key(&i) && hangs(i), "Eintrag {i}: {}", t.name(i));
+            if !there || i == ROOT || i == 0 {
+                continue;
+            }
+            let (parent, name, dir, (size, alloc, mtime, flags)) = &want[&i];
+            assert_eq!((n.parent, t.name(i), n.is_dir(), n.mtime, n.tag & (LINK | CLOUD | SHORT)), (*parent, &**name, *dir, *mtime, *flags), "Eintrag {i}");
+            assert_eq!((n.size, n.alloc), (*size, *alloc), "Eintrag {i}: {name}");
+            if !dir {
+                let ext = &t.exts[n.ext() as usize].name;
+                assert_eq!(*ext, if name.contains("ohne") || !name.contains('.') { String::new() } else { name.rsplit('.').next().unwrap().to_lowercase() });
+                files += 1;
+            }
+            sum += size;
+            space += alloc;
+        }
+        let root = t.dir(ROOT).unwrap();
+        let mft = &t.nodes[0];
+        assert!(files > 1500 && t.known.len() > 500, "{files} Dateien");
+        assert_eq!((root.files, root.size, root.alloc), (files + 1, sum + mft.size, space + mft.alloc));
+        assert!(t.known.windows(2).all(|w| w[0] < w[1]) && t.known.iter().all(|&d| t.nodes[d as usize].is_dir()));
+    }
+
+    /// Kaputte Platten: Ein Fehler ist in Ordnung, ein Absturz nicht.
+    #[test]
+    fn kaputte_platte() {
+        let mut dice = dice();
+        let mut recs = vec![vec![0; 1024]; 300];
+        recs[ROOT as usize] = record(0, true, &[basics(5, 6), named(ROOT, 3, ".")]);
+        for i in 32..300u32 {
+            let parent = if i < 60 { ROOT } else { 32 + i % 9 };
+            recs[i as usize] = record(if i % 7 == 6 { i - 1 } else { 0 }, i < 60, &[basics(i, 0x20), named(parent, 1, &format!("datei {i}.txt")), outside(0x80, false, 0, (i as u64 * 999, i as u64 * 1024), None, &[(9, 4)])]);
+        }
+        let good = disk(recs, &[true; 300]);
+        assert!(read(&good, "heil").unwrap().dir(ROOT).unwrap().files > 150);
+        let mut fine = 0;
+        for round in 0..400 {
+            let mut bad = good.clone();
+            let head = round % 2 == 0; // jede zweite Runde trifft es den Eintrag der MFT selbst
+            for _ in 0..if head { 1 + dice(3) } else { 200 } {
+                let at = if head { dice(1024) as usize } else { dice(bad.len() as u32 / 1024) as usize * 1024 + dice(400) as usize };
+                bad[at] = [0, 1, 0x7F, 0x80, 0xFF, dice(256) as u8][dice(6) as usize];
+            }
+            if let Ok(t) = read(&bad, "kaputt") {
+                fine += 1;
+                // alles einmal anfassen, was die Oberfläche anfasst
+                for i in 0..t.nodes.len() as u32 {
+                    (t.exists(i) && t.dir(t.nodes[i as usize].parent).is_some()).then(|| (t.label(i).len(), t.kids(i).len()));
+                }
+                crate::report(&t, ROOT, 4, 10, 10);
+            }
+        }
+        assert!(fine > 200, "nur {fine} ließen sich lesen");
     }
 
     #[test]

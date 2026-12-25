@@ -21,7 +21,7 @@ use rayon::prelude::*;
 use signs::Sign;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use theme::{age_of, bytes, font, kind_of, num, percent, secs, strong, Theme, AGES, FINAL, KINDS, OTHER};
@@ -160,6 +160,15 @@ fn start(path: &str, metric: Metric, old: Option<Arc<Data>>, ctx: Arc<OnceLock<e
         }
     });
     Running { path: path.to_owned(), prog, rx, since, other: false }
+}
+
+/// Was ein Thread geschickt hat, `None` = noch nichts. `Some(None)` = Er ist abgestürzt, da kommt nie mehr etwas.
+fn sent<T>(rx: &Receiver<T>) -> Option<Option<T>> {
+    match rx.try_recv() {
+        Ok(x) => Some(Some(x)),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(None),
+    }
 }
 
 /// Der Stand zum Ändern. Ein gestoppter Scan hält ihn manchmal noch einen Augenblick fest.
@@ -673,9 +682,9 @@ impl App {
             self.drives.push(d);
             self.drives.sort_by(|a, b| a.root.cmp(&b.root));
         }
-        if let Some(res) = self.run.as_ref().and_then(|r| r.rx.try_recv().ok()) {
+        if let Some(res) = self.run.as_ref().and_then(|r| sent(&r.rx)) {
             self.run = None;
-            match res {
+            match res.unwrap_or_else(|| Err("Beim Scannen ist etwas schiefgegangen, bitte noch einmal versuchen".into())) {
                 Ok(d) => self.arrive(d),
                 Err(e) => match e.strip_prefix(wiz::remote::SETUP) {
                     Some(dir) => self.plugin = Some(dir.into()),
@@ -683,9 +692,16 @@ impl App {
                 },
             }
         }
-        if let Some(res) = self.bin.as_ref().and_then(|b| b.rx.try_recv().ok()) {
+        if let Some(res) = self.bin.as_ref().and_then(|b| sent(&b.rx)) {
             let b = self.bin.take().unwrap();
-            self.removed(b.wish, res, b.job.done.load(Relaxed));
+            match res {
+                Some(res) => self.removed(b.wish, res, b.job.done.load(Relaxed)),
+                None => {
+                    // was wirklich weg ist, weiß nur die Platte
+                    self.reload();
+                    self.say("Beim Löschen ist etwas schiefgegangen", true);
+                }
+            }
         }
         if let Some(e) = self.tidy.poll(self.data.as_ref().map(|d| &d.tree)) {
             self.say(e, true);
@@ -2934,6 +2950,19 @@ mod tests {
         assert!(!look(&mut s, false).1, "nur einmal");
         long(&mut s, true); // wer zusieht, braucht kein Blinken
         assert!(!look(&mut s, true).1);
+    }
+
+    /// Stürzt der Scan ab, bleibt der alte Stand stehen, und es geht weiter.
+    #[test]
+    fn scan_abgestuerzt() {
+        let mut s = Stage::new("absturz");
+        s.app.run = Some(Running { path: "D:\\".into(), prog: Default::default(), rx: channel().1, since: Instant::now(), other: true });
+        s.step(vec![]);
+        assert!(s.app.run.is_none() && s.app.note.as_ref().is_some_and(|n| n.1 && n.0.contains("schiefgegangen")));
+        let version = s.app.version;
+        s.key(K::F5);
+        s.settle();
+        assert_eq!(s.app.version, version + 1);
     }
 
     /// Ausschneiden, im Explorer einfügen, zurück zu wiz: Der neue Stand kommt von selbst.
