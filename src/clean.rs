@@ -45,6 +45,7 @@ struct Places {
 
 const CACHE: (&str, &str) = ("Zwischenspeicher von Programmen", "Browser und Programme legen ihn neu an. Vorher schließen, sonst in Benutzung");
 const PACKAGES: (&str, &str) = ("Paketspeicher für Entwickler", "npm, pip, Cargo und andere laden beim nächsten Bau wieder aus dem Internet");
+const MODELS: (&str, &str) = ("KI-Modelle im Zwischenspeicher", "Hugging Face, PyTorch und Whisper laden sie beim nächsten Gebrauch wieder herunter");
 const DUMPS: (&str, &str) = ("Absturzberichte", "Hilft nur, solange jemand den Absturz untersucht");
 const BIN: (&str, &str) = ("Papierkorb", "Gelöschtes, das noch Platz belegt. Von hier ist es endgültig weg");
 
@@ -66,13 +67,25 @@ const PLACES: &[Places] = &[
         age: 0,
         ext: &[],
         at: &[
-            "Users/*/AppData/Local/*/*/User Data/*/Cache|Code Cache|GPUCache|DawnGraphiteCache|DawnWebGPUCache",
-            "Users/*/AppData/Local/*/*/User Data/GrShaderCache|GraphiteDawnCache|ShaderCache",
             "Users/*/AppData/Local/Mozilla/Firefox/Profiles/*/cache2",
+            // nur das Gehörte, die Downloads liegen in Storage
+            "Users/*/AppData/Local/Spotify/Data",
+            "Users/*/AppData/Local/Packages/SpotifyAB.SpotifyMusic_zpdnekdrzrea0/LocalCache/Spotify/Data",
+            "Users/*/AppData/Local/JetBrains/*/caches|index",
+            "Users/*/AppData/Roaming/Adobe/Common/Media Cache|Media Cache Files|Peak Files",
             // nicht alles darin: Unter Content.Outlook liegen geöffnete Anhänge
             "Users/*/AppData/Local/Microsoft/Windows/INetCache/IE|Low",
-            "Users/*/AppData/Roaming/*/Code Cache|GPUCache|CachedData|CachedExtensionVSIXs",
+            "Users/*/AppData/Roaming/*/CachedData|CachedExtensionVSIXs",
         ],
+    },
+    Places {
+        name: "Daten von FiveM-Servern",
+        hint: "Kommen beim nächsten Verbinden wieder. Alte Clips aus dem Rockstar Editor gehen danach nicht mehr",
+        how: How::Empty,
+        age: 0,
+        ext: &[],
+        // nui-storage nicht: Dort merken sich die Server Einstellungen
+        at: &["Users/*/AppData/Local/FiveM/FiveM.app/data/server-cache-priv", "Users/*/AppData/Local/RedM/RedM.app/data/server-cache-priv"],
     },
     Places {
         name: "Zwischenspeicher der Grafikkarte",
@@ -96,7 +109,11 @@ const PLACES: &[Places] = &[
         ext: &[],
         at: &[
             "Users/*/AppData/Local/npm-cache|pnpm-cache|go-build",
-            "Users/*/AppData/Local/pip|Yarn|uv/Cache",
+            "Users/*/AppData/Local/pip|Yarn|uv|electron|electron-builder|node-gyp/Cache",
+            "Users/*/AppData/Local/vcpkg/archives",
+            "Users/*/AppData/Local/zig",
+            "Users/*/.bun/install/cache",
+            "Users/*/go/pkg/mod",
             "Users/*/AppData/Local/NuGet/v3-cache|plugins-cache",
             "Users/*/AppData/Local/Composer",
             "Users/*/AppData/Local/UnrealEngine/Common/DerivedDataCache",
@@ -104,6 +121,14 @@ const PLACES: &[Places] = &[
             "Users/*/.gradle/caches",
             "Users/*/.cargo/registry/cache|src",
         ],
+    },
+    Places {
+        name: MODELS.0,
+        hint: MODELS.1,
+        how: How::Empty,
+        age: 0,
+        ext: &[],
+        at: &["Users/*/.cache/huggingface/hub|xet|datasets", "Users/*/.cache/torch/hub", "Users/*/.cache/whisper"],
     },
     Places {
         name: DUMPS.0,
@@ -127,12 +152,24 @@ const PLACES: &[Places] = &[
         at: &["Users/*/Downloads/*"],
     },
     Places {
+        name: "Ausgepackte Grafiktreiber",
+        hint: "Älter als einen Monat. Gebraucht nur zum Installieren, NVIDIA bietet sie weiter zum Herunterladen an",
+        how: How::Delete,
+        age: 30,
+        ext: &[],
+        at: &["NVIDIA/DisplayDriver/*"],
+    },
+    Places {
         name: "Reste von Windows-Updates",
         hint: "Entfernt nur die Speicherbereinigung von Windows",
         how: How::Windows,
         age: 0,
         ext: &[],
-        at: &["Windows.old|$WINDOWS.~BT|$Windows.~WS", "Windows/SoftwareDistribution/Download"],
+        at: &[
+            "Windows.old|$WINDOWS.~BT|$Windows.~WS",
+            "Windows/SoftwareDistribution/Download|DeliveryOptimization",
+            "Windows/ServiceProfiles/NetworkService/AppData/Local/Microsoft/Windows/DeliveryOptimization/Cache",
+        ],
     },
 ];
 
@@ -147,6 +184,7 @@ const PLACES: &[Places] = &[
         ext: &[],
         at: &["home/*/.cache/pip|go-build|yarn|uv|pnpm", "home/*/.npm/_cacache", "home/*/.nuget/packages", "home/*/.gradle/caches", "home/*/.cargo/registry/cache|src", "var/cache/apt|dnf|libdnf5|pacman|zypp"],
     },
+    Places { name: MODELS.0, hint: MODELS.1, how: How::Empty, age: 0, ext: &[], at: &["home/*/.cache/huggingface/hub|xet|datasets", "root/.cache/huggingface/hub|xet|datasets"] },
     Places { name: CACHE.0, hint: CACHE.1, how: How::Empty, age: 0, ext: &[], at: &["home/*/.cache/*", "root/.cache/*"] },
     Places { name: DUMPS.0, hint: DUMPS.1, how: How::Delete, age: 0, ext: &[], at: &["var/crash/*", "var/lib/systemd/coredump/*"] },
 ];
@@ -201,6 +239,26 @@ pub fn foreign(t: &Tree, mut i: u32, also: &HashSet<u32>) -> bool {
     false
 }
 
+/// Zwischenspeicher von Chrome und allem, was darauf aufbaut, also auch WhatsApp, Teams oder Steam.
+/// Am Namen und am Inhalt erkannt, „Cache“ allein könnte alles Mögliche sein.
+fn browser(t: &Tree, i: u32) -> bool {
+    let inside = match t.name(i) {
+        "Cache" => "Cache_Data",
+        "Code Cache" => "js",
+        "GPUCache" | "DawnCache" | "DawnGraphiteCache" | "DawnWebGPUCache" | "GrShaderCache" | "GraphiteDawnCache" | "ShaderCache" => "data_0",
+        _ => return false,
+    };
+    // wo Programme ihre Daten haben. Was unter Temp liegt, zeigt schon die Gruppe dafür
+    let home = if cfg!(windows) { "AppData" } else { ".config" };
+    let mut way: Vec<&str> = t.root_path.components().filter_map(|c| c.as_os_str().to_str()).collect();
+    let mut up = i;
+    while up != t.root {
+        up = t.nodes[up as usize].parent;
+        way.push(t.name(up));
+    }
+    has(t, i, |n| n == inside) && way.contains(&home) && !way.iter().any(|n| same(n, "Temp"))
+}
+
 /// Ordner in Programmierprojekten, am Namen und an den Nachbarn erkannt. 0 = Bibliotheken, 1 = Bauergebnis, 2 = Spiele
 fn project(t: &Tree, i: u32) -> Option<usize> {
     let name = t.name(i);
@@ -239,18 +297,20 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
         let old = |i: &u32| p.age == 0 || !t.partly(*i) && t.mtime(*i) > 0 && t.mtime(*i) < now.saturating_sub(p.age * DAY);
         // im Papierkorb hat jeder Benutzer seinen eigenen Ordner, und `$I…` sind nur die Notizen zu `$R…`
         let bin = cfg!(windows) && p.name == BIN.0;
+        // neben den Modellen von Hugging Face liegt die Anmeldung
+        let login = |i: &u32| cfg!(not(windows)) && p.name == CACHE.0 && t.name(*i) == "huggingface";
         let mine = |i: &u32| !bin || t.name(t.nodes[*i as usize].parent) == sys::sid() && t.name(*i).starts_with("$R");
         let kind = |i: &u32| p.ext.is_empty() || !t.is_dir(*i) && p.ext.iter().any(|e| t.exts.get(t.nodes[*i as usize].ext() as usize).is_some_and(|x| x.name == *e));
-        let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(i) && kind(i) && mine(i) && taken.insert(*i)).collect();
+        let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(i) && kind(i) && mine(i) && !login(i) && taken.insert(*i)).collect();
         groups.push(Group { name: p.name, hint: p.hint, how: p.how, ids, sum: 0 });
     }
-    // Chrome und seine Verwandten nennen ihren Speicher nur „Cache“, das könnte alles Mögliche sein
-    let chromium = locate(t, "Users/*/AppData/Roaming/*/Cache").into_iter().filter(|&i| has(t, i, |n| n == "Cache_Data") && taken.insert(i)).collect::<Vec<_>>();
-    if let Some(g) = groups.iter_mut().find(|g| g.name == CACHE.0) {
-        g.ids.extend(chromium);
-    }
-    let mut found: Vec<(u32, usize)> = t.known.par_iter().with_min_len(4096).filter(|&&i| i != t.root && t.dir(i).is_some()).filter_map(|&i| Some((i, project(t, i)?))).collect();
+    const BROWSER: usize = PROJECTS.len();
+    let kind = |i| if browser(t, i) { Some(BROWSER) } else { project(t, i) };
+    let mut found: Vec<(u32, usize)> = t.known.par_iter().with_min_len(4096).filter(|&&i| i != t.root && t.dir(i).is_some()).filter_map(|&i| Some((i, kind(i)?))).collect();
     found.retain(|f| taken.insert(f.0));
+    if let Some(g) = groups.iter_mut().find(|g| g.name == CACHE.0) {
+        g.ids.extend(found.iter().filter(|f| f.1 == BROWSER).map(|f| f.0));
+    }
     for (k, (name, hint)) in PROJECTS.into_iter().enumerate() {
         groups.push(Group { name, hint, how: How::Delete, ids: found.iter().filter(|f| f.1 == k).map(|f| f.0).collect(), sum: 0 });
     }
@@ -406,6 +466,19 @@ mod tests {
         assert_eq!(names(&half)[0].1, ["alt.tmp", "halb"]);
         half.nodes[14].tag |= crate::tree::PART;
         assert_eq!(names(&half), want);
+        // Browser-Speicher in irgendeinem Programm: nur mit dem richtigen Inhalt, und nicht unter Temp
+        let mut web = list.clone();
+        web.extend([
+            (20, 3, "Irgendwas", 0, 0), (21, 20, "Cache", 0, 0), (22, 21, "Cache_Data", 0, 0), (23, 22, "f", 3 << 20, fresh),
+            (24, 20, "Code Cache", 0, 0), (25, 24, "js", 0, 0), (26, 25, "f", 2 << 20, fresh),
+            (27, 3, "Anderes", 0, 0), (28, 27, "Cache", 0, 0), (29, 28, "wichtig", 9 << 20, fresh),
+            (30, 4, "Probe", 0, 0), (31, 30, "Cache", 0, 0), (32, 31, "Cache_Data", 0, 0), (33, 32, "f", 9 << 20, fresh),
+            // dasselbe außerhalb von AppData
+            (34, 10, "Cache", 0, 0), (35, 34, "Cache_Data", 0, 0), (36, 35, "f", 9 << 20, fresh),
+        ]);
+        let web = names(&build(r"C:\Users\ich", &web));
+        assert_eq!(web.iter().find(|g| g.0 == CACHE.0).unwrap().1, ["Cache", "Code Cache"]);
+        assert_eq!(web.len(), 3);
         // ganzes Laufwerk: derselbe Fund, eine Ebene über den Benutzern
         let mut all = vec![(1, 1, "C:", 0, 0), (40, 1, "Users", 0, 0), (41, 40, "ich", 0, 0)];
         all.extend(home.map(|(i, p, n, s, m)| (i, if p == 1 { 41 } else { p }, n, s, m)));
