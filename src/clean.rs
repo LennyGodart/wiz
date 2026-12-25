@@ -235,7 +235,8 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     let mut taken: HashSet<u32> = HashSet::new();
     for p in PLACES {
-        let old = |i: &u32| p.age == 0 || t.mtime(*i) > 0 && t.mtime(*i) < now.saturating_sub(p.age * DAY);
+        // in einem Ordner, der nicht ganz gelesen ist, kann auch etwas von heute liegen
+        let old = |i: &u32| p.age == 0 || !t.partly(*i) && t.mtime(*i) > 0 && t.mtime(*i) < now.saturating_sub(p.age * DAY);
         // im Papierkorb hat jeder Benutzer seinen eigenen Ordner, und `$I…` sind nur die Notizen zu `$R…`
         let bin = cfg!(windows) && p.name == BIN.0;
         let mine = |i: &u32| !bin || t.name(t.nodes[*i as usize].parent) == sys::sid() && t.name(*i).starts_with("$R");
@@ -398,6 +399,13 @@ mod tests {
         list.extend(home);
         assert_eq!(names(&build(r"C:\Users\ich", &list)), want);
         assert_eq!(names(&build(r"C:\Daten\ich", &list)), []);
+        // Nur zum Teil gelesen: Was in dem Ordner noch fehlt, ist vielleicht von heute
+        let mut half = list.clone();
+        half.extend([(14, 4, "halb", 0, stale), (15, 14, "c", 5 << 20, stale)]);
+        let mut half = build(r"C:\Users\ich", &half);
+        assert_eq!(names(&half)[0].1, ["alt.tmp", "halb"]);
+        half.nodes[14].tag |= crate::tree::PART;
+        assert_eq!(names(&half), want);
         // ganzes Laufwerk: derselbe Fund, eine Ebene über den Benutzern
         let mut all = vec![(1, 1, "C:", 0, 0), (40, 1, "Users", 0, 0), (41, 40, "ich", 0, 0)];
         all.extend(home.map(|(i, p, n, s, m)| (i, if p == 1 { 41 } else { p }, n, s, m)));

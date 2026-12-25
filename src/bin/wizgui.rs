@@ -2423,7 +2423,9 @@ impl App {
         let ctx = ui.ctx().clone();
         self.poll();
         // Wer ein anderes Laufwerk misst, will nicht das alte sehen. Geht es schnell, flackert auch nichts.
-        let away = self.run.as_ref().is_some_and(|r| r.other && r.since.elapsed() > Duration::from_millis(400));
+        // Eine offene Frage gehört aber noch zum alten Stand, die bleibt stehen.
+        let asked = self.ask.is_some() || self.stuck.is_some();
+        let away = !asked && self.run.as_ref().is_some_and(|r| r.other && r.since.elapsed() > Duration::from_millis(400));
         let d = self.data.clone().filter(|_| !away);
         let mut acts = Vec::new();
         self.keys(&ctx, d.as_deref(), &mut acts);
@@ -2816,6 +2818,12 @@ mod tests {
         assert!(place("D:\\ wird gescannt") < place("Videos") && place("Videos") < place("Musik") && !all.contains("Nichts"));
         place("Bisheriges zeigen");
         assert!(!all.contains("film.mp4"), "der alte Ordner ist nicht mehr zu sehen");
+        // eine Frage zum alten Stand bleibt stehen, bis sie beantwortet ist, sonst wären alle Tasten tot
+        s.app.ask = Some(Ask { ids: vec![s.app.data.as_ref().unwrap().tree.kids(0)[0]], forever: false, tidy: false });
+        s.step(vec![]);
+        assert!(texts(&s.step(vec![])).contains("in den Papierkorb legen"));
+        s.key(K::Escape);
+        assert!(s.app.ask.is_none() && s.app.run.is_some());
         // gestoppt: wieder der Stand davor
         s.key(K::Escape);
         assert!(prog.stop.load(Relaxed) && texts(&s.step(vec![])).contains("viele"));

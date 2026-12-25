@@ -709,9 +709,25 @@ impl Tree {
                 a.kid_len -= 1;
             }
         }
+        let half = self.partly(id);
         for i in all {
+            self.missing -= self.unread(i) as u64;
             self.nodes[i as usize] = Node::default();
             self.dir_ix[i as usize] = NONE;
+        }
+        // Vielleicht war das der letzte ungelesene Ordner hier, dann stimmen die Größen darüber jetzt
+        let mut p = parent;
+        while half && !self.unread(p) {
+            let Some(a) = slot(self, p).map(|d| self.dirs[d as usize]) else { break };
+            let list = &self.kids.ids.get_mut()[a.kid_start as usize..][..a.kid_len as usize];
+            if list.iter().any(|&k| self.nodes[k as usize].tag & PART != 0) {
+                break;
+            }
+            self.nodes[p as usize].tag &= !PART;
+            if p == self.root {
+                break;
+            }
+            p = self.nodes[p as usize].parent;
         }
         let nodes = &self.nodes;
         self.biggest.retain(|&b| nodes[b as usize].name != 0);

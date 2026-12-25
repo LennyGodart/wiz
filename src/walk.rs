@@ -177,7 +177,7 @@ fn list(path: &str, parent: u32, all: &Shared, known: Option<&dyn Fn(u64, &str) 
     }
     let tops = matches!(sum, Sum::Top).then(|| all.prog.tops.get_or_init(|| dirs.iter().map(|d| (d.2.clone(), AtomicU64::new(0))).collect()));
     dirs.into_par_iter().enumerate().for_each(|(i, (at, _, name))| {
-        let sum = tops.map_or(sum, |t| Sum::In(&t[i].1));
+        let sum = tops.and_then(|t| t.get(i)).map_or(sum, |t| Sum::In(&t.1));
         if !list(&join(path, &name), block.first + at, all, None, sum).ok {
             all.errors.fetch_add(1, Relaxed);
         }
@@ -213,7 +213,7 @@ mod tests {
             (t, prog)
         };
         // auf einem ausgelasteten Rechner kommt das Beenden auch mal zu spät
-        let (t, prog) = (0..50).map(|_| halfway()).find(|x| x.0.missing > 0).unwrap();
+        let (mut t, prog) = (0..50).map(|_| halfway()).find(|x| x.0.missing > 0).unwrap();
         let all = 0..t.nodes.len() as u32;
         let unread: Vec<u32> = all.clone().filter(|&i| t.unread(i)).collect();
         assert!(!unread.is_empty() && unread.len() as u64 == t.missing, "{} fehlen", unread.len());
@@ -233,7 +233,19 @@ mod tests {
         #[cfg(windows)]
         assert!(t.trail.is_none() && crate::changes(&t, &Progress::default()).unwrap().is_none());
 
-        // ohne Abbruch fehlt nichts
+        // alles Unvollständige gelöscht: Der Rest stimmt wieder
+        while let Some(k) = t.kids(t.root).iter().copied().flat_map(|k| [t.kids(k), &[k]].concat()).find(|&k| t.partly(k)) {
+            let left = (0..t.nodes.len() as u32).filter(|&i| t.unread(i) && !t.is_under(i, k)).count();
+            t.remove(k);
+            assert_eq!(t.missing as usize, left);
+            assert_eq!(t.partly(t.root), t.missing > 0);
+        }
+        assert!(t.missing == 0 && (0..t.nodes.len() as u32).all(|i| !t.partly(i)));
+
+        // ohne Abbruch fehlt nichts, auch wenn derselbe Fortschritt schon für einen kleineren Ordner lief
+        let prog = Progress::default();
+        scan(d.join("0/0/0").to_str().unwrap(), &prog).unwrap();
+        assert!(scan(d.to_str().unwrap(), &prog).unwrap().missing == 0 && prog.tops.get().unwrap().len() != 9);
         let t = scan(d.to_str().unwrap(), &Progress::default()).unwrap();
         assert!(t.missing == 0 && !t.partly(t.root) && t.size(t.root) == 9000);
         std::fs::remove_dir_all(d).unwrap();
