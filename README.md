@@ -107,6 +107,7 @@ wiz reads the file list past the Windows cache, so it does not stay there either
 | Shift+Del | delete the selection for good, asks first |
 | Ctrl+Z | put back what wiz last moved to the recycle bin |
 | Ctrl+X | cut. Pasted in Explorer, Windows moves the files there |
+| Ctrl+Plus, Ctrl+Minus | make everything larger or smaller, Ctrl+0 resets |
 | F1 | all keys and search examples inside the app |
 | Esc | stop a running scan, otherwise clear search or filter |
 

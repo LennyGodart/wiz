@@ -105,6 +105,7 @@ wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt 
 | Umschalt+Entf | Auswahl endgültig löschen, mit Rückfrage |
 | Strg+Z | was wiz zuletzt in den Papierkorb gelegt hat, wieder an den alten Ort |
 | Strg+X | ausschneiden. Im Explorer eingefügt, verschiebt Windows die Dateien |
+| Strg+Plus, Strg+Minus | alles größer oder kleiner, Strg+0 stellt zurück |
 | F1 | alle Tasten und Beispiele für die Suche im Programm |
 | Esc | laufenden Scan stoppen, sonst Suche oder Filter aufheben |
 

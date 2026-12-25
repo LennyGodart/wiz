@@ -472,8 +472,9 @@ struct App {
     note: Option<(String, bool, Instant, bool)>,
     /// gelöscht, seit wiz offen ist, das Neueste zuletzt
     gone: Vec<Gone>,
-    /// wird gerade zurückgelegt
-    back: Option<(String, Receiver<Back>)>,
+    /// wird gerade zurückgelegt: Name für die Meldung, Pfad zum Auswählen
+    back: Option<(String, String, Receiver<Back>)>,
+    seek: Option<String>,
     updates: updates::Updater,
     /// so heißt das Fenster gerade
     title: String,
@@ -684,6 +685,7 @@ impl App {
             note: None,
             gone: Vec::new(),
             back: None,
+            seek: None,
             updates: updates::Updater::idle(),
             title: String::new(),
             busy: None,
@@ -797,8 +799,9 @@ impl App {
                 }
             }
         }
-        if let Some(res) = self.back.as_ref().and_then(|b| sent(&b.1)) {
-            let (name, _) = self.back.take().unwrap();
+        if let Some(res) = self.back.as_ref().and_then(|b| sent(&b.2)) {
+            let (name, first, _) = self.back.take().unwrap();
+            self.seek = res.as_ref().is_some_and(|r| r.0 > 0).then_some(first);
             self.reload();
             match res {
                 Some((_, None)) => self.say(format!("{name} wieder am alten Ort"), false),
@@ -814,18 +817,17 @@ impl App {
 
     /// `quiet`: Danach hat niemand gefragt, dann bleibt auch die Dauer des letzten Scans stehen.
     fn arrive(&mut self, a: Arrival, quiet: bool) {
-        // Sind die Nummern dieselben (in der MFT immer), bleiben Auswahl und offene Ordner. Freie
-        // Nummern werden aber neu vergeben. Dasselbe ist nur, was noch am selben Ort liegt.
-        let (mut before, mut ext, mut places) = (None, None, HashMap::new());
+        // Auswahl, offene Ordner und Ausschnitt sollen bleiben. Freie Nummern werden neu vergeben, nach
+        // einem vollen Scan meist alle: Dasselbe ist nur, was noch am selben Ort liegt.
+        let (mut before, mut ext, mut places, mut stable) = (None, None, HashMap::new(), false);
         if let Some(o) = self.data.as_ref().filter(|o| if let Arrival::Whole(d) = &a { d.path == o.path } else { true }) {
             let t = &o.tree;
             before = Some(t.alloc(t.root)).filter(|_| t.missing == 0);
-            if !matches!(&a, Arrival::Whole(d) if d.tree.mark.is_none() || t.mark.is_none()) {
-                let all = self.open.iter().chain(&self.more).chain(self.tidy.marks()).chain(&self.sel).chain(&self.anchor).chain([&self.root]).chain(self.trip.iter().flatten());
-                places = all.filter(|&&i| t.exists(i)).map(|&i| (i, (t.is_dir(i), t.label(i)))).collect();
-                if let Focus::Ext(e) = self.focus {
-                    ext = Some(t.exts[e as usize].name.clone()); // auch Endungen werden neu nummeriert
-                }
+            stable = !matches!(&a, Arrival::Whole(d) if d.tree.mark.is_none() || t.mark.is_none());
+            let all = self.open.iter().chain(&self.more).chain(self.tidy.marks()).chain(&self.sel).chain(&self.anchor).chain([&self.root]).chain(self.trip.iter().flatten());
+            places = all.filter(|&&i| t.exists(i)).map(|&i| (i, (t.is_dir(i), t.label(i)))).collect();
+            if let Focus::Ext(e) = self.focus {
+                ext = Some(t.exts[e as usize].name.clone()); // auch Endungen werden neu nummeriert
             }
         }
         match a {
@@ -858,19 +860,20 @@ impl App {
             self.before = before.filter(|_| t.missing == 0);
         }
         let same = |i: u32| places.get(&i).is_some_and(|(dir, path)| t.exists(i) && t.is_dir(i) == *dir && t.label(i) == *path);
-        self.open.retain(|&i| same(i) && t.dir(i).is_some());
-        self.sel = self.sel.filter(|&i| same(i));
-        self.anchor = self.anchor.filter(|&i| same(i));
-        self.more.retain(|&i| same(i));
-        self.trip.iter_mut().for_each(|way| way.retain(|&i| same(i)));
-        if places.is_empty() {
-            self.tidy.reset();
+        // Nach dem Pfad suchen dauert. Tausende Einträge auf einmal hat nur „alles auswählen“
+        let few = places.len() <= 2000;
+        let to = |i: u32| if same(i) { Some(i) } else { places.get(&i).filter(|_| few).and_then(|(dir, path)| t.find(path).filter(|&n| t.is_dir(n) == *dir)) };
+        self.open = self.open.iter().filter_map(|&i| to(i)).filter(|&i| t.dir(i).is_some()).collect();
+        self.sel = self.sel.and_then(to);
+        self.anchor = self.anchor.and_then(to);
+        self.more = self.more.iter().filter_map(|&i| to(i)).collect();
+        self.trip = std::mem::take(&mut self.trip).map(|way| way.into_iter().filter_map(to).collect());
+        if stable {
+            self.tidy.keep(same);
         } else {
-            self.tidy.keep(&same);
+            self.tidy.reset();
         }
-        if !same(self.root) || t.dir(self.root).is_none() {
-            self.root = t.root;
-        }
+        self.root = to(self.root).filter(|&r| t.dir(r).is_some()).unwrap_or(t.root);
         self.focus = match self.focus {
             Focus::Ext(_) => ext.and_then(|name| t.exts.iter().position(|x| x.name == name)).map_or(Focus::All, |i| Focus::Ext(i as u32)),
             f => if places.is_empty() { Focus::All } else { f },
@@ -887,6 +890,11 @@ impl App {
             }
         }
         self.changed();
+        // eben zurückgeholt: gleich auswählen
+        if let Some(i) = self.seek.take_if(|_| !quiet).and_then(|p| t.find(&p)) {
+            self.pick(Some(i));
+            self.reveal(i);
+        }
     }
 
     /// Baum hat sich geändert: alles Abgeleitete neu rechnen.
@@ -1204,7 +1212,7 @@ impl App {
                     return;
                 }
                 let Some(g) = self.gone.pop() else { return self.say("In diesem Fenster kam noch nichts in den Papierkorb", false) };
-                self.put_back(ctx, g.name, move || remove::undo(&g.paths, g.since));
+                self.put_back(ctx, g.name, g.paths[0].clone(), move || remove::undo(&g.paths, g.since));
             }
             Act::Restore(ids) => {
                 let Some(d) = self.data.clone().filter(|_| !self.moving() && self.run.is_none()) else { return };
@@ -1215,7 +1223,7 @@ impl App {
                     [one] => one.1.clone(),
                     _ => format!("{} Einträge", num(list.len() as u64)),
                 };
-                self.put_back(ctx, name, move || {
+                self.put_back(ctx, name, list[0].1.clone(), move || {
                     let (mut n, mut bad) = (0, None);
                     for (note, to) in list {
                         match remove::restore(note.as_ref(), &to) {
@@ -2489,7 +2497,7 @@ impl App {
         self.bin = Some(Deleting { wish: w, since, job, rx });
     }
 
-    fn put_back(&mut self, ctx: &egui::Context, name: String, work: impl FnOnce() -> Back + Send + 'static) {
+    fn put_back(&mut self, ctx: &egui::Context, name: String, first: String, work: impl FnOnce() -> Back + Send + 'static) {
         self.hush();
         self.note = None;
         let ((tx, rx), c) = (channel(), ctx.clone());
@@ -2497,7 +2505,7 @@ impl App {
             let _ = tx.send(work());
             c.request_repaint();
         });
-        self.back = Some((name, rx));
+        self.back = Some((name, first, rx));
     }
 
     /// `done`: so viele Dateien sind weg.
@@ -2645,6 +2653,8 @@ impl App {
             let ids = self.picked(t);
             if ids.iter().any(|&i| removable(t, i)) {
                 acts.push(Act::Ask(Ask { ids, forever: shift, tidy: false }));
+            } else {
+                self.say(if t.is_remote() { "Auf Servern löscht wiz nichts" } else { "Grundordner des Systems, das eigene Benutzerverzeichnis und den gescannten Ordner löscht wiz nicht als Ganzes" }, false);
             }
         }
         if cut && !shift && cfg!(windows) {
@@ -3460,6 +3470,51 @@ mod tests {
         assert_eq!((t.exists(a), t.exists(b), t.exists(c), s.app.more.len()), (false, false, true, 0));
     }
 
+    /// Auch wenn alles neu gelesen wird und neue Nummern bekommt: Ausschnitt, Auswahl und offene
+    /// Ordner bleiben, wo es sie noch gibt.
+    #[test]
+    fn ansicht_bleibt_beim_neulesen() {
+        let mut s = Stage::set("ansicht", |d| {
+            for i in 0..40 {
+                std::fs::create_dir_all(d.join(format!("a{i:02}/b"))).unwrap();
+                std::fs::write(d.join(format!("a{i:02}/b/c.bin")), vec![1; 9000]).unwrap();
+            }
+        });
+        let (gross, innen, film, klein) = (s.id("gross"), s.id("innen"), s.id("film.mp4"), s.id("klein"));
+        s.app.go(gross);
+        s.app.go(innen);
+        s.app.pick(Some(film));
+        s.app.open.extend([gross, innen, klein]);
+        s.app.more = [s.id("ton.mp3")].into();
+        s.app.focus = Focus::Ext(s.app.data.as_ref().unwrap().tree.nodes[film as usize].ext() as u32);
+        s.settle();
+        for i in 0..40 {
+            std::fs::remove_dir_all(s.dir.join(format!("a{i:02}"))).unwrap();
+        }
+        std::fs::remove_dir_all(s.dir.join("klein")).unwrap();
+        let path = s.app.data.as_ref().unwrap().path.clone();
+        s.app.act(&s.ctx.clone(), Act::Full(path));
+        s.settle();
+        let (now, t) = ([s.id("gross"), s.id("innen"), s.id("film.mp4"), s.id("ton.mp3")], &s.app.data.as_ref().unwrap().tree);
+        assert_eq!((s.app.root, s.app.sel, s.app.more.clone()), (now[1], Some(now[2]), [now[3]].into()));
+        assert_eq!(s.app.open, [t.root, now[0], now[1]].into());
+        assert_eq!(s.app.trip[0], [t.root, now[0]]);
+        assert!(matches!(s.app.focus, Focus::Ext(e) if t.exts[e as usize].name == "mp4"));
+        for i in [t.root, now[0], now[2]] {
+            assert_eq!(t.find(&t.label(i)), Some(i));
+        }
+        let root = t.label(t.root);
+        for no in ["", "x", &format!("{root}x"), &format!("{root}{}gibt es nicht", std::path::MAIN_SEPARATOR)] {
+            assert_eq!(t.find(no), None, "{no}");
+        }
+        // der Ordner, den die Karte zeigt, ist weg
+        std::fs::remove_dir_all(s.dir.join("gross/innen")).unwrap();
+        let path = s.app.data.as_ref().unwrap().path.clone();
+        s.app.act(&s.ctx.clone(), Act::Full(path));
+        s.settle();
+        assert_eq!((s.app.root, s.app.sel), (s.app.data.as_ref().unwrap().tree.root, None));
+    }
+
     /// Nach dem Rescan darf eine freie Nummer nicht an der Auswahl hängen bleiben.
     #[test]
     fn auswahl_zeigt_nie_auf_etwas_anderes() {
@@ -3481,7 +3536,7 @@ mod tests {
         let t = &s.app.data.as_ref().unwrap().tree;
         let mut names: Vec<&str> = s.app.picked(t).iter().map(|&i| t.name(i)).collect();
         names.sort();
-        let left: Vec<String> = if t.follows { (10..15).map(|i| format!("alt{i}.txt")).collect() } else { vec![] };
+        let left: Vec<String> = (10..15).map(|i| format!("alt{i}.txt")).collect();
         assert_eq!(names, left);
         assert!(!cfg!(windows) || t.follows);
         // zugeklappt oder in einem anderen Reiter ist nichts mehr heimlich ausgewählt
@@ -3626,7 +3681,7 @@ mod tests {
         wait(&mut s);
         assert_eq!(s.app.note.as_ref().unwrap().0, "TEXT.txt wieder am alten Ort");
         assert!(s.dir.join("klein/text.txt").exists() && !s.dir.join("gross/ton.mp3").exists() && s.app.gone.len() == 1);
-        s.id("text.txt");
+        assert_eq!(s.app.sel, Some(s.id("text.txt")));
         // der Knopf neben der Meldung das andere
         s.app.say("ton.mp3 liegt im Papierkorb", false);
         s.app.note.as_mut().unwrap().3 = true;

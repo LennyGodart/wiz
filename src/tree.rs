@@ -381,6 +381,13 @@ impl Tree {
         s
     }
 
+    /// Der Eintrag mit diesem Pfad, geschrieben wie bei `label`.
+    pub fn find(&self, path: &str) -> Option<u32> {
+        let cut = if cfg!(windows) && !self.is_remote() { '\\' } else { '/' };
+        let below = path.strip_prefix(&self.label(self.root)).filter(|r| r.is_empty() || r.starts_with(cut) || self.label(self.root).ends_with(cut))?;
+        below.split(cut).filter(|p| !p.is_empty()).try_fold(self.root, |i, name| self.kids(i).iter().copied().find(|&k| self.name(k) == name))
+    }
+
     pub fn is_under(&self, mut i: u32, anc: u32) -> bool {
         for _ in 0..4096 {
             if i == anc {

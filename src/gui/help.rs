@@ -21,6 +21,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Umschalt+Entf", "endgültig löschen"),
     ("Strg+Z", "zuletzt Gelöschtes aus dem Papierkorb holen"),
     ("Esc", "Scan stoppen, sonst Suche leeren"),
+    ("Strg+Plus, Strg+Minus", "alles größer oder kleiner"),
     ("F1", "diese Hilfe"),
 ];
 const MOUSE: &[(&str, &str)] = &[
