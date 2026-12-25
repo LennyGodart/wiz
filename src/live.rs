@@ -58,8 +58,9 @@ fn decode(buf: &[u8], out: &mut Vec<Change>) {
     }
 }
 
-/// Alle Meldungen ab `from` und die neue Position.
-fn changes(d: &Device, id: u64, from: u64) -> Result<(Vec<Change>, u64), String> {
+/// Alle Meldungen ab `from` bis mindestens `end` und die neue Position. Wird ohne Pause geschrieben, käme sonst nie
+/// ein Ende. Was danach kam, holt der nächste Rescan.
+fn changes(d: &Device, id: u64, from: u64, end: u64) -> Result<(Vec<Change>, u64), String> {
     let ev = Event::new()?;
     let (mut out, mut pos, mut buf) = (Vec::new(), from, vec![0u8; 1 << 20]);
     loop {
@@ -73,7 +74,7 @@ fn changes(d: &Device, id: u64, from: u64) -> Result<(Vec<Change>, u64), String>
         }
         let next = u64le(&buf, 0);
         decode(&buf[..n], &mut out);
-        if n == 8 || next == pos {
+        if n == 8 || next == pos || next >= end {
             return Ok((out, next));
         }
         pos = next;
@@ -139,7 +140,12 @@ fn fetch(d: &Device, ev: &Event, v: &Volume, (id, was): (u32, u32), w: &mut Name
             let runs = ntfs::attr_runs(rec, o, l).ok_or_else(|| format!("Eintrag {id}: Liste unlesbar"))?;
             Some(v.read_runs(&runs, (u64le(rec, o + 0x30) as usize).min(1 << 20))?)
         };
-        for (_, _, r) in ntfs::attr_list(&list.unwrap_or_default()) {
+        let list = list.unwrap_or_default();
+        // Der Eintrag selbst steht immer mit darin. Sonst ist die Liste noch nicht auf der Platte angekommen
+        if ntfs::attr_list(&list).iter().all(|x| x.2 != id as u64) {
+            return Err(format!("Eintrag {id}: Liste noch nicht geschrieben"));
+        }
+        for (_, _, r) in ntfs::attr_list(&list) {
             if r != id as u64 && !more.contains(&r) {
                 more.push(r);
             }
@@ -272,7 +278,8 @@ impl Live {
 
     /// Alles seit dem letzten Aufruf, frisch aus dem Speicher von Windows. `old`: was schon bekannt ist.
     pub fn pull(&mut self, v: &Volume, old: &[Node], arena: &Arena, table: &ExtTable) -> Result<Vec<(u32, Node)>, String> {
-        let (list, next) = changes(&self.dev, self.mark.journal, self.mark.next)?;
+        let end = query(&self.dev)?.next;
+        let (list, next) = changes(&self.dev, self.mark.journal, self.mark.next, end)?;
         let ids = self.mark.due(&list, self.since);
         let ups = fetch_all(&self.dev, v, &ids, old, arena, table)?;
         (self.mark.next, self.since) = (next, 0);

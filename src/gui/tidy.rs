@@ -1386,15 +1386,21 @@ mod tests {
         assert!(s.app.tidy.sets().is_empty());
     }
 
-    /// Aus dem zweiten Ordner wird eine Verknüpfung auf den ersten: dann gibt es nur noch eine Datei.
+    /// Aus dem einen Ordner wird eine Verknüpfung auf den anderen: dann gibt es nur noch eine Datei.
     #[test]
     fn zwei_wege_zur_selben_datei() {
-        let mut s = pair("wege");
+        selbe_datei("wege1", false, "Nichts gelöscht. Von 1 Datei hat sich die andere Kopie geändert, darum bleiben sie");
+        selbe_datei("wege2", true, "Nichts gelöscht. 1 Eintrag bleibt: der Weg dorthin führt jetzt durch eine Verknüpfung, bitte neu scannen");
+    }
+
+    /// `own`: Der Ordner der Datei, die weg soll, wird zur Verknüpfung, sonst der andere.
+    fn selbe_datei(name: &str, own: bool, says: &str) {
+        let mut s = pair(name);
         s.app.tidy.mark(Line::Set(0, false), true);
         let t = &s.app.data.as_ref().unwrap().tree;
         let ids = s.app.tidy.chosen(t);
         let up = t.nodes[ids[0] as usize].parent;
-        let (from, to) = if t.name(up) == "eins" { ("eins", "zwei") } else { ("zwei", "eins") };
+        let (from, to) = if (t.name(up) == "eins") == own { ("eins", "zwei") } else { ("zwei", "eins") };
         std::fs::remove_dir_all(s.dir.join(from)).unwrap();
         #[cfg(windows)]
         {
@@ -1408,7 +1414,7 @@ mod tests {
         s.app.act(&ctx, Act::Delete(Ask { ids, forever: true, tidy: true }));
         finish_delete(&mut s);
         assert!(s.dir.join(to).join("a.mov").exists());
-        assert_eq!(s.app.note.as_ref().unwrap().0, "Nichts gelöscht. Von 1 Datei hat sich die andere Kopie geändert, darum bleiben sie");
+        assert_eq!(s.app.note.as_ref().unwrap().0, says);
         std::fs::remove_dir(s.dir.join(from)).or_else(|_| std::fs::remove_file(s.dir.join(from))).unwrap();
     }
 

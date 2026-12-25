@@ -403,9 +403,10 @@ impl Wish {
 }
 
 /// Mehrere Dinge löschen. Was nicht geht, wird nur gezählt.
-fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
+fn clear(list: &[Target], root: &std::path::Path, forever: bool, job: &Job) -> Report {
     let (mut bad, mut kept, mut gone, mut unfit, mut lost) = (None, 0, 0, Vec::new(), 0);
     // Ist die andere inzwischen weg oder verändert, wäre das hier die letzte
+    let away = remove::rerouted(list.iter().map(|x| x.path.as_str()), root);
     let last = |x: &Target| x.proof.as_ref().is_some_and(|p| !p.holds(&x.path, &job.stop));
     // Einzelne Dateien kommen gemeinsam in den Papierkorb, das ist viel schneller. Von zwei gleichen darf dabei
     // nie auch die andere auf der Liste stehen: Geprüft wird ja, bevor eine von beiden weg ist. Aus demselben
@@ -416,7 +417,7 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
         if job.stop.load(Relaxed) {
             break;
         }
-        let part: Vec<&Target> = part.iter().filter(|x| !x.inside && x.note.is_none() && match &x.proof { None | Some(Proof::Old(_)) => true, Some(Proof::Twin(_, _, keep, _)) => !all.contains(keep.as_str()), Some(Proof::Archive(_)) => false } && !last(x)).collect();
+        let part: Vec<&Target> = part.iter().filter(|x| !x.inside && !away.contains(x.path.as_str()) && x.note.is_none() && match &x.proof { None | Some(Proof::Old(_)) => true, Some(Proof::Twin(_, _, keep, _)) => !all.contains(keep.as_str()), Some(Proof::Archive(_)) => false } && !last(x)).collect();
         let batch = remove::all_to_bin(&part.iter().map(|x| (x.path.as_str(), x.size)).collect::<Vec<_>>());
         for x in part.iter().zip(batch.gone).filter_map(|(x, done)| done.then_some(x)) {
             quick.insert(&x.path);
@@ -428,9 +429,13 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
     }
     gone += quick.len();
     for x in list.iter().filter(|x| !quick.contains(x.path.as_str())) {
+        if away.contains(x.path.as_str()) {
+            unfit.push(remove::REROUTED.into());
+            continue;
+        }
         if last(x) && !job.stop.load(Relaxed) {
             match x.proof {
-                Some(Proof::Old(_)) => unfit.push("daran hat sich inzwischen etwas geändert".into()),
+                Some(Proof::Old(_)) => unfit.push("es ist neuer, als es aussieht, oder daran hat sich etwas geändert".into()),
                 _ => kept += 1,
             }
             continue;
@@ -573,9 +578,13 @@ struct App {
     bin: Option<Deleting>,
     stuck: Option<Stuck>,
     /// zur offenen Rückfrage: was der Papierkorb dort fasst und was schon darin liegt, sobald bekannt
-    room: Arc<OnceLock<(u64, u64)>>,
+    room: Arc<OnceLock<Option<(u64, u64)>>>,
+    /// seit wann danach gefragt wird
+    asking: Option<Instant>,
     /// ebenso: was davon geschützt ist und bleibt, als Satz
     spared: String,
+    /// was man über das Gewählte wissen sollte
+    wary: String,
     /// Ordner des Plugins, das in Shellport noch fehlt
     plugin: Option<String>,
     /// Meldung unten, ob es ein Fehler ist, seit wann, und ob „Rückgängig“ danebensteht
@@ -853,7 +862,9 @@ impl App {
             bin: None,
             stuck: None,
             room: Default::default(),
+            asking: None,
             spared: String::new(),
+            wary: String::new(),
             plugin: None,
             note: None,
             gone: Vec::new(),
@@ -1406,6 +1417,7 @@ impl App {
             }
             Act::Ask(mut a) => {
                 self.spared.clear();
+                self.wary.clear();
                 if let Some(d) = self.data.clone() {
                     let t = &d.tree;
                     let (ids, stay): (Vec<u32>, Vec<u32>) = a.ids.iter().filter(|&&i| t.exists(i)).partition(|&&i| removable(t, i));
@@ -1415,21 +1427,26 @@ impl App {
                         (_, [one]) => self.spared = format!(" {} ist geschützt und bleibt.", t.label(*one)),
                         _ => self.spared = format!(" {} weitere sind geschützt und bleiben.", num(stay.len() as u64)),
                     }
+                    let wary: Vec<String> = ids.iter().filter_map(|&i| wiz::known::about(t, i)).filter(|x| x.contains("löschen")).collect();
+                    self.wary = match &wary[..] {
+                        [] => String::new(),
+                        [one] => one.clone(),
+                        [one, more @ ..] => format!("{one}. Dazu noch {} mit so einem Hinweis", num(more.len() as u64)),
+                    };
                     a.ids = ids;
                 }
                 // Hier gilt, was die Gruppe sagt: manche Ordner nur leeren, von gleichen Dateien eine behalten
                 a.tidy |= self.tab == Tab::Tidy && a.ids.iter().all(|&i| self.tidy.lists(i));
                 // was schon im Papierkorb liegt, kann nur noch ganz weg
                 a.forever |= self.data.as_ref().is_some_and(|d| a.ids.iter().any(|&i| d.tree.exists(i) && clean::note(&d.tree, i).is_some()));
-                self.room = Default::default();
+                (self.room, self.asking) = (Default::default(), None);
                 #[cfg(all(windows, not(test)))]
                 if let Some(d) = self.data.as_ref().filter(|d| a.bin() && a.ids.first().is_some_and(|&i| d.tree.exists(i))) {
                     let (path, room, c) = (d.tree.label(a.ids[0]), self.room.clone(), ctx.clone());
+                    self.asking = Some(Instant::now());
                     std::thread::spawn(move || {
-                        if let Some(x) = sys::bin_room(&path) {
-                            let _ = room.set(x);
-                            c.request_repaint();
-                        }
+                        let _ = room.set(sys::bin_room(&path));
+                        c.request_repaint();
                     });
                 }
                 (self.ask, self.stuck) = (Some(a), None);
@@ -2680,13 +2697,20 @@ impl App {
     fn bin_says(&self, t: &Tree, ids: &[u32]) -> (bool, Option<String>) {
         let one = |&i: &u32| t.alloc(i).max(t.size(i));
         let size: u64 = ids.iter().map(one).sum();
-        match self.room.get() {
+        match self.room.get().copied().flatten() {
             Some((0, _)) => (false, Some("An diesem Ort gibt es keinen Papierkorb, es geht nur endgültig.".into())),
-            Some(&(most, _)) if ids.iter().all(|i| one(i) >= most) => (false, Some(format!("Der Papierkorb fasst hier höchstens {}, es geht nur endgültig.", bytes(most)))),
-            Some(&(most, _)) if size >= most => (true, Some(format!("Zusammen ist das mehr, als der Papierkorb fasst (höchstens {}). Ein Teil davon wäre endgültig weg.", bytes(most)))),
-            Some(&(most, used)) if used + size > most => (true, Some(format!("Im Papierkorb liegen schon {}, er fasst höchstens {}. Windows wirft dafür das Älteste darin endgültig weg.", bytes(used), bytes(most)))),
+            Some((most, _)) if ids.iter().all(|i| one(i) >= most) => (false, Some(format!("Der Papierkorb fasst hier höchstens {}, es geht nur endgültig.", bytes(most)))),
+            Some((most, _)) if size >= most => (true, Some(format!("Zusammen ist das mehr, als der Papierkorb fasst (höchstens {}). Ein Teil davon wäre endgültig weg.", bytes(most)))),
+            Some((most, used)) if used + size > most => (true, Some(format!("Im Papierkorb liegen schon {}, er fasst höchstens {}. Windows wirft dafür das Älteste darin endgültig weg.", bytes(used), bytes(most)))),
             _ => (true, None),
         }
+    }
+
+    /// Bei vollem Papierkorb braucht Windows einen Moment für die Antwort. Vorher soll niemand etwas hineinlegen, vor
+    /// dem wiz gleich warnen wird. Kommt nach drei Sekunden nichts, geht es auch ohne.
+    fn bin_unknown(&self, ctx: &egui::Context) -> bool {
+        let wait = self.asking.filter(|_| self.room.get().is_none()).and_then(|t| Duration::from_secs(3).checked_sub(t.elapsed()));
+        wait.inspect(|&w| ctx.request_repaint_after(w)).is_some()
     }
 
     fn confirm(&mut self, ctx: &egui::Context, d: &Data, acts: &mut Vec<Act>) {
@@ -2696,7 +2720,7 @@ impl App {
         if ask.many() {
             return self.confirm_all(ctx, t, ask, acts);
         }
-        let (id, forever) = (ask.ids[0], ask.forever);
+        let (id, forever, wait) = (ask.ids[0], ask.forever, self.bin_unknown(ctx));
         let (fits, warn) = if forever { (false, None) } else { self.bin_says(t, &[id]) };
         let what = if t.is_dir(id) { "Ordner" } else { "Datei" };
         let title = match (forever, fits) {
@@ -2734,7 +2758,7 @@ impl App {
                 }
                 return;
             }
-            if fits && (Button { icon: Sign::Trash, text: "In den Papierkorb", ..Default::default() }).show(ui, &th).clicked() {
+            if fits && (Button { icon: Sign::Trash, text: "In den Papierkorb", off: wait, ..Default::default() }).show(ui, &th).clicked() {
                 acts.push(Act::Delete(ask.clone()));
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -2755,6 +2779,7 @@ impl App {
         // Geleerte Zwischenspeicher im Papierkorb brächten keinen Platz
         let bin = !ids.iter().any(|&i| ask.tidy && self.tidy.inside(i) || clean::note(t, i).is_some());
         let (fits, warn) = if bin { self.bin_says(t, &ids) } else { (false, None) };
+        let wait = self.bin_unknown(ctx);
         let twins = ask.tidy && self.tidy.any_twin(&ids);
         let title = if ids.len() == 1 { "1 Eintrag löschen".to_owned() } else { format!("{} Einträge löschen", num(ids.len() as u64)) };
         let body = |ui: &mut Ui| {
@@ -2778,6 +2803,9 @@ impl App {
                 s += if ids.len() == 1 { " Der Ordner selbst bleibt, er wird nur geleert." } else { " Die Ordner selbst bleiben, sie werden nur geleert." };
             }
             ui.label(egui::RichText::new(s + &self.spared).color(th.soft));
+            if !self.wary.is_empty() {
+                ui.label(egui::RichText::new(&self.wary).color(th.danger));
+            }
             if let Some(warn) = &warn {
                 ui.label(egui::RichText::new(warn).color(th.danger));
             }
@@ -2789,7 +2817,7 @@ impl App {
             if (Button { text: "Endgültig löschen", fill: Some(FINAL), ..Default::default() }).show(ui, &th).clicked() {
                 acts.push(Act::Delete(Ask { forever: true, ..ask.clone() }));
             }
-            if fits && (Button { icon: Sign::Trash, text: "In den Papierkorb", ..Default::default() }).show(ui, &th).clicked() {
+            if fits && (Button { icon: Sign::Trash, text: "In den Papierkorb", off: wait, ..Default::default() }).show(ui, &th).clicked() {
                 acts.push(Act::Delete(Ask { forever: false, ..ask.clone() }));
             }
         });
@@ -2891,7 +2919,7 @@ impl App {
         if w.several() {
             let list = w.list.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(clear(&list, forever, &j).at(&root, volume));
+                let _ = tx.send(clear(&list, &root, forever, &j).at(&root, volume));
                 sys::refresh_bin();
                 c.request_repaint();
             });
@@ -2903,7 +2931,11 @@ impl App {
             let closed = close.map_or(Ok(()), |t| {
                 sys::close_users(&t.path, &t.users).map_err(|why| Trouble { why, users: sys::users(&t.path), ..t })
             });
-            let res = closed.and_then(|()| if forever { remove::forever(&path, &j) } else { remove::to_bin(&path, size) });
+            let res = closed.and_then(|()| match remove::rerouted([path.as_str()], &root).is_empty() {
+                false => Err(Trouble { path: path.clone(), why: remove::REROUTED.into(), left: 1, ..Default::default() }),
+                true if forever => remove::forever(&path, &j),
+                true => remove::to_bin(&path, size),
+            });
             let gone = res.is_ok() as usize;
             let _ = tx.send(Report { res, kept: 0, gone, unfit: vec![], lost: 0, away: false }.at(&root, volume));
             c.request_repaint();
@@ -2927,7 +2959,7 @@ impl App {
     }
 
     /// `done`: so viele Dateien sind weg.
-    fn removed(&mut self, w: Wish, Report { res, kept, unfit, lost, away, .. }: Report, done: u64) {
+    fn removed(&mut self, w: Wish, Report { res, kept, gone, unfit, lost, away }: Report, done: u64) {
         let alarm = if lost > 0 { format!(". Achtung: {} hat Windows endgültig gelöscht statt in den Papierkorb gelegt", files(lost)) } else { String::new() };
         if away {
             let at = self.data.as_ref().map(|d| d.path.clone()).unwrap_or_default();
@@ -2953,8 +2985,9 @@ impl App {
             let mut s = match (kept, left + unfit.len() as u64) {
                 (0, 0) => format!("{} {what}, {}", w.name, bytes(w.size)),
                 _ if done == 0 => "Nichts gelöscht".into(),
-                (0, _) => format!("{} {what}", w.name),
-                _ => format!("{} von {} Einträgen {what}", num(w.ids.len() as u64 - kept), num(w.ids.len() as u64)),
+                // von einem Ordner können Dateien weg sein, auch wenn er selbst noch dasteht
+                _ if gone == 0 => format!("{} teilweise {what}", w.name),
+                _ => format!("{} von {} Einträgen {what}", num(gone as u64), num(w.ids.len() as u64)),
             };
             if kept > 0 {
                 let other = if w.list.iter().any(|x| matches!(x.proof, Some(Proof::Archive(_)))) { "die andere Kopie oder der ausgepackte Inhalt" } else { "die andere Kopie" };
@@ -4409,6 +4442,36 @@ mod tests {
         }
     }
 
+    /// Vor dem Löschen: Heikles wird auch unter mehreren genannt, und solange unklar ist, ob der Papierkorb reicht,
+    /// geht nichts hinein.
+    #[test]
+    fn erst_wissen_dann_loeschen() {
+        let mut s = Stage::set("heikel", |d| {
+            for p in ["docker/volumes/a", "docker/overlay2/b"] {
+                std::fs::create_dir_all(d.join(p)).unwrap();
+            }
+        });
+        let ctx = s.ctx.clone();
+        let mut ids = vec![s.id("gross"), s.id("volumes")];
+        s.app.act(&ctx, Act::Ask(Ask { ids: ids.clone(), forever: false, tidy: false }));
+        s.step(vec![]);
+        assert!(texts(&s.step(vec![])).contains("Daten der Container von Docker. Nicht löschen"));
+        ids.push(s.id("overlay2"));
+        s.app.act(&ctx, Act::Ask(Ask { ids: ids.clone(), forever: false, tidy: false }));
+        assert!(s.app.wary.ends_with("Dazu noch 1 mit so einem Hinweis"), "{}", s.app.wary);
+        s.app.act(&ctx, Ask::one(ids[0], false));
+        assert_eq!(s.app.wary, "");
+
+        assert!(!s.app.bin_unknown(&ctx), "nicht gefragt");
+        s.app.asking = Some(Instant::now());
+        assert!(s.app.bin_unknown(&ctx));
+        s.app.asking = Instant::now().checked_sub(Duration::from_secs(4));
+        assert!(!s.app.bin_unknown(&ctx), "nicht ewig warten");
+        s.app.asking = Some(Instant::now());
+        s.app.room.set(None).unwrap();
+        assert!(!s.app.bin_unknown(&ctx));
+    }
+
     /// Ein offenes Menü gehört zu seiner Zeile. Rückt etwas anderes dorthin, geht es zu, und Esc gilt ihm allein.
     #[test]
     fn menue_und_neuer_stand() {
@@ -5012,7 +5075,7 @@ mod tests {
             for (room, want, button) in [(None, "", true), (Some((0, 0)), "gibt es keinen Papierkorb", false), (Some((small, 0)), "fasst hier höchstens", false), (Some((size * 3, size * 2 + 1)), "das Älteste", true), (Some((size * 9, size)), "", true)] {
                 s.app.act(&s.ctx.clone(), Act::Ask(Ask { ids: ids.clone(), forever: false, tidy: false }));
                 if let Some(x) = room {
-                    s.app.room.set(x).unwrap();
+                    s.app.room.set(Some(x)).unwrap();
                 }
                 s.step(vec![]);
                 let said = texts(&s.step(vec![]));
@@ -5027,7 +5090,7 @@ mod tests {
         assert!(ask(&both, false) && ask(&vec![id], true) && !ask(&vec![id], false));
         // jedes für sich passt hinein, zusammen nicht
         s.app.act(&s.ctx.clone(), Act::Ask(Ask { ids: both, forever: false, tidy: false }));
-        s.app.room.set((size + 1, 0)).unwrap();
+        s.app.room.set(Some((size + 1, 0))).unwrap();
         s.step(vec![]);
         let said = texts(&s.step(vec![]));
         assert!(said.contains("Zusammen ist das mehr") && said.contains("\nIn den Papierkorb\n"), "{said}");
@@ -5052,7 +5115,10 @@ mod tests {
             #[cfg(windows)]
             std::os::windows::fs::OpenOptionsExt::custom_flags(&mut o, 0x0200_0000); // auch für Ordner
             let f = if cfg!(windows) { o.write(true).open(s.dir.join(n)) } else { std::fs::File::open(s.dir.join(n)) };
-            f.unwrap().set_modified(t).unwrap();
+            let times = std::fs::FileTimes::new().set_modified(t);
+            #[cfg(windows)]
+            let times = std::os::windows::fs::FileTimesExt::set_created(times, if t > ago(50) { t } else { SystemTime::now() });
+            f.unwrap().set_times(times).unwrap();
         };
         for n in ["ruht/a", "ruht/tief/b", "neu/tief/a", "datei", "ruht/tief", "neu/tief", "ruht", "neu"] {
             date(n, ago(40));
@@ -5060,9 +5126,16 @@ mod tests {
         let path = |n: &str| std::path::absolute(s.dir.join(n)).unwrap().display().to_string();
         let old = |n: &str, days| clean::rested(&path(n), days);
         assert_eq!([old("ruht", 30), old("ruht", 50), old("neu", 30), old("datei", 30), old("gibt es nicht", 30)], [true, false, true, true, true]);
+        #[cfg(windows)]
+        {
+            // eben vom Stick kopiert
+            date("datei", ago(400));
+            assert!(!old("datei", 30));
+            date("datei", ago(40));
+        }
         date("neu/tief/a", ago(2));
         let list = ["ruht", "neu", "datei"].map(|n| Target { path: path(n), files: 1, size: 1, inside: false, proof: Some(Proof::Old(30)), note: None });
-        let r = clear(&list, true, &Job::default());
+        let r = clear(&list, &std::path::absolute(&s.dir).unwrap(), true, &Job::default());
         assert!(r.res.is_ok() && (r.gone, r.kept, r.unfit.len()) == (2, 0, 1), "{:?}", r.unfit);
         assert!(!s.dir.join("ruht").exists() && !s.dir.join("datei").exists() && s.dir.join("neu/tief/a").exists());
     }
@@ -5078,7 +5151,7 @@ mod tests {
         let twin = |n: &str| twins::Twin::new(s.id(n), &path(n), t.mtime(s.id(n)));
         let one = |n: &str, other: &str| Target { path: path(n), files: 1, size: 5000, inside: false, proof: (!other.is_empty()).then(|| Proof::Twin(5000, twin(n), path(other), twin(other))), note: None };
         let job = Job::default();
-        let r = clear(&[one("a", "b"), one("b", "a"), one("c", "e"), one("d", "")], false, &job);
+        let r = clear(&[one("a", "b"), one("b", "a"), one("c", "e"), one("d", "")], &t.root_path, false, &job);
         assert_eq!((r.gone, r.kept, r.lost, job.done.load(Relaxed)), (3, 1, 0, 3));
         let there = |n: &str| s.dir.join(n).exists();
         assert!(there("a") != there("b") && !there("c") && !there("d") && there("e"));
@@ -5123,7 +5196,7 @@ mod tests {
         std::fs::rename(&away, &s.dir).unwrap();
         // unter demselben Namen ein anderes Laufwerk
         let volume = s.app.data.as_ref().unwrap().volume;
-        let away = |v| clear(&[], true, &Job::default()).at(&s.dir, v).away;
+        let away = |v| clear(&[], &s.dir, true, &Job::default()).at(&s.dir, v).away;
         assert!(volume != 0 && !away(volume) && !away(0) && away(volume ^ 1));
         s.app.act(&s.ctx.clone(), Act::Delete(Ask { ids: vec![gross], forever: true, tidy: false }));
         finish_delete(&mut s);

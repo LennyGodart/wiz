@@ -16,6 +16,8 @@ const KNOWN: &[(&str, bool, &str)] = &[
     ("/Windows/WinSxS", true, "Vorrat für Updates und Reparaturen. Nie von Hand löschen"),
     ("/Windows/Installer", true, "Gebraucht, um Programme zu reparieren und zu entfernen. Nie von Hand löschen"),
     ("/Windows/System32/DriverStore", true, "Vorrat an Treibern. Nie von Hand löschen"),
+    ("/Windows/System32/drivers", true, "Treiber, die Windows gerade benutzt. Nie von Hand löschen"),
+    ("/Windows/System32/config", true, "Einstellungen von Windows und den Benutzerkonten (Registrierung). Nie von Hand löschen"),
     ("/Windows/servicing", true, "Gebraucht für Updates von Windows. Nie von Hand löschen"),
     ("/ProgramData/Package Cache", true, "Gebraucht, um Programme zu reparieren und zu entfernen. Nie von Hand löschen"),
     ("/ProgramData", false, "Gemeinsame Daten von Programmen"),

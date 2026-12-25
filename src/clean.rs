@@ -348,7 +348,8 @@ fn ahead(t: &Tree, i: u32, now: u32) -> bool {
 }
 
 /// Hat sich auch auf der Platte seit `days` Tagen nichts daran geändert? Der Scan kann Stunden her sein. Was
-/// inzwischen weg ist, zählt nicht. Was sich nicht prüfen lässt, gilt als geändert.
+/// inzwischen weg ist, zählt nicht. Was sich nicht prüfen lässt, gilt als geändert. Unter Windows muss es auch so lange
+/// schon dort liegen: Beim Kopieren und Auspacken behalten Dateien ihr altes Datum.
 pub fn rested(path: &str, days: u32) -> bool {
     let long = std::time::Duration::from_secs(days as u64 * DAY as u64);
     let Some(limit) = std::time::SystemTime::now().checked_sub(long) else { return false };
@@ -365,8 +366,9 @@ pub fn rested(path: &str, days: u32) -> bool {
 
 /// Ist hier seit `limit` nichts neuer geworden? Ordner darin kommen auf die Liste.
 fn look(p: &std::path::Path, limit: std::time::SystemTime, open: &mut Vec<std::path::PathBuf>) -> std::io::Result<bool> {
+    let fresh = |m: &std::fs::Metadata| Ok::<_, std::io::Error>(m.modified()? > limit || cfg!(windows) && m.created()? > limit);
     let m = std::fs::symlink_metadata(p)?;
-    if m.modified()? > limit {
+    if fresh(&m)? {
         return Ok(false);
     }
     // eine Verknüpfung ist kein Ordner: Sie wird nur selbst gelöscht, ihr Ziel ist egal
@@ -374,7 +376,7 @@ fn look(p: &std::path::Path, limit: std::time::SystemTime, open: &mut Vec<std::p
         let e = e?;
         if e.file_type()?.is_dir() {
             open.push(e.path());
-        } else if e.metadata()?.modified()? > limit {
+        } else if fresh(&e.metadata()?)? {
             return Ok(false);
         }
     }

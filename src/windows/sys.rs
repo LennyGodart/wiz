@@ -334,9 +334,15 @@ pub fn protected(path: &str) -> bool {
         "windows", "users", "program files", "program files (x86)", "programdata", "recovery", "boot", "efi", r"windows\system32", r"windows\syswow64",
         "pagefile.sys", "swapfile.sys", "hiberfil.sys", "system volume information",
     ];
-    let deep = [r"windows\winsxs", r"windows\servicing", r"windows\system32\driverstore"];
-    let below = |r: &str| deep.iter().any(|d| r.strip_prefix(d).is_some_and(|x| x.is_empty() || x.starts_with('\\')));
-    p == env("USERPROFILE") || p.strip_prefix(&disk).and_then(|r| r.strip_prefix('\\')).is_some_and(|r| base.contains(&r) || below(r))
+    let deep = [
+        r"windows\winsxs", r"windows\servicing", r"windows\installer", r"windows\system32\driverstore", r"windows\system32\drivers", r"windows\system32\config",
+        r"programdata\package cache",
+    ];
+    let within = |r: &str, d: &str| r.strip_prefix(d).is_some_and(|x| x.is_empty() || x.starts_with('\\'));
+    // auch die Profile der anderen: Mit Adminrechten läuft wiz vielleicht unter einem anderen Konto als sonst
+    let person = |r: &str| r.strip_prefix(r"users\").is_some_and(|name| !name.contains('\\'));
+    let home = env("USERPROFILE");
+    !home.is_empty() && within(&home, p.trim_end_matches('\\')) || p.strip_prefix(&disk).and_then(|r| r.strip_prefix('\\')).is_some_and(|r| base.contains(&r) || person(r) || deep.iter().any(|d| within(r, d)))
 }
 
 /// Ist das einer der Grundordner, nur unter einem anderen Namen, etwa über ein Laufwerk von `subst`? Das zu fragen
@@ -346,8 +352,9 @@ pub fn vital(path: &str) -> bool {
     let ids = IDS.get_or_init(|| {
         let env = |k: &str| std::env::var(k).unwrap_or_default();
         let disk = env("SystemDrive");
-        let base = ["Windows", "Users", "Program Files", "Program Files (x86)", "ProgramData", r"Windows\System32", r"Windows\SysWOW64"];
-        base.iter().map(|b| format!(r"{disk}\{b}")).chain([env("USERPROFILE")]).filter_map(|p| file_id(&p)).collect()
+        let base = ["Windows", "Users", "Program Files", "Program Files (x86)", "ProgramData", r"Windows\System32", r"Windows\SysWOW64", r"Windows\Installer", r"ProgramData\Package Cache"];
+        let people = std::fs::read_dir(format!(r"{disk}\Users")).into_iter().flatten().flatten().map(|e| e.path().display().to_string());
+        base.iter().map(|b| format!(r"{disk}\{b}")).chain([env("USERPROFILE")]).chain(people).filter_map(|p| file_id(&p)).collect()
     });
     open_existing(path, 0x80, 0x0020_0000).and_then(|h| id_of(&h)).is_some_and(|id| ids.contains(&id))
 }
@@ -707,7 +714,7 @@ mod tests {
     #[test]
     fn grundordner_sind_geschuetzt() {
         let disk = std::env::var("SystemDrive").unwrap();
-        for p in ["Windows", "windows\\System32", "Windows\\WinSxS\\amd64_x\\a.dll", "pagefile.sys", "Users", "Windows\\System32\\DriverStore\\FileRepository"] {
+        for p in ["Windows", "windows\\System32", "Windows\\WinSxS\\amd64_x\\a.dll", "pagefile.sys", "Users", "Users\\jemand", "Windows\\System32\\DriverStore\\FileRepository", "Windows\\Installer\\1a.msi", "ProgramData\\Package Cache", "Windows\\System32\\config\\SAM"] {
             assert!(protected(&format!("{disk}\\{p}")), "{p}");
             for same in [format!(r"\\?\{disk}\{p}"), format!(r"\\.\{disk}\{p}"), format!(r"\\pc\{}$\{p}", &disk[..1]), format!(r"\\?\UNC\pc\{}$\{p}", &disk[..1])] {
                 assert!(protected(&same), "{same}");
@@ -717,7 +724,7 @@ mod tests {
         // derselbe Ordner unter einem Namen, den kein Textvergleich kennt
         assert!(vital(&format!(r"\\?\GLOBALROOT\DosDevices\{disk}\Windows")) && vital(&std::env::var("USERPROFILE").unwrap()));
         assert!(!vital(&format!(r"{disk}\Windows\Temp")) && !vital("gibt es nicht"));
-        for p in ["Windows\\Temp", "Windows\\WinSxS2", "Windows\\System32\\LogFiles\\x.etl", "Daten\\pagefile.sys", "Users\\jemand"] {
+        for p in ["Windows\\Temp", "Windows\\WinSxS2", "Windows\\System32\\LogFiles\\x.etl", "Daten\\pagefile.sys", "Users\\jemand\\Videos", "Windows\\System32\\drivers2"] {
             assert!(!protected(&format!("{disk}\\{p}")), "{p}");
         }
     }

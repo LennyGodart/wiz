@@ -1,7 +1,7 @@
 //! Löschen, mit und ohne Papierkorb. Verknüpfungen auf andere Ordner werden nur selbst entfernt,
 //! ihr Ziel bleibt unberührt. Ist etwas gesperrt, sagt wiz, welches Programm es offen hat.
 use crate::sys;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::{Duration, SystemTime};
@@ -49,6 +49,16 @@ pub struct Batch {
 pub fn volume(dir: &Path) -> Option<u64> {
     dir.is_dir().then(|| sys::file_id(&dir.display().to_string()).map_or(0, |id| id.0))
 }
+
+/// Zu welchen davon führt der Weg vom gescannten Ordner `root` inzwischen durch eine Verknüpfung? Beim Scan war
+/// dort keine, durch solche geht wiz nicht. Gelöscht würde sonst etwas an einem ganz anderen Ort.
+pub fn rerouted<'a>(paths: impl IntoIterator<Item = &'a str>, root: &Path) -> HashSet<&'a str> {
+    let mut seen: HashMap<&Path, bool> = HashMap::new();
+    let mut link = |p: &'a Path| *seen.entry(p).or_insert_with(|| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()));
+    let mut up = |path: &'a str| Path::new(path).ancestors().skip(1).take_while(|p| p.starts_with(root) && *p != root).any(&mut link);
+    paths.into_iter().filter(|p| up(p)).collect()
+}
+pub const REROUTED: &str = "der Weg dorthin führt jetzt durch eine Verknüpfung, bitte neu scannen";
 
 /// So fängt `Trouble::why` an, wenn es an diesem Ort nur endgültig geht.
 pub const NO_BIN: &str = "geht nicht in den Papierkorb";

@@ -505,6 +505,49 @@ mod tests {
         fs::remove_dir_all(&top).unwrap();
     }
 
+    /// Abgebrochene Downloads und kippende Bits: Lesbar oder nicht, aber nie ein Absturz.
+    #[test]
+    fn kaputte_archive() {
+        let files: &[(&str, &[u8])] = &[("a/ü.txt", b"hallo"), ("leer", b""), ("x", &[7; 300])];
+        let good = [pack(files, 0x800, false), pack(files, 0x800, true), bag(&heads(files))];
+        let rounds = std::env::var("WIZ_KAPUTT").map_or(3000, |n| n.parse().unwrap());
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut any = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as usize % n
+        };
+        let mut fine = 0;
+        for round in 0..rounds {
+            let mut b = good[round % 3].clone();
+            for _ in 0..=any(3) {
+                let at = any(b.len());
+                match any(5) {
+                    0 => b.truncate(at.max(8)),
+                    1 => b[at] = 0xFF,
+                    2 => b[at] ^= 1 << any(8),
+                    3 => b[at] = 0,
+                    _ => {
+                        // eine ganze Zahl riesig
+                        let end = b.len().min(at + 8);
+                        b[at..end].fill(0xFF);
+                    }
+                }
+            }
+            // im RAR sonst nur an der Prüfsumme gescheitert
+            if round % 3 == 2 && any(4) > 0 {
+                let mut heads = heads(files);
+                let (h, n) = (any(heads.len()), any(256) as u8);
+                let at = any(heads[h].0.len());
+                heads[h].0[at] = n;
+                b = bag(&heads);
+            }
+            fine += names(b).is_some() as usize;
+        }
+        assert!(fine > rounds / 20, "{fine}");
+    }
+
     /// Bei über 65.535 Dateien läuft die Anzahl in alten ZIPs über und nennt nur noch den Rest.
     #[test]
     fn mehr_darin_als_gezaehlt() {

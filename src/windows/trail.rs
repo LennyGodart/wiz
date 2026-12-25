@@ -70,8 +70,9 @@ fn query(f: &File) -> Result<[u64; 3], String> {
     Ok([o[0], o[1], o[2]])
 }
 
-/// Alle Meldungen ab `from` und die neue Position.
-fn changes(f: &File, journal: u64, from: u64, prog: &Progress) -> Result<(Vec<Change>, u64), String> {
+/// Alle Meldungen ab `from` bis mindestens `end` und die neue Position. Wird ohne Pause geschrieben, käme sonst nie
+/// ein Ende. Was danach kam, holt der nächste Rescan.
+fn changes(f: &File, journal: u64, from: u64, end: u64, prog: &Progress) -> Result<(Vec<Change>, u64), String> {
     let (mut out, mut pos, mut buf) = (Vec::new(), from, vec![0u64; 128 << 10]);
     loop {
         prog.go_on()?;
@@ -93,7 +94,7 @@ fn changes(f: &File, journal: u64, from: u64, prog: &Progress) -> Result<(Vec<Ch
             out.push(Change { id: u64le(b, o + 8), parent: u64le(b, o + 16), usn: u64le(b, o + 24), closed: u32le(b, o + 40) & 0x8000_0000 != 0 });
             o += l;
         }
-        if n == 8 || next == pos {
+        if n == 8 || next == pos || next >= end {
             return Ok((out, next));
         }
         pos = next;
@@ -161,7 +162,7 @@ impl Trail {
         }
         // gültig sind nur Grenzen zwischen Meldungen, bei jedem Vielfachen von 4096 ist eine
         let from = if self.open.is_some() { self.next } else { first.max(self.next.saturating_sub(OPEN) & !4095) };
-        let (list, next) = changes(&f, journal, from, prog)?;
+        let (list, next) = changes(&f, journal, from, next, prog)?;
         let mut open = self.open.clone().unwrap_or_default();
         let mut ids = due(&list, self.next, &mut open);
         ids.extend(&self.again);

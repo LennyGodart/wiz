@@ -203,7 +203,7 @@ impl Layout {
                 if used(done + p, g) {
                     let rec = ((done + p) / rs) as u32;
                     match out.last_mut() {
-                        Some((o, _, l)) if *o + *l as u64 == off + p && *l as u64 + g <= chunk => *l += g as u32,
+                        Some((o, r, l)) if *o + *l as u64 == off + p && *r as u64 + *l as u64 / rs == rec as u64 && *l as u64 + g <= chunk => *l += g as u32,
                         _ => out.push((off + p, rec, g as u32)),
                     }
                 }
@@ -867,5 +867,11 @@ mod tests {
             (8192 * k, 256, 131072),
             (8320 * k, 384, 65536),
         ]);
+
+        // Auf der Platte nebeneinander, dazwischen fehlt aber ein leeres Stück von woanders: nicht verbinden
+        let mut bitmap = vec![0xFFu8; 24];
+        bitmap[8..16].fill(0);
+        let l = Layout { segs: vec![(1 << 20, 64 << 10), (8 << 20, 64 << 10), ((1 << 20) + (64 << 10), 64 << 10)], records: 192, bitmap };
+        assert_eq!(l.plan(1024, 128 << 10, 64 << 10), [(1024 * k, 0, 65536), (1088 * k, 128, 65536)]);
     }
 }
