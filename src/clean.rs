@@ -31,7 +31,8 @@ pub struct Group {
 const LEAST: u64 = 1 << 20;
 const DAY: u32 = 86_400;
 
-/// Feste Orte ab der Wurzel des Laufwerks. `*` steht für jeden Namen, `|` trennt mehrere.
+/// Feste Orte ab der Wurzel des Laufwerks. `*` steht für jeden Namen, `*-ende` für jeden mit diesem
+/// Ende, `|` trennt mehrere.
 struct Places {
     name: &'static str,
     hint: &'static str,
@@ -97,9 +98,12 @@ const PLACES: &[Places] = &[
         at: &[
             "Users/*/AppData/Local/D3DSCache",
             "Users/*/AppData/Local/NVIDIA/DXCache|GLCache",
+            "Users/*/AppData/LocalLow/NVIDIA/DXCache",
             "Users/*/AppData/LocalLow/NVIDIA/PerDriverVersion/DXCache",
             "Users/*/AppData/Local/AMD/DxCache|DxcCache|Dx9Cache|VkCache|GLCache",
             "ProgramData/NVIDIA Corporation/NV_Cache",
+            // Tasten und Einstellungen liegen im Spielordner, GraphicsSettings daneben bleibt
+            "Users/*/AppData/Local/star citizen/*/shaders|vulkanshadercache",
         ],
     },
     Places {
@@ -141,6 +145,7 @@ const PLACES: &[Places] = &[
             "Users/*/AppData/Local/CrashDumps",
             "Users/*/AppData/Local/Microsoft/Windows/WER/*",
             "ProgramData/Microsoft/Windows/WER/*",
+            "Users/*/AppData/Local/FiveM/FiveM.app/crashes",
             "Windows/MEMORY.DMP|Minidump|LiveKernelReports",
         ],
     },
@@ -158,7 +163,21 @@ const PLACES: &[Places] = &[
         how: How::Delete,
         age: 30,
         ext: &[],
-        at: &["NVIDIA/DisplayDriver/*"],
+        at: &[
+            "NVIDIA/DisplayDriver/*",
+            // was die NVIDIA App herunterlädt und auspackt
+            "ProgramData/NVIDIA Corporation/NVIDIA App/UpdateFramework/ota-artifacts/*/*",
+            "ProgramData/NVIDIA Corporation/NVIDIA App/UpdateFramework/ota-artifacts/*/post-processing/*",
+        ],
+    },
+    Places {
+        name: "Liegen gebliebene Updates",
+        hint: "Installer von Programmen, die sich selbst aktualisieren. Das nächste Update lädt einmal mehr herunter",
+        how: How::Delete,
+        age: 14,
+        ext: &[],
+        // nicht pending daneben: Das wartet vielleicht noch auf den nächsten Start
+        at: &["Users/*/AppData/Local/*-updater/installer.exe"],
     },
     Places {
         name: "Reste von Windows-Updates",
@@ -197,7 +216,10 @@ fn same(a: &str, b: &str) -> bool {
 /// Knoten an einem festen Ort, auch wenn nur ein Teil des Laufwerks gescannt wurde.
 fn locate(t: &Tree, place: &str) -> Vec<u32> {
     let above: Vec<_> = t.root_path.components().filter_map(|c| if let Component::Normal(n) = c { n.to_str() } else { None }).collect();
-    let fits = |want: &str, name: &str| want == "*" || want.split('|').any(|w| same(w, name));
+    let fits = |want: &str, name: &str| want.split('|').any(|w| match w.strip_prefix('*') {
+        Some(end) => name.len().checked_sub(end.len()).and_then(|at| name.get(at..)).is_some_and(|tail| same(tail, end)),
+        None => same(w, name),
+    });
     let mut steps = place.split('/');
     if !above.iter().all(|name| steps.next().is_some_and(|s| fits(s, name))) {
         return vec![];
@@ -465,6 +487,15 @@ mod tests {
         list.extend(home);
         assert_eq!(names(&build(r"C:\Users\ich", &list)), want);
         assert_eq!(names(&build(r"C:\Daten\ich", &list)), []);
+        // jeder Name mit diesem Ende, aber nichts, was noch wartet oder anders heißt
+        let mut left = list.clone();
+        left.extend([
+            (40, 3, "Größe-Updater", 0, 0), (41, 40, "installer.exe", 7 << 20, stale), (42, 40, "pending", 0, 0), (43, 42, "neu.exe", 7 << 20, stale),
+            (44, 3, "ü", 0, 0), (45, 44, "installer.exe", 7 << 20, stale), (46, 3, "neu-updater", 0, 0), (47, 46, "installer.exe", 7 << 20, fresh),
+        ]);
+        let left = build(r"C:\Users\ich", &left);
+        let group = find(&left, NOW).into_iter().find(|g| g.name == "Liegen gebliebene Updates").unwrap();
+        assert_eq!(group.ids, [41]);
         // Nur zum Teil gelesen: Was in dem Ordner noch fehlt, ist vielleicht von heute
         let mut half = list.clone();
         half.extend([(14, 4, "halb", 0, stale), (15, 14, "c", 5 << 20, stale)]);
