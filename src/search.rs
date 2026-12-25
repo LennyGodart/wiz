@@ -7,9 +7,11 @@ use std::sync::OnceLock;
 
 /// Was gesucht wird. Zeiten in Unix-Sekunden; `since` 0 und `until` `u32::MAX` heißen egal.
 pub struct Wanted {
-    pub name: Pattern,
+    pub name: Names,
     /// was nicht dabei sein soll, auch nichts in Ordnern, die so heißen
-    pub not: Vec<Pattern>,
+    pub not: Vec<Names>,
+    /// die Stücke des gescannten Ordners selbst, sobald ein Pfad gesucht wird
+    top: OnceLock<Vec<String>>,
     /// je Ordner: noch nicht nachgesehen, erwünscht oder unerwünscht
     seen: OnceLock<Vec<AtomicU8>>,
     pub dirs: bool,
@@ -23,14 +25,14 @@ pub struct Wanted {
 /// Alle Dateien.
 impl Default for Wanted {
     fn default() -> Self {
-        Wanted { name: Pattern::new(""), not: vec![], seen: OnceLock::new(), dirs: false, min: 0, max: u64::MAX, since: 0, until: u32::MAX }
+        Wanted { name: Names::new(""), not: vec![], top: OnceLock::new(), seen: OnceLock::new(), dirs: false, min: 0, max: u64::MAX, since: 0, until: u32::MAX }
     }
 }
 
 impl Wanted {
     /// Was im Suchfeld steht: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (älter), `<7 Tage` (neuer). Ohne
-    /// Einheit sind es MB. `*.mp4 | *.mkv` meint das eine oder das andere, `!steamapps` lässt etwas aus.
-    /// Der Rest ist der Name; ohne ihn geht es nur um Dateien, sonst auch um Ordner.
+    /// Einheit sind es MB. `*.mp4 | *.mkv` meint das eine oder das andere, `!steamapps` lässt etwas aus,
+    /// `Downloads\*.mp4` sucht nur in solchen Ordnern. Der Rest ist der Name; ohne ihn geht es nur um Dateien, sonst auch um Ordner.
     pub fn read(text: &str, now: u32) -> Self {
         let mut w = Wanted::default();
         let cut = |s: &str, inside: fn(char) -> bool| s.find(|c| !inside(c)).unwrap_or(s.len());
@@ -86,13 +88,20 @@ impl Wanted {
                 None => tail.split_at(tail.find(char::is_whitespace).into_iter().chain(tail.find("|!")).min().unwrap_or(tail.len())),
             };
             if !word.trim().is_empty() {
-                self.not.push(Pattern::new(word.trim()));
+                self.not.push(Names::new(word.trim()));
             }
             name = format!("{} {}", name[..at].trim_end(), rest.trim_start()).trim().to_owned();
         }
         // bei `!a | !b` bleibt nur der Strich übrig
-        self.dirs = name.split('|').any(|n| !n.trim().is_empty());
-        self.name = Pattern::new(&name);
+        // `Downloads\` meint die Dateien darin
+        self.dirs = name.split('|').any(|n| !n.trim().is_empty() && !n.trim().trim_end_matches('"').ends_with(CUT));
+        self.name = Names::new(&name);
+    }
+
+    fn named(&self, names: &Names, t: &Tree, i: u32) -> bool {
+        let name = t.arena.get(t.nodes[i as usize].name);
+        let top = || &self.top.get_or_init(|| t.label(t.root).split(CUT).filter(|p| !p.is_empty()).map(Into::into).collect())[..];
+        names.0.iter().any(|w| w.name.matches(name) && (w.above.is_empty() && !w.whole || w.leads(t, i, top())))
     }
 
     /// Heißt es selbst oder ein Ordner darüber so, wie es nicht heißen soll? Gilt nur für einen Baum.
@@ -114,7 +123,7 @@ impl Wanted {
                 break FINE;
             }
             let n = &t.nodes[at as usize];
-            if self.not.iter().any(|p| p.matches(t.arena.get(n.name))) {
+            if self.not.iter().any(|p| self.named(p, t, at)) {
                 break BAD;
             }
             at = n.parent;
@@ -130,7 +139,7 @@ impl Wanted {
     }
 
     /// Passen Größe, Alter und Name? Das Billige zuerst.
-    pub fn fits(&self, t: &Tree, i: u32, n: &Node) -> bool {
+    pub fn fits(&self, t: &Tree, i: u32) -> bool {
         let (room, when) = (t.weight(i), t.mtime(i));
         let dated = self.since > 0 || self.until < u32::MAX;
         i != t.root // der gescannte Ordner selbst ist kein Fund
@@ -139,7 +148,7 @@ impl Wanted {
             && !(dated && (when == 0 || when < self.since || when > self.until))
             // was sich nicht lesen ließ, kann neuer sein
             && !(self.until < u32::MAX && (t.partly(i) || t.locked(i)))
-            && self.name.matches(t.arena.get(n.name))
+            && self.named(&self.name, t, i)
             && !self.unwanted(t, i)
     }
 }
@@ -169,7 +178,7 @@ pub fn find(t: &Tree, from: u32, want: &Wanted, most: usize) -> Found {
             && n.is_dir() == want.dirs
             && i != from
             && !(t.is_remote() && !n.is_dir() && n.mtime == 0) // „(12 kleinere Dateien)“
-            && want.fits(t, i, n)
+            && want.fits(t, i)
             && t.dir(n.parent).is_some()
             && t.is_under(i, from)
     };
@@ -224,6 +233,79 @@ pub struct Pattern {
     any: Vec<Vec<Vec<u8>>>,
 }
 
+/// Trennt die Ordner in einem Pfad, auch in dem eines Servers.
+const CUT: [char; 2] = ['\\', '/'];
+
+/// Namen, und wo sie liegen sollen. `|` trennt mehrere.
+pub struct Names(Vec<Way>);
+
+/// `Downloads\*.mp4` meint alles in Ordnern, die so heißen, egal wie tief. `a\b` ohne Stern meint nur, was
+/// direkt in a liegt. Ein ganzer Pfad wie `C:\Users\ich` gilt genau, nur am Ende darf noch etwas fehlen.
+struct Way {
+    above: Vec<Pattern>,
+    name: Pattern,
+    whole: bool,
+    /// auch in den Ordnern darunter
+    deep: bool,
+    /// beginnt ohne Laufwerk oder Server
+    bare: bool,
+}
+
+impl Names {
+    fn new(text: &str) -> Self {
+        if !text.contains(CUT) {
+            return Names(vec![Way { above: vec![], name: Pattern::new(text), whole: false, deep: false, bare: false }]);
+        }
+        Names(text.split('|').filter(|p| !p.trim().is_empty()).map(Way::new).collect())
+    }
+
+    /// Passt der Name, egal wo?
+    #[cfg(test)]
+    fn matches(&self, name: &str) -> bool {
+        self.0.iter().any(|w| w.name.matches(name))
+    }
+}
+
+impl Way {
+    fn new(text: &str) -> Self {
+        // Windows kopiert Pfade mit Anführungszeichen
+        let text = text.trim().trim_matches('"').trim();
+        let mut parts: Vec<&str> = text.split(CUT).collect();
+        let bare = parts[0].is_empty();
+        let whole = bare || parts[0].ends_with(':');
+        let last = parts.pop().unwrap_or_default();
+        let open = last.is_empty() || last.contains(['*', '?']);
+        let above = parts.into_iter().filter(|p| !p.is_empty()).map(|p| if whole { Pattern::whole(p) } else { Pattern::new(p) }).collect();
+        Way { above, name: if whole && !open { Pattern::whole(&format!("{last}*")) } else { Pattern::new(last) }, whole, deep: open, bare }
+    }
+
+    /// Liegt der Eintrag in den verlangten Ordnern? `top` ist der Pfad des gescannten Ordners.
+    fn leads(&self, t: &Tree, i: u32, top: &[String]) -> bool {
+        let up = |i: u32| Some(t.nodes[i as usize].parent).filter(|&p| p != t.root);
+        let name = |i: u32| t.arena.get(t.nodes[i as usize].name);
+        let inside = std::iter::successors(up(i), |&p| up(p));
+        if !self.whole {
+            let mut way = inside.map(name).chain(top.iter().rev().map(|s| &s[..]));
+            loop {
+                let mut on = way.clone();
+                if self.above.iter().rev().all(|p| on.next().is_some_and(|n| p.matches(n))) {
+                    return true;
+                }
+                if !self.deep || way.next().is_none() {
+                    return false;
+                }
+            }
+        }
+        let top = if self.bare && top.first().is_some_and(|d| d.ends_with(':')) { &top[1..] } else { top };
+        let (want, depth) = (self.above.len(), inside.clone().count());
+        let all = top.len() + depth;
+        want <= all
+            && (self.deep || want == all)
+            && self.above.iter().zip(top).all(|(p, n)| p.matches(n))
+            && inside.enumerate().all(|(k, i)| self.above.get(all - 1 - k).is_none_or(|p| p.matches(name(i))))
+    }
+}
+
 /// So viele Bytes hat das Zeichen, das mit diesem Byte beginnt.
 fn width(b: u8) -> usize {
     match b {
@@ -263,6 +345,11 @@ impl Pattern {
         Pattern { any: all.map(|p| one(p).split('*').map(|p| p.as_bytes().to_vec()).collect()).collect() }
     }
 
+    /// Hier gilt der ganze Name, auch ohne Sterne.
+    fn whole(text: &str) -> Self {
+        Pattern { any: vec![text.to_lowercase().split('*').map(|p| p.as_bytes().to_vec()).collect()] }
+    }
+
     pub fn matches(&self, name: &str) -> bool {
         // Kleinschreiben kostet Speicher; nötig ist es nur bei Umlauten und Ähnlichem
         let check = |text: &[u8]| self.any.iter().any(|parts| check(parts, text));
@@ -299,7 +386,7 @@ mod tests {
         std::fs::remove_dir_all(&top).unwrap();
         t.metric = crate::Metric::Size;
         t.finish();
-        let want = |name: &str, dirs| Wanted { name: Pattern::new(name), dirs, ..Default::default() };
+        let want = |name: &str, dirs| Wanted { name: Names::new(name), dirs, ..Default::default() };
         let look = |from, w: &Wanted, most| {
             let f = find(&t, from, w, most);
             (f.ids.iter().map(|&i| t.name(i)).collect::<Vec<_>>(), f.count, f.sum)
@@ -308,7 +395,7 @@ mod tests {
         // der innere cache-Ordner steckt schon im äußeren
         assert_eq!(look(t.root, &want("cache", true), 9), (vec!["cache", "Cache"], 2, 100_000));
         let all = want("wiz-finden*", true);
-        assert!(!all.fits(&t, t.root, &t.nodes[t.root as usize]));
+        assert!(!all.fits(&t, t.root));
         let a = t.kids(t.root)[0];
         assert_eq!(look(a, &want("*.tmp", false), 9).1, 2);
         assert_eq!(look(t.root, &Wanted { min: 40_000, ..want("", false) }, 9).0, ["film.mkv", "x.tmp"]);
@@ -321,6 +408,30 @@ mod tests {
         assert_eq!(but("!*.mkv !b").0, ["x.tmp", "y.tmp"]);
         assert_eq!(but("!wiz-finden*").1, 4, "der gescannte Ordner selbst zählt nicht");
         assert_eq!(types(&t, a), [("mkv", 90_000, 1), ("tmp", 70_000, 2)]);
+        // nur in bestimmten Ordnern, egal wie tief und in welcher Richtung die Striche stehen
+        let files = |text: &str| {
+            let mut v = look(t.root, &Wanted { dirs: false, ..Wanted::read(text, 0) }, 9).0;
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(files("cache\\*.tmp"), ["x.tmp", "y.tmp", "z.TMP"]);
+        assert_eq!(files("a/cache/"), ["x.tmp", "y.tmp"], "direkt ineinander");
+        assert_eq!(files("cache\\cache\\"), ["y.tmp"]);
+        assert_eq!(files("a\\*.mkv | b\\"), ["film.mkv", "z.TMP"]);
+        assert_eq!(files("*.tmp !a\\cache"), ["z.TMP"]);
+        assert_eq!(files("wiz-finden*\\*film*"), ["film.mkv"], "der gescannte Ordner zählt hier mit");
+        assert!(files("wiz-finden*\\film").is_empty() && files("a\\film") == ["film.mkv"]);
+        assert!(files("film.mkv\\").is_empty() && files("cache\\film").is_empty() && files("b\\cache\\cache\\").is_empty());
+        assert!(!Wanted::read("cache\\", 0).dirs && Wanted::read("a\\cache", 0).dirs);
+        // ein ganzer Pfad, wie ihn der Explorer kopiert
+        let p = |below: &str| top.join(below).display().to_string();
+        let hits = |text: &str| look(t.root, &Wanted::read(text, 0), 9).0;
+        assert_eq!(hits(&p("a")), ["a"]);
+        assert_eq!(hits(&format!("\"{}\"", p("a/cache").to_uppercase())), ["cache"], "nicht auch der darin");
+        assert_eq!(files(&p("a/cache/x.t")), ["x.tmp"], "halb getippt");
+        assert_eq!(files(&p("a/*.tmp")), ["x.tmp", "y.tmp"]);
+        assert_eq!(files(&format!("{}\\", p("a\\cache"))), ["x.tmp", "y.tmp"]);
+        assert!(files(&p("cache/x.tmp")).is_empty() && files(&p("c/film.mkv")).is_empty());
     }
 
     #[test]

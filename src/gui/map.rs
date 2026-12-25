@@ -219,7 +219,7 @@ impl Draw<'_> {
 
     /// Ein Ordner, den die Suche findet: dann gehört alles darin zu den Treffern.
     fn found(&self, dir: u32) -> bool {
-        self.want.as_ref().is_some_and(|w| w.dirs && w.fits(self.t, dir, &self.t.nodes[dir as usize]))
+        self.want.as_ref().is_some_and(|w| w.dirs && w.fits(self.t, dir))
     }
 
     fn shown(&self, id: u32, inside: bool) -> bool {
@@ -230,7 +230,7 @@ impl Draw<'_> {
             Focus::Ext(e) => e == n.ext(),
             Focus::Age(a) => a == age_of(n.mtime, self.now),
         };
-        kind && self.want.as_ref().is_none_or(|w| inside && !w.unwanted(self.t, id) || w.fits(self.t, id, n))
+        kind && self.want.as_ref().is_none_or(|w| inside && !w.unwanted(self.t, id) || w.fits(self.t, id))
     }
 
     fn file_color(&self, id: u32, shown: bool) -> Color32 {

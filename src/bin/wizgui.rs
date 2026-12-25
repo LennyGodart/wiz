@@ -676,7 +676,7 @@ fn fixed(t: &Tree, id: u32) -> String {
 }
 
 /// Was man ins Suchfeld schreiben kann.
-const EXAMPLES: [(Sign, &str, &str); 8] = [
+const EXAMPLES: [(Sign, &str, &str); 9] = [
     (Sign::Search, "Größer als 1 GB", ">1 GB"),
     (Sign::Search, "Seit 1 Jahr unverändert", ">1 Jahr"),
     (Sign::Search, "Groß und alt", ">100 MB >1 Jahr"),
@@ -684,6 +684,7 @@ const EXAMPLES: [(Sign, &str, &str); 8] = [
     (Sign::Search, "Nur eine Endung", "*.iso"),
     (Sign::Search, "Eine von mehreren", "*.zip | *.7z | *.rar"),
     (Sign::Search, "Name und Größe", "backup >10 MB"),
+    (Sign::Search, "In einem Ordner", "Downloads\\*.zip"),
     (Sign::Search, "Ordner auslassen", ">1 GB !steamapps"),
 ];
 
@@ -1646,7 +1647,7 @@ impl App {
                         Focus::Ext(e) => !n.is_dir() && n.ext() == e,
                         Focus::Age(a) => !n.is_dir() && age_of(n.mtime, now) == a,
                     }
-                    && (q.is_empty() || want.fits(t, i as u32, n))
+                    && (q.is_empty() || want.fits(t, i as u32))
                     && t.dir(n.parent).is_some()
                     && (base == t.root || i as u32 != base && t.is_under(i as u32, base))
             })

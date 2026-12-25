@@ -108,7 +108,8 @@ fn seek(path: &str, text: &str, most: usize) -> Result<String, String> {
         }
         want.dirs = dirs;
         let found = wiz::search::find(&t, t.root, &want, most);
-        if dirs && found.count == 0 {
+        // eine Null nur, wenn es gar nichts gibt
+        if found.count == 0 && (dirs || !out.is_empty()) {
             continue;
         }
         let what = match (dirs, found.count) {
