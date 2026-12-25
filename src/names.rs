@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 /// Adressraum reservieren und erst bei Bedarf mit Speicher füllen.
 #[cfg(windows)]
-mod space {
+pub(crate) mod space {
     #[link(name = "kernel32")]
     extern "system" {
         fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
@@ -17,19 +17,26 @@ mod space {
     pub unsafe fn commit(at: *mut u8, len: usize) -> bool {
         !VirtualAlloc(at, len, 0x1000, 4).is_null() // MEM_COMMIT, PAGE_READWRITE
     }
+    /// Den Speicher ganzer Seiten zurückgeben, der Adressraum bleibt.
+    pub unsafe fn empty(at: *mut u8, len: usize) {
+        VirtualFree(at, len, 0x4000);
+    }
     pub unsafe fn release(at: *mut u8, _: usize) {
         VirtualFree(at, 0, 0x8000);
     }
 }
 #[cfg(not(windows))]
-mod space {
-    use rustix::mm::{mmap_anonymous, munmap, MapFlags, ProtFlags};
+pub(crate) mod space {
+    use rustix::mm::{madvise, mmap_anonymous, munmap, Advice, MapFlags, ProtFlags};
     pub fn reserve(size: usize) -> *mut u8 {
         // Linux belegt jede Seite ohnehin erst beim ersten Schreiben
         unsafe { mmap_anonymous(std::ptr::null_mut(), size, ProtFlags::READ | ProtFlags::WRITE, MapFlags::PRIVATE | MapFlags::NORESERVE) }.map_or(std::ptr::null_mut(), |p| p.cast())
     }
     pub unsafe fn commit(_: *mut u8, _: usize) -> bool {
         true
+    }
+    pub unsafe fn empty(at: *mut u8, len: usize) {
+        let _ = madvise(at.cast(), len, Advice::LinuxDontNeed);
     }
     pub unsafe fn release(at: *mut u8, size: usize) {
         let _ = munmap(at.cast(), size);

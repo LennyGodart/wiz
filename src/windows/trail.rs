@@ -3,12 +3,13 @@
 use crate::names::{Arena, NameWriter};
 use crate::ntfs::{u32le, u64le};
 use crate::sys;
-use crate::tree::{Node, Tree};
-use crate::walk::{self, Folder, Shared};
+use crate::tree::{Node, Tree, NONE};
+use crate::walk::{self, Block, Shared};
 use crate::{prof, Progress};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
+use std::ops::Range;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
@@ -118,13 +119,12 @@ impl Trail {
         Some(Trail { disk, journal, next, dirs: vec![(id, 0)], open: None })
     }
 
-    pub fn add(&mut self, id: u64, node: u32) {
-        self.dirs.push((id, node));
-    }
-
-    pub fn sort(&mut self) {
-        self.dirs.par_sort_unstable();
-        self.dirs.shrink_to_fit();
+    /// Die übrigen gelesenen Ordner: (Kennung, Knoten)
+    pub fn add(&mut self, mut dirs: Vec<(u64, u32)>) {
+        dirs.append(&mut self.dirs);
+        dirs.par_sort_unstable();
+        dirs.shrink_to_fit();
+        self.dirs = dirs;
     }
 
     fn node(&self, id: u64) -> Option<u32> {
@@ -162,12 +162,12 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
     // Namen erst zur Seite schreiben, die meisten gibt es schon
     let aside = Arena::new();
     let all = Shared::new(&old.root_path, prog, &aside, &old.table, true);
-    let read: Vec<(u32, Folder)> = list
+    let read: Vec<(u32, Block)> = list
         .into_par_iter()
         .map(|d| {
             // Umbenannt, verschoben oder neu angelegt gilt als neuer Ordner: Die Pfade darin stimmen nicht mehr
             let same = |id: u64, name: &str| trail.node(id).is_some_and(|n| n != d && old.nodes[n as usize].parent == d && old.dir(n).is_some() && old.name(n) == name);
-            (d, walk::folder(&old.path_of(d).to_string_lossy(), &all, Some(&same)))
+            (d, walk::folder(&old.path_of(d).to_string_lossy(), d, &all, Some(&same)))
         })
         .collect();
     prog.go_on()?;
@@ -176,23 +176,30 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
     let mut nodes = crate::mft::copy(&old.nodes);
     let mut count = 0u64;
     let mut free: Vec<u32> = Vec::new();
-    let mut new: Vec<(u32, Folder)> = Vec::new();
-    for (d, mut f) in read {
+    let Shared { mut store, dirs, errors, .. } = all;
+    let (items, fresh) = (&*store.items(), dirs.unwrap().into_inner().unwrap());
+    let new: HashSet<u32> = fresh.iter().map(|f| f.1).collect();
+    // Wohin jeder gelesene Eintrag kommt: noch offen, nirgendwohin, sonst sein Knoten
+    const OFF: u32 = NONE - 1;
+    let mut place = vec![NONE; items.len()];
+    let mut tops: Vec<(u32, Range<usize>)> = Vec::new();
+    for (d, b) in read {
+        let all = b.first as usize..(b.first + b.len) as usize;
         // schon mit dem Ordner darüber verschwunden, oder jetzt unlesbar: dann bleibt es, wie es war
-        if nodes[d as usize].name == 0 || f.bad {
+        if nodes[d as usize].name == 0 || !b.ok {
+            place[all].fill(OFF);
             continue;
         }
         let mut had: HashMap<&str, u32> = old.kids(d).iter().map(|&k| (old.name(k), k)).collect();
-        let fresh: HashSet<usize> = f.subs.iter().filter(|s| s.inside.is_some()).map(|s| s.at).collect();
-        for (i, n) in f.items.iter_mut().enumerate() {
-            let name = aside.get(n.name);
-            let Some(&k) = had.get(name).filter(|&&k| old.is_dir(k) == n.is_dir() && !fresh.contains(&i)) else { continue };
+        for i in all.clone() {
+            let (n, name) = (&items[i], aside.get(items[i].name));
+            let Some(&k) = had.get(name).filter(|&&k| old.is_dir(k) == n.is_dir() && !new.contains(&(i as u32))) else { continue };
             had.remove(name);
             let was = nodes[k as usize];
-            let now = Node { parent: d, name: was.name, ..*n };
+            let now = Node { name: was.name, ..*n };
             count += (now != was) as u64;
             nodes[k as usize] = now;
-            n.name = 0; // erledigt
+            place[i] = OFF; // erledigt
         }
         // übrig ist, was es nicht mehr gibt
         let mut gone: Vec<u32> = had.into_values().collect();
@@ -202,39 +209,46 @@ pub fn rescan(old: &Tree, prog: &Progress, t0: Instant) -> Result<Tree, String> 
             count += 1;
             gone.extend_from_slice(old.kids(i));
         }
-        new.push((d, f));
+        tops.push((d, all));
     }
     // erst jetzt steht fest, welche Ordner es noch gibt
-    new.retain(|(d, _)| nodes[*d as usize].name != 0);
+    for (_, all) in tops.extract_if(.., |(d, _)| nodes[*d as usize].name == 0) {
+        place[all].fill(OFF);
+    }
     let mut dirs: Vec<(u64, u32)> = trail.dirs.par_iter().copied().filter(|d| nodes[d.1 as usize].name != 0).collect();
     let mut names = NameWriter::new(&old.arena);
-    let mut errors = old.errors;
-    while let Some((parent, f)) = new.pop() {
-        errors += f.bad as u64;
-        let mut at = vec![0u32; f.items.len()];
-        for (n, at) in f.items.iter().zip(&mut at).filter(|(n, _)| n.name != 0) {
-            let n = Node { parent, name: names.push_str(aside.get(n.name)).at, ..*n };
-            count += 1;
-            *at = free.pop().unwrap_or(nodes.len() as u32);
-            if *at as usize == nodes.len() { nodes.push(n) } else { nodes[*at as usize] = n }
-        }
-        for s in f.subs {
-            if let Some(inside) = s.inside {
-                dirs.push((s.id, at[s.at]));
-                new.push((at[s.at], inside));
+    let mut put = |i: usize, parent: u32| {
+        let n = Node { parent, name: names.push_str(aside.get(items[i].name)).at, ..items[i] };
+        count += 1;
+        let at = free.pop().unwrap_or(nodes.len() as u32);
+        if at as usize == nodes.len() { nodes.push(n) } else { nodes[at as usize] = n }
+        at
+    };
+    for (d, all) in tops {
+        for i in all {
+            if place[i] == NONE {
+                place[i] = put(i, d);
             }
         }
     }
+    // der Rest liegt in neuen Ordnern, und die stehen immer vor ihrem Inhalt
+    for i in 0..items.len() {
+        if place[i] == NONE {
+            let up = place[items[i].parent as usize];
+            place[i] = if up == OFF { OFF } else { put(i, up) };
+        }
+    }
+    dirs.extend(fresh.into_iter().map(|(id, i)| (id, place[i as usize])).filter(|d| d.1 != OFF));
     prof("  eingearbeitet", t0.elapsed());
 
     let mut t = Tree::new(nodes, old.arena.clone(), old.table.clone(), old.root, old.root_path.clone());
     t.metric = old.metric;
     t.finish();
-    let mut trail = Trail { disk: trail.disk.clone(), journal: trail.journal, next, dirs, open: Some(open) };
-    trail.sort();
+    let mut trail = Trail { disk: trail.disk.clone(), journal: trail.journal, next, dirs: Vec::new(), open: Some(open) };
+    trail.add(dirs);
     t.trail = Some(trail);
     t.follows = true;
-    t.errors = errors;
+    t.errors = old.errors + errors.into_inner();
     t.method = format!("Änderungen seit dem letzten Scan: {count} (ohne Adminrechte)");
     t.secs = t0.elapsed().as_secs_f64();
     prof("Baum fertig", t0.elapsed());
