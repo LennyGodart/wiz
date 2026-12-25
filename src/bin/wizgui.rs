@@ -1600,7 +1600,6 @@ impl App {
             let tight = names.iter().map(|w| w + 18.0).sum::<f32>() + 764.0 > ui.available_width();
             // und bliebe vom Pfadfeld kaum etwas, stehen die Laufwerke in einer Liste
             let listed = tight && ui.available_width() - names.iter().map(|w| w + 18.0).sum::<f32>() - 496.0 < 160.0;
-            let (label, wide, rest) = if tight && !listed { ("", 0.0, 490.0) } else { (if busy { "Stoppen" } else if fresh { "Scannen" } else { "Neu scannen" }, 122.0, 584.0) };
             if listed {
                 let inside = |x: &&DriveInfo| now.get(..x.root.len()).is_some_and(|p| p.eq_ignore_ascii_case(&x.root));
                 let here = self.drives.iter().filter(inside).max_by_key(|x| x.root.len());
@@ -1637,6 +1636,9 @@ impl App {
                 }
             }
             ui.add_space(6.0);
+            // auch neben der Liste kann es eng werden, wenn jemand alles größer stellt
+            let short = tight && !listed || ui.available_width() < 700.0;
+            let (label, wide, rest) = if short { ("", 0.0, 490.0) } else { (if busy { "Stoppen" } else if fresh { "Scannen" } else { "Neu scannen" }, 122.0, 584.0) };
             let width = (ui.available_width() - rest).clamp(72.0, 380.0);
             let r = field(ui, &mut self.input, egui::Id::unique("ziel"), TARGET.0, width, 7, 7).on_hover_text(TARGET.1);
             if r.lost_focus() && ui.input(|i| i.key_pressed(K::Enter)) {
@@ -3060,6 +3062,12 @@ impl App {
     fn paint(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll();
+        // Strg+Plus nur so weit, wie noch alles ins Fenster passt
+        let (size, zoom) = (ctx.content_rect().size(), ctx.zoom_factor());
+        let most = zoom * (size / LEAST).min_elem();
+        if zoom > 1.0 && most < zoom && size.min_elem() > 100.0 {
+            ctx.set_zoom_factor(most.max(1.0));
+        }
         // Wer ein anderes Laufwerk misst, will nicht das alte sehen. Geht es schnell, flackert auch nichts.
         // Eine offene Frage gehört aber noch zum alten Stand, die bleibt stehen.
         let away = !self.asked() && self.run.as_ref().is_some_and(|r| r.other && r.since.elapsed() > Duration::from_millis(400));
@@ -3209,6 +3217,9 @@ fn launch() -> eframe::Result {
     }
     open(eframe::Renderer::Wgpu)
 }
+
+/// So viel Platz braucht der Inhalt, wenn alles größer gestellt ist.
+const LEAST: egui::Vec2 = vec2(680.0, 400.0);
 
 /// Kleiner geht das Fenster nicht.
 const SMALL: egui::Vec2 = vec2(960.0, 600.0);
@@ -4535,6 +4546,73 @@ mod tests {
         assert_eq!(s.app.data.as_ref().unwrap().path, s.dir.join("gross").display().to_string());
         let out = s.step(vec![]);
         assert!(texts(&out).lines().any(|l| l == "M:"), "zeigt das gewählte Laufwerk: {}", texts(&out));
+    }
+
+    /// Alles größer gestellt, im kleinsten Fenster: In der Kopfzeile liegt trotzdem nichts übereinander.
+    #[test]
+    fn groesser_im_kleinsten_fenster() {
+        let mut s = Stage::new("lupe");
+        let place = |out: &egui::FullOutput, name: &str| {
+            let hit = |x: &egui::epaint::ClippedShape| match &x.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => Some(Rect::from_min_size(t.pos, t.galley.size())),
+                _ => None,
+            };
+            out.shapes.iter().find_map(hit).unwrap_or_else(|| panic!("{name} fehlt"))
+        };
+        for name in ["C:", "D:"] {
+            let root = if name == "C:" { s.dir.ancestors().last().unwrap().display().to_string() } else { format!("{name}\\") };
+            s.app.drives = vec![DriveInfo { root, name: name.into(), label: "Daten".into(), fs: "NTFS".into(), total: 9 << 30, free: 4 << 30 }; if name == "C:" { 1 } else { 11 }];
+            for w in [680.0, 700.0, 740.0, 780.0, 860.0, 960.0] {
+                s.size = vec2(w, 424.0);
+                s.step(vec![]);
+                let out = s.step(vec![]);
+                // rechts vom Knopf „Dateigröße“: Updates, Farben und Hilfe, je 28 breit
+                let (last, help) = (place(&out, "Dateigröße").max.x + 10.0, place(&out, "?").center().x - 14.0 - 2.0 * 30.0);
+                assert!(last <= help, "{name} {w}: {last} > {help}");
+            }
+        }
+        // Hilfe, Rückfrage und Update-Fenster ganz im Bild, samt der Knöpfe unten
+        s.size = LEAST;
+        let inside = |s: &mut Stage, names: &[&str]| {
+            for _ in 0..3 {
+                s.step(vec![]);
+            }
+            let out = s.step(vec![]);
+            for name in names {
+                let r = place(&out, name);
+                assert!(Rect::from_min_size(Pos2::ZERO, LEAST).contains_rect(r), "{name} {r}");
+            }
+        };
+        s.key(K::F1);
+        inside(&mut s, &[concat!("Hilfe zu wiz ", env!("CARGO_PKG_VERSION")), "Schließen"]);
+        s.key(K::Escape);
+        s.app.sel = Some(s.id("ton.mp3"));
+        s.key(K::Delete);
+        inside(&mut s, &["Datei in den Papierkorb legen", "Abbrechen"]);
+        s.key(K::Escape);
+        updates::offer(&mut s.app.updates, wiz::update::Release { version: "9.9.9".into(), notes: "- neu\n".repeat(40), msi: None, sig: None });
+        inside(&mut s, &["Neue Version von wiz", "Später"]);
+        s.app.updates = updates::Updater::idle();
+        // weiter lässt es sich nicht vergrößern
+        s.size = SMALL;
+        s.step(vec![]);
+        s.ctx.set_zoom_factor(3.0);
+        for _ in 0..4 {
+            s.step(vec![]);
+            s.size = SMALL / s.ctx.zoom_factor();
+        }
+        assert!((SMALL.x / s.ctx.zoom_factor() - LEAST.x).abs() < 1.0, "{}", s.ctx.zoom_factor());
+        s.ctx.set_zoom_factor(1.0);
+        s.step(vec![]);
+        s.size = vec2(2560.0, 1400.0);
+        s.step(vec![]);
+        s.ctx.set_zoom_factor(2.0);
+        s.step(vec![]);
+        s.size /= 2.0;
+        for _ in 0..3 {
+            s.step(vec![]);
+        }
+        assert_eq!(s.ctx.zoom_factor(), 2.0, "auf einem großen Bildschirm geht mehr");
     }
 
     /// Neuer Pfad im Feld: Eingabe und der Knopf daneben scannen ihn, F5 bleibt beim gezeigten Ordner.

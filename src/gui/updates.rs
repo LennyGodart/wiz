@@ -203,7 +203,9 @@ impl Updater {
                         text(ui, &format!("Du hast Version {}.", update::current()), th.soft);
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new("Was ist neu").font(strong(13.0)).color(th.text));
-                        let (area, _) = ui.allocate_exact_size(vec2(W - 40.0, 220.0), Sense::hover());
+                        // die Knöpfe darunter müssen auch im kleinsten Fenster zu sehen sein
+                        let tall = (ctx.content_rect().height() - 300.0).clamp(80.0, 220.0);
+                        let (area, _) = ui.allocate_exact_size(vec2(W - 40.0, tall), Sense::hover());
                         sunk(ui, &th, area, th.well);
                         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(area.shrink(10.0)));
                         egui::ScrollArea::vertical().id_salt("neu").auto_shrink(false).show(&mut c, |ui| {

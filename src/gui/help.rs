@@ -28,7 +28,8 @@ const KEYS: &[(&str, &str)] = &[
 const MOUSE: &[(&str, &str)] = &[
     ("Rechte Taste", "Menü mit allem, was geht"),
     ("Strg oder Umschalt", "mehrere auswählen"),
-    ("Doppelklick, Mausrad", "Karte: in den Ordner hinein"),
+    ("Doppelklick", "Karte: in den Ordner hinein"),
+    ("Mausrad", "Karte: hinein und wieder hinaus"),
     ("Daumentasten", "Karte zurück und vor"),
     ("Spaltenkopf", "sortieren, noch einmal dreht um"),
     ("Ordner hereinziehen", "diesen Ordner scannen"),
@@ -53,20 +54,33 @@ fn list(ui: &mut Ui, th: &Theme, title: &str, first: f32, rows: impl Iterator<It
 pub fn show(ctx: &egui::Context, th: &Theme) -> bool {
     let mut close = false;
     let frame = egui::Frame::new().fill(th.panel).stroke(Stroke::new(1.0, th.edge));
-    let all = WIDE[0] + WIDE[1] + 32.0;
+    // Reicht der Platz nicht, kommt alles untereinander, und was nicht hineinpasst, lässt sich rollen.
+    let room = ctx.content_rect().size();
+    let beside = room.x > WIDE[0] + WIDE[1] + 48.0;
+    let all = if beside { WIDE[0] + WIDE[1] + 32.0 } else { WIDE[0] + 48.0 };
     let m = egui::Modal::new(egui::Id::unique("hilfe")).frame(frame).show(ctx, |ui| {
         ui.set_width(all);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let (bar, _) = ui.allocate_exact_size(vec2(all, 28.0), Sense::hover());
         title_bar(ui, th, bar, concat!("Hilfe zu wiz ", env!("CARGO_PKG_VERSION")));
         egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 16, top: 10, bottom: 16 }).show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(vec2(WIDE[0], 0.0), Layout::top_down(Align::Min), |ui| list(ui, th, "Tasten", 200.0, KEYS.iter().copied()));
-                ui.allocate_ui_with_layout(vec2(WIDE[1], 0.0), Layout::top_down(Align::Min), |ui| {
-                    list(ui, th, "Maus", 180.0, MOUSE.iter().copied());
+            let keys = |ui: &mut Ui| list(ui, th, "Tasten", 200.0, KEYS.iter().copied());
+            let rest = |ui: &mut Ui, first| {
+                list(ui, th, "Maus", first, MOUSE.iter().copied());
+                ui.add_space(8.0);
+                list(ui, th, "Suche", first, crate::EXAMPLES.iter().map(|x| (x.2, x.1)));
+            };
+            egui::ScrollArea::vertical().max_height((room.y - 116.0).max(60.0)).show(ui, |ui| {
+                if beside {
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(vec2(WIDE[0], 0.0), Layout::top_down(Align::Min), keys);
+                        ui.allocate_ui_with_layout(vec2(WIDE[1], 0.0), Layout::top_down(Align::Min), |ui| rest(ui, 180.0));
+                    });
+                } else {
+                    keys(ui);
                     ui.add_space(8.0);
-                    list(ui, th, "Suche", 180.0, crate::EXAMPLES.iter().map(|x| (x.2, x.1)));
-                });
+                    rest(ui, 200.0);
+                }
             });
             ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
