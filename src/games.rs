@@ -57,15 +57,28 @@ pub fn order(s: Option<&Steam>) -> u32 {
     s.map(Steam::idle).filter(|&t| t > 0).unwrap_or(u32::MAX)
 }
 
+/// Liegt in einem Ordner mit diesem Namen jedes Spiel für sich? `above`: der Ordner darüber.
+fn shelf(name: &str, above: impl Fn() -> String) -> bool {
+    let data = || DATA.iter().any(|d| d.eq_ignore_ascii_case(&above()));
+    SHELVES.iter().any(|s| s.0.eq_ignore_ascii_case(name) && if s.1.is_empty() { !data() } else { s.1.eq_ignore_ascii_case(&above()) })
+}
+
+fn tool(name: &str) -> bool {
+    TOOLS.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// Führt dieser Weg in ein Spiel? Dann, an welcher Stelle darin der Ordner des Spiels steht.
+pub fn on(way: &[&str]) -> Option<usize> {
+    (1..way.len()).find(|&k| shelf(way[k - 1], || way[..k - 1].last().unwrap_or(&"").to_string()) && !tool(way[k]))
+}
+
 /// Spiele ab dieser Größe, größte zuerst.
 pub fn folders(t: &Tree, least: u64) -> Vec<u32> {
     let end = |p: Option<&Path>| p.and_then(|p| p.file_name()?.to_str().map(str::to_owned)).unwrap_or_default();
     let name = |i: u32| if i == t.root { end(Some(&t.root_path)) } else { t.name(i).to_owned() };
     let above = |i: u32| if i == t.root { end(t.root_path.parent()) } else { name(t.nodes[i as usize].parent) };
-    let data = |i: u32| DATA.iter().any(|d| d.eq_ignore_ascii_case(&above(i)));
-    let shelf = |i: u32| SHELVES.iter().any(|s| s.0.eq_ignore_ascii_case(&name(i)) && if s.1.is_empty() { !data(i) } else { s.1.eq_ignore_ascii_case(&above(i)) });
-    let shelves: Vec<u32> = t.known.par_iter().with_min_len(4096).copied().filter(|&i| t.dir(i).is_some() && shelf(i)).collect();
-    let mut v: Vec<u32> = shelves.iter().flat_map(|&i| t.kids(i)).copied().filter(|&i| t.is_dir(i) && !TOOLS.iter().any(|n| n.eq_ignore_ascii_case(t.name(i))) && t.nodes[i as usize].tag & (LINK | CLOUD) == 0 && t.alloc(i) >= least).collect();
+    let shelves: Vec<u32> = t.known.par_iter().with_min_len(4096).copied().filter(|&i| t.dir(i).is_some() && shelf(&name(i), || above(i))).collect();
+    let mut v: Vec<u32> = shelves.iter().flat_map(|&i| t.kids(i)).copied().filter(|&i| t.is_dir(i) && !tool(t.name(i)) && t.nodes[i as usize].tag & (LINK | CLOUD) == 0 && t.alloc(i) >= least).collect();
     v.sort_by_key(|&i| (std::cmp::Reverse(t.alloc(i)), i));
     v
 }

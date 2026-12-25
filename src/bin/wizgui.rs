@@ -1427,16 +1427,21 @@ impl App {
                         (_, [one]) => self.spared = format!(" {} ist geschützt und bleibt.", t.label(*one)),
                         _ => self.spared = format!(" {} weitere sind geschützt und bleiben.", num(stay.len() as u64)),
                     }
-                    let wary: Vec<String> = ids.iter().filter_map(|&i| wiz::known::about(t, i)).filter(|x| x.contains("löschen")).collect();
+                    a.ids = ids;
+                }
+                // Hier gilt, was die Gruppe sagt: manche Ordner nur leeren, von gleichen Dateien eine behalten
+                a.tidy |= self.tab == Tab::Tidy && a.ids.iter().all(|&i| self.tidy.lists(i));
+                if let Some(t) = self.data.as_ref().map(|d| &d.tree) {
+                    let owner = |i| wiz::known::owner(t, i).filter(|_| !a.tidy);
+                    let hint = |&i: &u32| wiz::known::about(t, i).filter(|x| x.contains("löschen")).or_else(|| owner(i));
+                    let mut seen = HashSet::new();
+                    let wary: Vec<String> = a.ids.iter().filter(|&&i| t.exists(i)).filter_map(hint).filter(|x| seen.insert(x.clone())).collect();
                     self.wary = match &wary[..] {
                         [] => String::new(),
                         [one] => one.clone(),
                         [one, more @ ..] => format!("{one}. Dazu noch {} mit so einem Hinweis", num(more.len() as u64)),
                     };
-                    a.ids = ids;
                 }
-                // Hier gilt, was die Gruppe sagt: manche Ordner nur leeren, von gleichen Dateien eine behalten
-                a.tidy |= self.tab == Tab::Tidy && a.ids.iter().all(|&i| self.tidy.lists(i));
                 // was schon im Papierkorb liegt, kann nur noch ganz weg
                 a.forever |= self.data.as_ref().is_some_and(|d| a.ids.iter().any(|&i| d.tree.exists(i) && clean::note(&d.tree, i).is_some()));
                 (self.room, self.asking) = (Default::default(), None);
@@ -2746,7 +2751,8 @@ impl App {
             if t.partly(id) || t.locked(id) {
                 ui.label(egui::RichText::new(if t.locked(id) { SHUT } else { MORE }).color(th.danger));
             }
-            if let Some(what) = wiz::known::about(t, id) {
+            let owner = || wiz::known::owner(t, id).filter(|_| !ask.tidy);
+            if let Some(what) = wiz::known::about(t, id).or_else(owner) {
                 let c = if what.contains("löschen") { th.danger } else { th.text };
                 ui.label(egui::RichText::new(what).color(c));
             }
