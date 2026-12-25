@@ -8,7 +8,7 @@ use std::fmt::Write;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 pub mod archive;
@@ -300,23 +300,41 @@ fn still(path: &str, size: u64, mtime: u32) -> bool {
 /// Sind beide noch gleich, und wirklich zwei Dateien statt zwei Wege zur selben? Manche Programme stellen nach
 /// dem Schreiben das alte Datum wieder ein (VeraCrypt bei seinen Containern). Wurde seit der Suche eine der
 /// beiden angefasst oder lässt sich das nicht sagen, wird darum noch einmal verglichen.
-pub fn both(a: (&str, &Twin), b: (&str, &Twin), size: u64, stop: &AtomicBool) -> bool {
+pub fn both(a: (&str, &Twin), b: (&str, &Twin), size: u64, look: &Progress) -> bool {
     [a, b].iter().all(|x| still(x.0, size, x.1.mtime))
         && matches!((sys::file_id(a.0), sys::file_id(b.0)), (Some(x), Some(y)) if x != y)
-        && ([a, b].iter().all(|x| x.1.touched != 0 && sys::touched(x.0) == x.1.touched) || same([a, b].map(|x| One { id: x.1.id, mtime: x.1.mtime, path: x.0.into() }), size, stop))
+        && ([a, b].iter().all(|x| x.1.touched != 0 && sys::touched(x.0) == x.1.touched) || same([a, b].map(|x| One { id: x.1.id, mtime: x.1.mtime, path: x.0.into() }), size, look))
+}
+
+/// Solange das lebt, ist der Vergleich im Fenster zu sehen.
+struct Shown<'a>(&'a Progress);
+impl<'a> Shown<'a> {
+    fn new(look: &'a Progress, bytes: u64) -> Self {
+        look.done.store(0, Relaxed);
+        look.total.store(bytes, Relaxed);
+        Shown(look)
+    }
+}
+impl Drop for Shown<'_> {
+    fn drop(&mut self) {
+        self.0.total.store(0, Relaxed);
+    }
 }
 
 /// Byte für Byte derselbe Inhalt?
-fn same(pair: [One; 2], size: u64, stop: &AtomicBool) -> bool {
+fn same(pair: [One; 2], size: u64, look: &Progress) -> bool {
+    let _shown = Shown::new(look, size);
     let mut open = pair.iter().filter_map(|one| Some((open(one, size, true)?, Buf::new(1 << 20))));
     let (Some((mut a, mut x)), Some((mut b, mut y))) = (open.next(), open.next()) else { return false };
     let mut left = size;
     while left > 0 {
         let n = left.min(1 << 20) as usize;
-        if stop.load(Relaxed) || !fill(&mut a, &mut x, n) || !fill(&mut b, &mut y, n) || x[..n] != y[..n] {
+        // beide zugleich, sonst wartet über das Netz immer eine auf die andere
+        if look.go_on().is_err() || rayon::join(|| fill(&mut a, &mut x, n), || fill(&mut b, &mut y, n)) != (true, true) || x[..n] != y[..n] {
             return false;
         }
         left -= n as u64;
+        look.done.fetch_add(n as u64, Relaxed);
     }
     true
 }
@@ -532,8 +550,9 @@ mod tests {
             (Twin { touched: 0, ..Twin::new(0, &p, unix(&fs::metadata(&p).unwrap())) }, p)
         };
         let ((a, x), (b, y)) = (blind("d/eins"), blind("d/zwei"));
-        let equal = || both((&x, &a), (&y, &b), N as u64, &AtomicBool::new(false));
-        assert!(equal());
+        let look = Progress::default();
+        let equal = || both((&x, &a), (&y, &b), N as u64, &look);
+        assert!(equal() && (look.done.load(Relaxed), look.total.load(Relaxed)) == (N as u64, 0));
         let when = fs::metadata(&y).unwrap().modified().unwrap();
         put("d/zwei", N / 2, N);
         File::options().write(true).open(&y).unwrap().set_modified(when).unwrap();

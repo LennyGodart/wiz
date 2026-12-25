@@ -1,13 +1,13 @@
 //! ZIP- und RAR-Dateien, deren Inhalt schon ausgepackt daneben liegt. Verglichen wird mit den Prüfsummen, die
 //! darin stehen: Wer eine der Dateien seitdem geändert hat, für den ist das Archiv das Original und bleibt außen
 //! vor. Ausgepackt wird nichts.
-use super::{fill, open, unix, Buf, One, Twin};
+use super::{fill, open, unix, Buf, One, Shown, Twin};
 use crate::{sys, Progress, Tree};
 use rayon::prelude::*;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Ein ZIP-Verzeichnis, das größer ist, liest wiz nicht: Es käme ganz in den Arbeitsspeicher.
 const ROOM: u64 = 32 << 20;
@@ -40,11 +40,16 @@ impl Archive {
 
     /// Direkt vor dem Löschen: das Archiv noch dasselbe, und der ganze Inhalt noch so da wie bei der Suche?
     /// Gelesen werden dafür meistens nur die Namen im Archiv.
-    pub fn still(&self, path: &str, stop: &AtomicBool) -> bool {
+    pub fn still(&self, path: &str, look: &Progress) -> bool {
         let one = One { id: self.file.id, mtime: self.file.mtime, path: path.into() };
         let Some(all) = open(&one, self.size, false).and_then(|f| list(f, self.size, |_| true)) else { return false };
-        let equal = |e: &Entry| !stop.load(Relaxed) && crc(&self.base.join(&e.path), e.size, &|_| ()) == Some(e.crc);
-        seal(&self.base, &all).is_some_and(|s| s.0 == self.seal) && (self.sure || all.par_iter().with_max_len(8).all(equal))
+        let more = |n: u64| _ = look.done.fetch_add(n, Relaxed);
+        let equal = |e: &Entry| look.go_on().is_ok() && crc(&self.base.join(&e.path), e.size, &more) == Some(e.crc);
+        if seal(&self.base, &all).is_none_or(|s| s.0 != self.seal) {
+            return false;
+        }
+        let _shown = (!self.sure).then(|| Shown::new(look, all.iter().map(|e| e.size).sum()));
+        self.sure || all.par_iter().with_max_len(8).all(equal)
     }
 }
 
@@ -487,7 +492,7 @@ mod tests {
         assert_eq!(all.len() - got.len(), cfg!(windows) as usize);
         assert_eq!(got, ["a (12).zip", "a.zip", "b.zip", "c.zip", "g.rar", "x.ZIP"]);
         assert!(all.iter().all(|z| z.here(&t)), "steht gleich wieder nicht mehr in der Liste");
-        let go = AtomicBool::new(false);
+        let go = Progress::default();
         assert!(all.iter().all(|z| z.files == 3 && z.here(&t) && z.still(&t.label(z.file.id), &go)));
 
         // Wo sich nicht sagen lässt, wann zuletzt geschrieben wurde, zählt der Inhalt

@@ -3,7 +3,7 @@
 use crate::sys;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 
 #[cfg(windows)]
@@ -20,6 +20,15 @@ pub struct Job {
     /// gelöschte Dateien
     pub done: AtomicU64,
     pub stop: AtomicBool,
+    /// solange davor noch einmal verglichen wird: wie viele Bytes davon geschafft sind
+    pub look: crate::Progress,
+}
+
+impl Job {
+    pub fn halt(&self) {
+        self.stop.store(true, Relaxed);
+        self.look.stop.store(true, Relaxed);
+    }
 }
 
 /// Was übrig geblieben ist und warum.
@@ -124,7 +133,6 @@ pub fn undo(paths: &[String], since: SystemTime, until: SystemTime) -> (usize, O
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::atomic::Ordering::Relaxed;
 
     #[test]
     fn viele_auf_einmal() {

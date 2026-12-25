@@ -24,7 +24,7 @@ use parts::{bevel, chip, dialog, entry, field, fit, focus_ring, gap, left, meter
 use rayon::prelude::*;
 use signs::Sign;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -360,10 +360,10 @@ enum Proof {
 }
 
 impl Proof {
-    fn holds(&self, path: &str, stop: &AtomicBool) -> bool {
+    fn holds(&self, path: &str, look: &Progress) -> bool {
         match self {
-            Proof::Twin(size, mine, keep, theirs) => twins::both((path, mine), (keep, theirs), *size, stop),
-            Proof::Archive(z) => z.still(path, stop),
+            Proof::Twin(size, mine, keep, theirs) => twins::both((path, mine), (keep, theirs), *size, look),
+            Proof::Archive(z) => z.still(path, look),
             Proof::Old(days) => clean::rested(path, *days),
         }
     }
@@ -407,7 +407,7 @@ fn clear(list: &[Target], root: &std::path::Path, forever: bool, job: &Job) -> R
     let (mut bad, mut kept, mut gone, mut unfit, mut lost) = (None, 0, 0, Vec::new(), 0);
     // Ist die andere inzwischen weg oder verändert, wäre das hier die letzte
     let away = remove::rerouted(list.iter().map(|x| x.path.as_str()), root);
-    let last = |x: &Target| x.proof.as_ref().is_some_and(|p| !p.holds(&x.path, &job.stop));
+    let last = |x: &Target| x.proof.as_ref().is_some_and(|p| !p.holds(&x.path, &job.look));
     // Einzelne Dateien kommen gemeinsam in den Papierkorb, das ist viel schneller. Von zwei gleichen darf dabei
     // nie auch die andere auf der Liste stehen: Geprüft wird ja, bevor eine von beiden weg ist. Aus demselben
     // Grund geht ein Archiv immer einzeln, nach allem anderen: Sein Inhalt könnte auch auf der Liste stehen
@@ -1543,7 +1543,7 @@ impl App {
             }
             Act::Halt => {
                 if let Some(b) = &self.bin {
-                    b.job.stop.store(true, Relaxed);
+                    b.job.halt();
                 }
                 self.pack.halt();
             }
@@ -2559,13 +2559,20 @@ impl App {
         if let Some(b) = &self.bin {
             let (w, done) = (&b.wish, b.job.done.load(Relaxed));
             let is = if w.ids.len() > 1 { "werden" } else { "wird" };
+            // Kleines ist schneller verglichen, als man es lesen kann
+            let (read, all) = (b.job.look.done.load(Relaxed), b.job.look.total.load(Relaxed));
+            let slow = all >= 200 << 20;
             let s = match (w.forever, w.dir) {
                 (false, _) if w.several() => format!("{} {is} in den Papierkorb gelegt: {} von {}", w.name, num(done), files(w.files)),
                 (false, _) => format!("{} {is} in den Papierkorb gelegt", w.name),
                 (true, false) => format!("{} {is} gelöscht", w.name),
                 (true, true) => format!("{} {is} gelöscht: {} von {}", w.name, num(done), files(w.files)),
             };
-            work = Some((s, (w.forever && w.dir || w.several()).then_some(done as f32 / w.files.max(1) as f32)));
+            work = Some(if slow {
+                (format!("{} {is} vorher noch einmal verglichen: {} von {}", w.name, bytes(read), bytes(all)), Some(read as f32 / all as f32))
+            } else {
+                (s, (w.forever && w.dir || w.several()).then_some(done as f32 / w.files.max(1) as f32))
+            });
         }
         if let Some((s, part)) = work {
             if let Some(part) = part {
@@ -5183,6 +5190,26 @@ mod tests {
         let r = clear(&list, &std::path::absolute(&s.dir).unwrap(), true, &Job::default());
         assert!(r.res.is_ok() && (r.gone, r.kept, r.unfit.len()) == (2, 0, 1), "{:?}", r.unfit);
         assert!(!s.dir.join("ruht").exists() && !s.dir.join("datei").exists() && s.dir.join("neu/tief/a").exists());
+    }
+
+    /// Vor dem Löschen einer großen doppelten Datei wird auf manchen Laufwerken noch einmal verglichen. Das dauert,
+    /// also steht es da und lässt sich anhalten.
+    #[test]
+    fn noch_einmal_vergleichen() {
+        let mut s = Stage::set("vergleich", |d| std::fs::write(d.join("film.mkv"), "1").unwrap());
+        let ((_tx, rx), job, id) = (channel(), Arc::new(Job::default()), s.id("film.mkv"));
+        let wish = Wish { ids: vec![id], version: s.app.version, list: vec![], name: "film.mkv".into(), dir: false, files: 1, size: 1, forever: true, tidy: true };
+        s.app.bin = Some(Deleting { wish, since: SystemTime::now(), job: job.clone(), rx });
+        let shown = |s: &mut Stage| texts(&s.step(vec![]));
+        assert!(shown(&mut s).contains("film.mkv wird gelöscht"));
+        job.look.done.store(1 << 30, Relaxed);
+        job.look.total.store(4 << 30, Relaxed);
+        let text = shown(&mut s);
+        assert!(text.contains("film.mkv wird vorher noch einmal verglichen: 1,00 GB von 4,00 GB") && text.contains("Anhalten"), "{text}");
+        let ctx = s.ctx.clone();
+        s.app.act(&ctx, Act::Halt);
+        assert!(job.stop.load(Relaxed) && job.look.go_on().is_err());
+        s.app.bin = None;
     }
 
     /// Zwei gleiche Dateien, und beide verlassen sich auf die andere: Eine muss übrig bleiben.
