@@ -2,10 +2,16 @@
 use crate::{Node, Tree};
 use rayon::prelude::*;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::OnceLock;
 
 /// Was gesucht wird. Zeiten in Unix-Sekunden; `since` 0 und `until` `u32::MAX` heißen egal.
 pub struct Wanted {
     pub name: Pattern,
+    /// was nicht dabei sein soll, auch nichts in Ordnern, die so heißen
+    pub not: Vec<Pattern>,
+    /// je Ordner: noch nicht nachgesehen, erwünscht oder unerwünscht
+    seen: OnceLock<Vec<AtomicU8>>,
     pub dirs: bool,
     /// belegter Platz
     pub min: u64,
@@ -17,13 +23,14 @@ pub struct Wanted {
 /// Alle Dateien.
 impl Default for Wanted {
     fn default() -> Self {
-        Wanted { name: Pattern::new(""), dirs: false, min: 0, max: u64::MAX, since: 0, until: u32::MAX }
+        Wanted { name: Pattern::new(""), not: vec![], seen: OnceLock::new(), dirs: false, min: 0, max: u64::MAX, since: 0, until: u32::MAX }
     }
 }
 
 impl Wanted {
     /// Was im Suchfeld steht: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (älter), `<7 Tage` (neuer). Ohne
-    /// Einheit sind es MB. `*.mp4 | *.mkv` meint das eine oder das andere. Der Rest ist der Name; ohne ihn geht es nur um Dateien, sonst auch um Ordner.
+    /// Einheit sind es MB. `*.mp4 | *.mkv` meint das eine oder das andere, `!steamapps` lässt etwas aus.
+    /// Der Rest ist der Name; ohne ihn geht es nur um Dateien, sonst auch um Ordner.
     pub fn read(text: &str, now: u32) -> Self {
         let mut w = Wanted::default();
         let cut = |s: &str, inside: fn(char) -> bool| s.find(|c| !inside(c)).unwrap_or(s.len());
@@ -58,9 +65,60 @@ impl Wanted {
                 _ => w.since = now.saturating_sub((n * one) as u32),
             }
         }
-        w.dirs = !name.is_empty();
-        w.name = Pattern::new(&name);
+        w.name(&name);
         w
+    }
+
+    /// Den Namen und alles nach einem `!` lesen. Mit Leerzeichen: `!"Program Files"`.
+    pub fn name(&mut self, text: &str) {
+        let mut name = text.trim().to_owned();
+        while let Some(at) = name.match_indices('!').map(|m| m.0).find(|&i| i == 0 || name[..i].ends_with(char::is_whitespace)) {
+            let tail = &name[at + 1..];
+            let (word, rest) = match tail.strip_prefix('"') {
+                Some(quoted) => quoted.split_once('"').unwrap_or((quoted, "")),
+                None => tail.split_once(char::is_whitespace).unwrap_or((tail, "")),
+            };
+            if !word.trim().is_empty() {
+                self.not.push(Pattern::new(word.trim()));
+            }
+            name = format!("{} {}", name[..at].trim_end(), rest.trim_start()).trim().to_owned();
+        }
+        self.dirs = !name.is_empty();
+        self.name = Pattern::new(&name);
+    }
+
+    /// Heißt es selbst oder ein Ordner darüber so, wie es nicht heißen soll? Gilt nur für einen Baum.
+    pub fn unwanted(&self, t: &Tree, i: u32) -> bool {
+        const FINE: u8 = 1;
+        const BAD: u8 = 2;
+        // Was in der Luft hängt, führt vielleicht nie zur Wurzel
+        if self.not.is_empty() || t.dir(t.nodes[i as usize].parent).is_none() {
+            return false;
+        }
+        let seen = self.seen.get_or_init(|| t.nodes.iter().map(|_| AtomicU8::new(0)).collect());
+        let mut at = i;
+        let answer = loop {
+            let known = seen[at as usize].load(Relaxed);
+            if known != 0 {
+                break known;
+            }
+            if at == t.root {
+                break FINE;
+            }
+            let n = &t.nodes[at as usize];
+            if self.not.iter().any(|p| p.matches(t.arena.get(n.name))) {
+                break BAD;
+            }
+            at = n.parent;
+        };
+        // für alle auf dem Weg merken
+        let mut up = i;
+        while up != at {
+            seen[up as usize].store(answer, Relaxed);
+            up = t.nodes[up as usize].parent;
+        }
+        seen[at as usize].store(answer, Relaxed);
+        answer == BAD
     }
 
     /// Passen Größe, Alter und Name? Das Billige zuerst.
@@ -71,6 +129,7 @@ impl Wanted {
             && room <= self.max
             && !(dated && (when == 0 || when < self.since || when > self.until))
             && self.name.matches(t.arena.get(n.name))
+            && !self.unwanted(t, i)
     }
 }
 
@@ -242,6 +301,12 @@ mod tests {
         assert_eq!(look(t.root, &Wanted { min: 40_000, ..want("", false) }, 9).0, ["film.mkv", "x.tmp"]);
         assert_eq!(look(t.root, &Wanted { until: 1000, ..want("", false) }, 9).1, 0);
         assert_eq!(look(t.root, &Wanted { since: 1000, ..want("", false) }, 9).1, 4);
+        // etwas auslassen: am eigenen Namen oder an einem Ordner darüber
+        let but = |text: &str| look(t.root, &Wanted { dirs: false, ..Wanted::read(text, 0) }, 9);
+        assert_eq!(but("*.tmp !y"), (vec!["x.tmp", "z.TMP"], 2, 80_000));
+        assert_eq!(but("!cache"), (vec!["film.mkv"], 1, 90_000));
+        assert_eq!(but("!*.mkv !b").0, ["x.tmp", "y.tmp"]);
+        assert_eq!(but("!wiz-finden*").1, 4, "der gescannte Ordner selbst zählt nicht");
         assert_eq!(types(&t, a), [("mkv", 90_000, 1), ("tmp", 70_000, 2)]);
     }
 
@@ -287,6 +352,14 @@ mod tests {
         }
         let w = Wanted::read("*.mp4 | *.mkv >5 mb", NOW);
         assert!(w.min == 5 * mb && w.name.matches("a.mkv") && w.name.matches("a.mp4") && !w.name.matches("a.txt"));
+        for s in ["*.mp4 !alt !\"Program Files\" >5 mb", "!alt *.mp4 >5 mb !\"program files\"", ">5mb !alt !\"Program Files *.mp4", "!alt !\"program files\"*.mp4 >5 mb"] {
+            let w = Wanted::read(s, NOW);
+            assert!(w.min == 5 * mb && w.not.len() == 2 && w.not[0].matches("Altes"), "{s}");
+            assert_eq!(w.name.matches("x.mp3"), s.ends_with(".mp4"), "{s}");
+        }
+        // halb getippt, und ein Ausrufezeichen im Namen
+        assert!(Wanted::read("film !", NOW).not.is_empty() && Wanted::read("film !", NOW).name.matches("Film.mkv"));
+        assert!(Wanted::read("Mamma Mia!", NOW).not.is_empty() && !Wanted::read("!alt", NOW).dirs);
         let w = Wanted::read("mein >5 film", NOW);
         assert!(w.min == 5 * mb && w.name.matches("Mein Film.mkv"));
     }

@@ -154,7 +154,7 @@ impl Draw<'_> {
             Focus::Ext(e) => e == n.ext(),
             Focus::Age(a) => a == age_of(n.mtime, self.now),
         };
-        kind && (inside || self.want.as_ref().is_none_or(|w| w.fits(self.t, id, n)))
+        kind && self.want.as_ref().is_none_or(|w| inside && !w.unwanted(self.t, id) || w.fits(self.t, id, n))
     }
 
     fn file_color(&self, id: u32, shown: bool) -> Color32 {

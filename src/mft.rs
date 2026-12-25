@@ -830,6 +830,7 @@ mod tests {
                     (t.exists(i) && t.dir(t.nodes[i as usize].parent).is_some()).then(|| (t.label(i).len(), t.kids(i).len()));
                 }
                 crate::report(&t, ROOT, 4, 10, 10);
+                crate::search::find(&t, ROOT, &crate::search::Wanted::read("!7", 0), 10);
             }
         }
         assert!(fine > 200, "nur {fine} ließen sich lesen");

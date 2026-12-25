@@ -494,7 +494,7 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
 }
 
 /// Was man ins Suchfeld schreiben kann.
-const EXAMPLES: [(Sign, &str, &str); 7] = [
+const EXAMPLES: [(Sign, &str, &str); 8] = [
     (Sign::Search, "Größer als 1 GB", ">1 GB"),
     (Sign::Search, "Seit 1 Jahr unverändert", ">1 Jahr"),
     (Sign::Search, "Groß und alt", ">100 MB >1 Jahr"),
@@ -502,6 +502,7 @@ const EXAMPLES: [(Sign, &str, &str); 7] = [
     (Sign::Search, "Nur eine Endung", "*.iso"),
     (Sign::Search, "Eine von mehreren", "*.zip | *.7z | *.rar"),
     (Sign::Search, "Name und Größe", "backup >10 MB"),
+    (Sign::Search, "Einen Ordner auslassen", ">1 GB !steamapps"),
 ];
 
 /// Dasselbe für mehrere ausgewählte Einträge.

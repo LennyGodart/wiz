@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wiz::clean;
 use wiz::remote::{self, Target};
-use wiz::search::{self, Pattern, Wanted};
+use wiz::search::{self, Wanted};
 use wiz::twins::Search;
 use wiz::{human, report, scan, Progress, Tree};
 
@@ -174,15 +174,13 @@ impl Server {
         };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let ago = |key: &str| args[key].as_u64().map(|days| now.saturating_sub(days.saturating_mul(86_400)) as u32);
-        let want = Wanted {
-            name: Pattern::new(args["name"].as_str().unwrap_or_default().trim()),
-            dirs,
-            min: number(args, "min_mb", 0, 1 << 40) << 20,
-            max: args["max_mb"].as_u64().map_or(u64::MAX, |n| n.min(1 << 40) << 20),
-            since: ago("newer_than_days").unwrap_or(0),
-            until: ago("older_than_days").unwrap_or(u32::MAX),
-            ..Default::default()
-        };
+        let mut want = Wanted::default();
+        want.min = number(args, "min_mb", 0, 1 << 40) << 20;
+        want.max = args["max_mb"].as_u64().map_or(u64::MAX, |n| n.min(1 << 40) << 20);
+        want.since = ago("newer_than_days").unwrap_or(0);
+        want.until = ago("older_than_days").unwrap_or(u32::MAX);
+        want.name(args["name"].as_str().unwrap_or_default());
+        want.dirs = dirs;
         let (seen, id) = self.look(args, prog)?;
         let t = &seen.tree;
         let hits = search::find(t, id, &want, number(args, "limit", 30, 500) as usize);
@@ -329,7 +327,7 @@ fn tools() -> Value {
         })),
         tool("find_files", FIND.into(), json!(["path"]), json!({
             "path": path,
-            "name": {"type": "string", "description": "Part of the name, or a pattern for the whole name with * and ?, e.g. '*.mkv'. '|' separates alternatives: '*.mkv | *.mp4'. Case does not matter. Leave out for all"},
+            "name": {"type": "string", "description": "Part of the name, or a pattern for the whole name with * and ?, e.g. '*.mkv'. '|' separates alternatives: '*.mkv | *.mp4'. '!steamapps' leaves out that name and everything in folders called so. Case does not matter. Leave out for all"},
             "kind": {"type": "string", "enum": ["file", "folder"], "description": "Default file"},
             "min_mb": number("Only matches that take up at least this many MB"),
             "max_mb": number("Only matches that take up at most this many MB"),
@@ -444,6 +442,7 @@ mod tests {
         assert!(call(&mut s, "find_files", json!({"path": root, "kind": "folder", "name": "alt"})).0.starts_with("1 Treffer"));
         assert!(call(&mut s, "find_files", json!({"path": root, "older_than_days": 5})).0.starts_with("0 Treffer"));
         assert!(call(&mut s, "find_files", json!({"path": below, "name": "*.mkv", "max_mb": 0})).0.starts_with("0 Treffer"));
+        assert!(call(&mut s, "find_files", json!({"path": root, "name": "*.mkv !alt"})).0.starts_with("1 Treffer"));
         assert!(call(&mut s, "find_files", json!({"path": root, "kind": "x"})).1);
         assert!(call(&mut s, "cleanup_ideas", json!({"path": below})).0.starts_with("Nichts gefunden"));
         assert!(call(&mut s, "find_duplicates", json!({"path": root})).0.starts_with("0 Dateien gibt es mehrfach"));
