@@ -41,6 +41,8 @@ cargo test
 
 Bei BitLocker und in anderen Sonderfällen liest wiz über das Laufwerk von Windows statt direkt vom Datenträger. Netzlaufwerke, exFAT und einzelne Ordner werden Ordner für Ordner gelesen, unter Linux alles.
 
+Ohne Adminrechte gibt Windows die MFT nicht her. Dann liest wiz jeden Ordner einzeln und merkt sich seine Kennung. Beim nächsten F5 nennt das Änderungsjournal jedem Benutzer, in welchen Ordnern sich etwas getan hat, nur ohne Namen; genau diese Ordner werden neu gelesen.
+
 ## Was wo steht
 
 | Datei | Inhalt |
@@ -48,12 +50,14 @@ Bei BitLocker und in anderen Sonderfällen liest wiz über das Laufwerk von Wind
 | `src/mft.rs`, `src/ntfs.rs` | MFT lesen und auswerten |
 | `src/disk.rs` | überlappendes Lesen |
 | `src/live.rs` | Änderungsjournal |
+| `src/windows/trail.rs` | Änderungen holen ohne Adminrechte |
 | `src/relocate.rs` | Dateiliste frisch ablegen |
 | `src/remote.rs`, `src/shellport/` | Server über Shellport |
 | `src/remove.rs` | Löschen mit und ohne Papierkorb |
 | `src/tree.rs`, `src/names.rs` | Baum, Summen, Namen |
 | `src/walk.rs` | Scan Ordner für Ordner |
 | `src/search.rs` | Suche nach Name, Größe und Alter |
+| `src/clean.rs`, `src/twins.rs`, `src/gui/tidy.rs` | Aufräumen: was weg kann, doppelte Dateien, der Reiter dazu |
 | `src/mcp.rs` | Werkzeug für KI-Agenten |
 | `src/update.rs`, `src/install.rs`, `src/gui/updates.rs` | Auto-Update: prüfen, Unterschrift, einspielen, Fenster |
 | `src/windows/`, `src/linux/` | was sich je System unterscheidet |

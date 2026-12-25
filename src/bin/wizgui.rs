@@ -675,6 +675,19 @@ impl App {
         self.more = list[a.min(b)..=a.max(b)].iter().copied().filter(|&i| i != id).collect();
     }
 
+    /// Was Doppelklick und Eingabetaste in der Liste tun.
+    fn enter(&self, t: &Tree, id: u32) -> Option<Act> {
+        match self.tab {
+            Tab::Folders if t.elsewhere(id) => Some(Act::Scan(t.label(id))),
+            Tab::Folders if t.is_dir(id) => Some(Act::Toggle(id)),
+            // Dateien auf einem Server lassen sich von hier aus nicht öffnen
+            _ if t.is_remote() => None,
+            Tab::Folders => Some(Act::Open(id)),
+            Tab::Files => Some(Act::Explorer(id)),
+            _ => None,
+        }
+    }
+
     fn is_on(&self, id: u32) -> bool {
         self.sel == Some(id) || self.more.contains(&id)
     }
@@ -1335,7 +1348,7 @@ impl App {
                     }
                 }
                 if resp.double_clicked() && !on_knob {
-                    acts.push(if t.elsewhere(id) { Act::Scan(t.label(id)) } else if dir { Act::Toggle(id) } else { Act::Open(id) });
+                    acts.extend(self.enter(t, id));
                 }
                 self.row_menu(&resp, t, id, acts);
             }
@@ -1382,7 +1395,7 @@ impl App {
                     acts.push(Act::Pick(id));
                 }
                 if resp.double_clicked() {
-                    acts.push(Act::Explorer(id));
+                    acts.extend(self.enter(t, id));
                 }
                 self.row_menu(&resp, t, id, acts);
             }
@@ -1391,11 +1404,14 @@ impl App {
 
     /// Rechte Maustaste in einer Liste: auf einer Auswahl aus mehreren gilt das Menü für alle.
     fn row_menu(&self, resp: &Response, t: &Tree, id: u32, acts: &mut Vec<Act>) {
-        let all = if !self.more.is_empty() && self.is_on(id) { self.picked(t) } else { vec![] };
         if resp.secondary_clicked() && !self.is_on(id) {
             acts.push(Act::Pick(id));
         }
-        resp.context_menu(|ui| if all.len() > 1 { menu_all(ui, &self.th, t, &all, acts) } else { menu(ui, &self.th, t, id, acts) });
+        resp.context_menu(|ui| {
+            // erst hier ausrechnen, nicht in jeder Zeile
+            let all = if !self.more.is_empty() && self.is_on(id) { self.picked(t) } else { vec![] };
+            if all.len() > 1 { menu_all(ui, &self.th, t, &all, acts) } else { menu(ui, &self.th, t, id, acts) }
+        });
     }
 
     fn types(&mut self, ui: &mut Ui, d: &Data, acts: &mut Vec<Act>) {
@@ -1976,6 +1992,12 @@ impl App {
                 acts.push(Act::Ask(Ask { ids, forever: shift, tidy: false }));
             }
         }
+        if ctx.input(|i| i.events.contains(&egui::Event::Copy)) {
+            acts.push(Act::Copy(self.picked(t)));
+        }
+        if hit(K::Enter) {
+            acts.extend(self.enter(t, s));
+        }
         // hinauf und hinunter in der Liste, die gerade zu sehen ist
         let step = [(K::ArrowDown, 1), (K::ArrowUp, -1), (K::PageDown, 15), (K::PageUp, -15), (K::End, isize::MAX), (K::Home, isize::MIN)].into_iter().find(|x| hit(x.0));
         if let Some((_, by)) = step {
@@ -2182,11 +2204,12 @@ mod tests {
             s.settle();
             s
         }
-        pub fn step(&mut self, events: Vec<Event>) {
+        pub fn step(&mut self, events: Vec<Event>) -> egui::FullOutput {
             self.time += 0.05;
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(self.time), events, ..Default::default() };
             let mut out = self.ctx.run_ui(raw, |ui| self.app.frame(ui));
             out.textures_delta.clear(); // im Test malt niemand
+            out
         }
         /// Warten, bis Scan und Animation fertig sind.
         pub fn settle(&mut self) {
@@ -2323,7 +2346,19 @@ mod tests {
         assert_eq!(on(&s), [b]);
         s.key(K::ArrowUp);
         assert_eq!(on(&s), [a]);
-        // Entf fragt für alle zusammen, die Karte wählt nur eins
+        // Umschalt und Pfeile ziehen weiter, Strg+C kopiert alle Pfade
+        s.step(vec![Event::ModifiersChanged(shift)]);
+        s.key(K::ArrowDown);
+        s.key(K::ArrowDown);
+        assert_eq!(on(&s), [a, b, c]);
+        s.key(K::ArrowUp);
+        s.step(vec![Event::ModifiersChanged(none)]);
+        assert_eq!(on(&s), [a, b]);
+        let out = s.step(vec![Event::Copy]);
+        let text = out.platform_output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None });
+        assert_eq!(text.map(|t| t.lines().count()), Some(2));
+        click(&mut s, a, none);
+        // Entf fragt für alle zusammen
         click(&mut s, b, ctrl);
         s.key(K::Delete);
         assert_eq!(s.app.ask.as_ref().map(|x| (x.ids.len(), x.forever, x.tidy)), Some((2, false, false)));

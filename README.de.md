@@ -58,10 +58,12 @@ Gemessen unter Windows 11 (Samsung 980 PRO, i9-11900K), ganzes Laufwerk C: mit 2
 |---|---|
 | Voller Scan nach dem Start | 0,86 s |
 | F5 bei offener App | 0,06 s |
+| Voller Scan ohne Adminrechte | rund 6 s |
+| F5 ohne Adminrechte | 0,1 bis 0,5 s |
 
 Das meiste davon ist reines Lesen: Die Dateiliste dieser Platte ist 5,7 GB groß, das Rechnen danach dauert unter 50 ms. Mit 4,87 Mio. Dateien waren es auf derselben Platte 1,15 s.
 
-**F5 holt unter Windows nur die Änderungen** seit dem letzten Scan, darüber führt Windows lückenlos Buch. Fehlt dort etwas, liest wiz alles neu. Umschalt+F5 liest immer alles neu. Auf der Platte wird kein Ergebnis gespeichert: Der erste Scan nach dem Start ist immer vollständig.
+**F5 holt unter Windows nur die Änderungen** seit dem letzten Scan, darüber führt Windows lückenlos Buch, auch ohne Adminrechte. Fehlt dort etwas, liest wiz alles neu. Umschalt+F5 liest immer alles neu. Auf der Platte wird kein Ergebnis gespeichert: Der erste Scan nach dem Start ist immer vollständig.
 
 ### Arbeitsspeicher
 
@@ -74,13 +76,15 @@ Gemessen auf demselben Laufwerk, mit Adminrechten:
 | Fenster minimiert | 3 MB |
 | wiz geschlossen | 0 |
 
-wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt sie auch dort nicht liegen. Beim Minimieren gibt es seinen Speicher an Windows ab und holt ihn beim Öffnen zurück. Ohne Adminrechte geht wiz Ordner für Ordner durch. Dabei merkt sich Windows selbst viel davon (hier rund 2,6 GB) und gibt es wieder her, sobald ein Programm den Platz braucht.
+wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt sie auch dort nicht liegen. Beim Minimieren gibt es seinen Speicher an Windows ab und holt ihn beim Öffnen zurück. Ohne Adminrechte geht wiz Ordner für Ordner durch und braucht selbst weniger, rund 350 MB bei 2,5 Mio. Dateien. Dabei merkt sich Windows selbst viel davon (hier rund 2,6 GB) und gibt es wieder her, sobald ein Programm den Platz braucht.
 
 ## Bedienung
 
 - **Messlatte:** das ganze Laufwerk nach Dateiarten, rechts der freie Platz. Ein Klick filtert Karte und Dateiliste.
 - **Karte:** jede Datei eine Fläche, so groß wie ihr Platzbedarf. Doppelklick oder Mausrad geht in einen Ordner hinein, Rücktaste wieder hinaus.
-- **Listen:** Ordnerbaum, alle Dateien, Endungen. Ein Klick auf einen Spaltenkopf sortiert, ein zweiter dreht um. Suche mit Teilen des Namens oder `*.mp4`, Groß und Klein ist egal.
+- **Listen:** Ordnerbaum, alle Dateien, Endungen. Ein Klick auf einen Spaltenkopf sortiert, ein zweiter dreht um. Strg und Umschalt wählen mehrere Einträge aus, auch auf der Karte, zum Löschen oder Kopieren der Pfade auf einmal.
+- **Suche:** Teile des Namens oder `*.mp4`, Groß und Klein ist egal. Dazu Größe und Alter: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (seitdem nicht geändert), `<7 Tage` (in dieser Zeit geändert).
+- **Aufräumen:** was meistens weg kann, nach Gruppen: Papierkorb mit altem Namen und Ort, temporäre Dateien, Zwischenspeicher von Browsern und Programmen, Bauergebnisse von Projekten, alte Installationsdateien. Ankreuzen, einmal bestätigen, weg. Auf Wunsch sucht wiz auch doppelte Dateien ab 1 MB und vergleicht sie Byte für Byte. Von jeder bleibt immer eine übrig.
 - **Belegt oder Dateigröße:** Komprimierte Dateien und solche, die nur in der Cloud liegen, belegen weniger, als sie groß sind.
 
 | Taste | |
@@ -88,7 +92,10 @@ wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt 
 | F5 | Änderungen seit dem letzten Scan holen |
 | Umschalt+F5 | ganze Platte neu lesen (Linux: macht F5 immer) |
 | Strg+F | suchen |
-| Pfeile | durch den Ordnerbaum |
+| Pfeile, Bild auf/ab, Pos1, Ende | durch die Listen, mit Umschalt mehrere auswählen |
+| Strg+A | in der Dateiliste alles auswählen |
+| Strg+C | Pfade der Auswahl kopieren |
+| Eingabe | Ordner auf- und zuklappen, Datei öffnen, in der Dateiliste im Explorer zeigen |
 | Rücktaste | Karte eine Ebene höher |
 | Entf | Auswahl in den Papierkorb, mit Rückfrage |
 | Umschalt+Entf | Auswahl endgültig löschen, mit Rückfrage |
@@ -120,15 +127,19 @@ Unter Windows steht statt `wiz` der volle Pfad, nach der Installation `"C:\Progr
 |---|---|
 | `scan_disk` | misst einen Ordner, ein Laufwerk oder einen Server: Ordnerbaum, größte Dateien, Platz je Dateityp |
 | `find_files` | sucht Dateien oder Ordner nach Name, Größe und Alter, zum Beispiel alle Videos über 1 GB oder alle `node_modules` zusammen |
+| `cleanup_ideas` | was sich üblicherweise löschen lässt, nach Gruppen |
+| `find_duplicates` | gleiche Dateien ab 1 MB, Byte für Byte verglichen |
 | `list_drives` | Laufwerke mit freiem Platz, ohne Scan |
 
-Eine Messung gilt 15 Minuten für weitere Fragen, die Antworten kommen dann sofort. Danach gibt wiz den Arbeitsspeicher frei. Ein Agent läuft meist ohne Adminrechte, deshalb dauert sein erster Scan eines ganzen Laufwerks länger als im Fenster.
+Eine Messung gilt 15 Minuten für weitere Fragen, die Antworten kommen dann sofort. Unter Windows holt wiz vorher noch, was sich seitdem geändert hat. Danach gibt wiz den Arbeitsspeicher frei. Ein Agent läuft meist ohne Adminrechte, deshalb dauert sein erster Scan eines ganzen Laufwerks länger als im Fenster.
 
 ## Kommandozeile
 
 ```
 wiz C: -d 2 -k 15 -f 20     Baum bis Ebene 2, je 15 Einträge, 20 größte Dateien
 wiz C: --endungen 30        Endungen nach Platzbedarf
+wiz C: --aufraeumen         was meistens weg kann, nach Gruppen (löscht nichts)
+wiz C: --doppelte           gleiche Dateien ab 1 MB (löscht nichts)
 wiz C: --bench 5            fünf volle Scans hintereinander
 wiz C: --pruefen 20000      20.000 zufällige Ordner mit Windows vergleichen
 wiz C: --rescan 10          zehnmal Änderungen holen, dann mit einem vollen Scan vergleichen

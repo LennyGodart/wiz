@@ -60,10 +60,12 @@ Measured on Windows 11 (Samsung 980 PRO, i9-11900K), the whole drive C: with 2.2
 |---|---|
 | Full scan after the start | 0.86 s |
 | F5 while the app is open | 0.06 s |
+| Full scan without administrator rights | about 6 s |
+| F5 without administrator rights | 0.1 to 0.5 s |
 
 Most of it is plain reading: the file list of this drive is 5.7 GB, the calculation afterwards takes less than 50 ms. With 4.87 million files it was 1.15 s on the same drive.
 
-**On Windows, F5 only fetches the changes** since the last scan, Windows keeps a complete record of them. If something is missing there, wiz reads everything again. Shift+F5 always reads everything. No result is stored on the disk: the first scan after the start is always a full one.
+**On Windows, F5 only fetches the changes** since the last scan, Windows keeps a complete record of them. This works without administrator rights, too. If something is missing there, wiz reads everything again. Shift+F5 always reads everything. No result is stored on the disk: the first scan after the start is always a full one.
 
 ### Memory
 
@@ -76,13 +78,15 @@ Measured on the same drive, with administrator rights:
 | Window minimized | 3 MB |
 | wiz closed | 0 |
 
-wiz reads the file list past the Windows cache, so it does not stay there either. When minimized it hands its memory to Windows and takes it back when you open it again. Without administrator rights wiz walks through every folder. Windows itself then remembers much of that (about 2.6 GB here) and gives it back as soon as a program needs the space.
+wiz reads the file list past the Windows cache, so it does not stay there either. When minimized it hands its memory to Windows and takes it back when you open it again. Without administrator rights wiz walks through every folder and needs less itself, about 350 MB for 2.5 million files. Windows then remembers much of that (about 2.6 GB here) and gives it back as soon as a program needs the space.
 
 ## Using wiz
 
 - **Gauge:** the whole drive by kind of file, free space on the right. A click filters the map and the file list.
 - **Map:** every file is an area as big as the space it takes. Double-click or the mouse wheel goes into a folder, Backspace goes back out.
-- **Lists:** folder tree, all files, extensions. A click on a column head sorts, a second one reverses. Search with part of a name or `*.mp4`, case does not matter.
+- **Lists:** folder tree, all files, extensions. A click on a column head sorts, a second one reverses. Ctrl and Shift select several entries, on the map as well, to delete them or copy their paths in one go.
+- **Search:** part of a name or `*.mp4`, case does not matter. Size and age work too: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (not changed for a year), `<7 Tage` (changed in the last 7 days). The units are German: `Tage`, `Wochen`, `Monate`, `Jahre`.
+- **Clean up ("Aufräumen"):** what usually can go, in groups: recycle bin with the old names and places, temporary files, caches of browsers and programs, build output of projects, old installers. Tick, confirm once, gone. On request wiz also looks for duplicate files of 1 MB and more and compares them byte by byte. One copy of each always stays.
 - **Space taken or file size:** compressed files and files that are only in the cloud take less space than their size.
 
 | Key | |
@@ -90,7 +94,10 @@ wiz reads the file list past the Windows cache, so it does not stay there either
 | F5 | fetch the changes since the last scan |
 | Shift+F5 | read the whole drive again (on Linux F5 always does) |
 | Ctrl+F | search |
-| Arrow keys | move through the folder tree |
+| Arrow keys, Page Up/Down, Home, End | move through the lists, with Shift select several |
+| Ctrl+A | select everything in the file list |
+| Ctrl+C | copy the paths of the selection |
+| Enter | open or close a folder, open a file, show it in Explorer from the file list |
 | Backspace | map one level up |
 | Del | move the selection to the recycle bin, asks first |
 | Shift+Del | delete the selection for good, asks first |
@@ -120,15 +127,19 @@ On Windows use the full path instead of `wiz`, after installing `"C:\Program Fil
 |---|---|
 | `scan_disk` | measures a folder, a drive or a server: folder tree, biggest files, space per file type |
 | `find_files` | finds files or folders by name, size and age, for example all videos over 1 GB or all `node_modules` together |
+| `cleanup_ideas` | what usually can be deleted, in groups |
+| `find_duplicates` | identical files of 1 MB and more, compared byte by byte |
 | `list_drives` | drives with their free space, without a scan |
 
-A scan serves further questions for 15 minutes, those answers come at once. After that wiz frees the memory. An agent usually runs without administrator rights, so its first scan of a whole drive takes longer than in the window.
+A scan serves further questions for 15 minutes, those answers come at once. On Windows wiz first fetches what has changed since. After that wiz frees the memory. An agent usually runs without administrator rights, so its first scan of a whole drive takes longer than in the window.
 
 ## Command line
 
 ```
 wiz C: -d 2 -k 15 -f 20     tree down to level 2, 15 entries each, 20 biggest files
 wiz C: --endungen 30        extensions by space
+wiz C: --aufraeumen         what usually can go, in groups (deletes nothing)
+wiz C: --doppelte           identical files of 1 MB and more (deletes nothing)
 wiz C: --bench 5            five full scans in a row
 wiz C: --pruefen 20000      compare 20,000 random folders with Windows
 wiz C: --rescan 10          fetch changes ten times, then compare with a full scan

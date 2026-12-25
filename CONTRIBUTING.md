@@ -41,6 +41,8 @@ cargo test
 
 With BitLocker and in other special cases wiz reads through the Windows volume instead of directly from the disk. Network drives, exFAT and single folders are read folder by folder, on Linux everything is.
 
+Without administrator rights Windows does not hand out the MFT. wiz then reads every folder on its own and remembers its ID. At the next F5 the change journal tells any user in which folders something happened, just without names; exactly those folders are read again.
+
 ## What is where
 
 | File | Contents |
@@ -48,12 +50,14 @@ With BitLocker and in other special cases wiz reads through the Windows volume i
 | `src/mft.rs`, `src/ntfs.rs` | read and evaluate the MFT |
 | `src/disk.rs` | overlapped reading |
 | `src/live.rs` | change journal |
+| `src/windows/trail.rs` | fetch changes without administrator rights |
 | `src/relocate.rs` | lay out the file list fresh |
 | `src/remote.rs`, `src/shellport/` | servers through Shellport |
 | `src/remove.rs` | delete with and without the recycle bin |
 | `src/tree.rs`, `src/names.rs` | tree, totals, names |
 | `src/walk.rs` | scan folder by folder |
 | `src/search.rs` | search by name, size and age |
+| `src/clean.rs`, `src/twins.rs`, `src/gui/tidy.rs` | clean up: what can go, duplicate files, and the tab for it |
 | `src/mcp.rs` | tools for AI agents |
 | `src/update.rs`, `src/install.rs`, `src/gui/updates.rs` | auto-update: check, signature, install, window |
 | `src/windows/`, `src/linux/` | what differs per system |
