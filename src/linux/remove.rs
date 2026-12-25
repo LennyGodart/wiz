@@ -376,6 +376,8 @@ mod tests {
         let (bin, note) = bin_for(&f).unwrap();
         let since = std::time::SystemTime::now();
         for text in ["eins", "zwei"] {
+            // die Uhr für Dateizeiten tickt nur alle paar Millisekunden
+            std::thread::sleep(std::time::Duration::from_millis(30));
             fs::write(&f, text).unwrap();
             assert_eq!(to_bin(f.to_str().unwrap()), Ok(()));
             assert!(!f.exists());
