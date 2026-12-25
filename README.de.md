@@ -63,7 +63,7 @@ Gemessen unter Windows 11 (Samsung 980 PRO, i9-11900K), ganzes Laufwerk C: mit 2
 
 Das meiste davon ist reines Lesen: Die Dateiliste dieser Platte ist 5,7 GB groß, das Rechnen danach dauert unter 50 ms. Mit 4,87 Mio. Dateien waren es auf derselben Platte 1,15 s.
 
-**F5 holt unter Windows nur die Änderungen** seit dem letzten Scan, darüber führt Windows lückenlos Buch, auch ohne Adminrechte. Fehlt dort etwas, liest wiz alles neu. Umschalt+F5 liest immer alles neu. Auf der Platte wird kein Ergebnis gespeichert: Der erste Scan nach dem Start ist immer vollständig.
+**F5 holt unter Windows nur die Änderungen** seit dem letzten Scan, darüber führt Windows lückenlos Buch, auch ohne Adminrechte. Fehlt dort etwas, liest wiz alles neu. Wer aus einem anderen Programm zu wiz zurückkommt, sieht den neuen Stand auch ohne F5. Umschalt+F5 liest immer alles neu. Auf der Platte wird kein Ergebnis gespeichert: Der erste Scan nach dem Start ist immer vollständig.
 
 ### Arbeitsspeicher
 

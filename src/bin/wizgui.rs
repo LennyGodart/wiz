@@ -171,6 +171,21 @@ fn sent<T>(rx: &Receiver<T>) -> Option<Option<T>> {
     }
 }
 
+type Quiet = (Arc<Progress>, Receiver<Option<Arrival>>);
+
+/// Nur die Änderungen holen, ohne dass davon etwas zu sehen ist. Das Ergebnis `None` = geht auf diesem Laufwerk nicht.
+fn peek(d: Arc<Data>, ctx: egui::Context) -> Quiet {
+    let prog = Arc::new(Progress::default());
+    let ((tx, rx), pr) = (channel(), prog.clone());
+    std::thread::spawn(move || {
+        let news = wiz::changes(&d.tree, &pr).ok().flatten().map(|n| Arrival::News(n, sys::drive_info(&d.path)));
+        drop(d); // sonst lässt es sich nicht eintragen
+        let _ = tx.send(news);
+        ctx.request_repaint();
+    });
+    (prog, rx)
+}
+
 /// Der Stand zum Ändern. Ein gestoppter Scan hält ihn manchmal noch einen Augenblick fest.
 fn own(data: &mut Option<Arc<Data>>) -> Option<&mut Data> {
     let d = data.as_mut()?;
@@ -440,8 +455,12 @@ struct App {
     busy: Option<Instant>,
     /// zuletzt ausgeschnitten: das gescannte Ziel und die Pfade darin
     cut: (String, Vec<String>),
-    /// war das Fenster eben noch im Vordergrund?
-    front: bool,
+    /// seit wann ein anderes Fenster vorn ist
+    away: Option<Instant>,
+    /// Änderungen, die im Hintergrund geholt werden
+    quiet: Option<Quiet>,
+    /// Hier lassen sich keine einzelnen Änderungen holen.
+    still: bool,
 }
 
 // ---------- Bausteine ----------
@@ -630,7 +649,9 @@ impl App {
             title: String::new(),
             busy: None,
             cut: Default::default(),
-            front: false,
+            away: None,
+            quiet: None,
+            still: false,
         }
     }
 
@@ -660,19 +681,37 @@ impl App {
         }
     }
 
-    /// Zurück aus dem Explorer: Ist das Ausgeschnittene dort eingefügt worden, holt wiz die Änderungen von selbst.
-    fn pasted(&mut self, ctx: &egui::Context) {
-        if self.run.is_some() || self.bin.is_some() {
-            return;
-        }
+    /// Zurück aus dem Explorer oder einem anderen Programm: Was sich inzwischen geändert hat, holt wiz von
+    /// selbst. Zu sehen ist nur das Ergebnis.
+    fn returned(&mut self, ctx: &egui::Context) {
         let front = ctx.input(|i| i.viewport().focused) == Some(true);
-        let back = !std::mem::replace(&mut self.front, front) && front;
-        let Some(d) = self.data.as_ref().filter(|d| back && d.path == self.cut.0) else { return };
+        let away = if front { self.away.take() } else { Some(*self.away.get_or_insert_with(Instant::now)) };
+        let open = self.ask.is_some() || self.stuck.is_some() || self.plugin.is_some() || egui::Popup::is_any_open(ctx);
+        let busy = open || self.run.is_some() || self.bin.is_some() || self.tidy.busy();
+        if let Some(res) = self.quiet.as_ref().and_then(|q| sent(&q.1)) {
+            self.quiet = None;
+            match res.flatten() {
+                _ if busy => {} // verworfen, beim nächsten Mal kommt es wieder mit
+                Some(news) => self.arrive(news, true),
+                None => self.still = true,
+            }
+        }
+        let Some((d, away)) = self.data.as_ref().zip(away).filter(|_| front && !busy) else { return };
         let gone = |p: &String| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        if self.cut.1.iter().take(100).any(gone) {
+        if d.path == self.cut.0 && self.cut.1.iter().take(100).any(gone) {
+            // eingefügt: Das muss zu sehen sein, auch wenn es ganz neu gelesen werden muss
             let path = d.path.clone();
             self.cut = Default::default();
             self.act(ctx, Act::Scan(path));
+        } else if cfg!(windows) && !self.still && self.quiet.is_none() && away.elapsed() > Duration::from_secs(1) {
+            self.quiet = Some(peek(d.clone(), ctx.clone()));
+        }
+    }
+
+    /// Der Baum wird gleich geändert oder ersetzt.
+    fn hush(&mut self) {
+        if let Some((prog, _)) = self.quiet.take() {
+            prog.stop.store(true, Relaxed);
         }
     }
 
@@ -685,7 +724,7 @@ impl App {
         if let Some(res) = self.run.as_ref().and_then(|r| sent(&r.rx)) {
             self.run = None;
             match res.unwrap_or_else(|| Err("Beim Scannen ist etwas schiefgegangen, bitte noch einmal versuchen".into())) {
-                Ok(d) => self.arrive(d),
+                Ok(d) => self.arrive(d, false),
                 Err(e) => match e.strip_prefix(wiz::remote::SETUP) {
                     Some(dir) => self.plugin = Some(dir.into()),
                     None => self.say(e, true),
@@ -708,7 +747,8 @@ impl App {
         }
     }
 
-    fn arrive(&mut self, a: Arrival) {
+    /// `quiet`: Danach hat niemand gefragt, dann bleibt auch die Dauer des letzten Scans stehen.
+    fn arrive(&mut self, a: Arrival, quiet: bool) {
         // Sind die Nummern dieselben (in der MFT immer), bleiben Auswahl und offene Ordner. Freie
         // Nummern werden aber neu vergeben. Dasselbe ist nur, was noch am selben Ort liegt.
         let (mut before, mut ext, mut places) = (None, None, HashMap::new());
@@ -725,22 +765,33 @@ impl App {
         }
         match a {
             Arrival::Whole(d) => {
+                self.still = false;
                 let old = self.data.replace(Arc::new(d));
                 // mehrere Millionen Einträge freigeben soll das Bild nicht aufhalten
                 std::thread::spawn(move || drop(old));
             }
             Arrival::News(news, drive) => {
                 let Some(d) = own(&mut self.data) else {
+                    if quiet {
+                        return;
+                    }
                     let path = self.data.as_ref().map(|d| d.path.clone());
                     return self.scan(path.unwrap_or_default(), true);
                 };
+                let was = (d.tree.secs, std::mem::take(&mut d.tree.method));
                 d.tree.update(news);
+                if quiet {
+                    (d.tree.secs, d.tree.method) = was;
+                }
                 (d.kinds, d.drive) = (kinds(&d.tree), drive);
             }
         }
         let Some(d) = self.data.clone() else { return };
         let t = &d.tree;
-        self.before = before.filter(|_| t.missing == 0);
+        // Kleinkram soll nicht verdrängen, was sich vorher getan hat
+        if !quiet || before.is_some_and(|b| b.abs_diff(t.alloc(t.root)) >= 1 << 20) {
+            self.before = before.filter(|_| t.missing == 0);
+        }
         let same = |i: u32| places.get(&i).is_some_and(|(dir, path)| t.exists(i) && t.is_dir(i) == *dir && t.label(i) == *path);
         self.open.retain(|&i| same(i) && t.dir(i).is_some());
         self.sel = self.sel.filter(|&i| same(i));
@@ -808,6 +859,7 @@ impl App {
         if self.run.is_some() || self.bin.is_some() || path.trim().is_empty() {
             return;
         }
+        self.hush();
         self.note = None;
         self.halted = false;
         self.input = path.clone();
@@ -1119,6 +1171,7 @@ impl App {
             }
             Act::Metric(m) => {
                 self.metric = m;
+                self.hush();
                 if let Some(d) = own(&mut self.data) {
                     d.tree.metric = m;
                     d.tree.finish();
@@ -2289,6 +2342,7 @@ impl App {
         if self.bin.is_some() || self.run.is_some() {
             return self.say("Erst fertig werden lassen, dann löschen", false);
         }
+        self.hush();
         self.note = None;
         let job = Arc::new(Job::default());
         let ((tx, rx), c, j, forever) = (channel(), ctx.clone(), job.clone(), w.forever);
@@ -2480,7 +2534,7 @@ impl eframe::App for App {
     /// Läuft auch, wenn das Fenster nicht zu sehen ist.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
-        self.pasted(ctx);
+        self.returned(ctx);
         self.announce(ctx);
         #[cfg(windows)]
         self.rest(ctx);
@@ -2952,6 +3006,71 @@ mod tests {
         assert!(!look(&mut s, true).1);
     }
 
+    /// Im Explorer etwas gelöscht und zurück zu wiz: Der neue Stand ist da, ohne dass jemand F5 drückt.
+    #[cfg(windows)]
+    #[test]
+    fn von_selbst_aktuell() {
+        let mut s = Stage::set("zurueck", |d| std::fs::write(d.join("gross/weg.zip"), vec![1u8; 3 << 20]).unwrap());
+        let look = |s: &mut Stage, focused: bool| {
+            let mut raw = egui::RawInput::default();
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
+            s.ctx.run_ui(raw, |ui| s.app.returned(ui.ctx())).textures_delta.clear();
+        };
+        let wait = |s: &mut Stage| {
+            for _ in 0..500 {
+                look(s, true);
+                if s.app.quiet.is_none() {
+                    return s.settle();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("wird nicht fertig");
+        };
+        let long_ago = Instant::now() - Duration::from_secs(9);
+        let secs = |s: &Stage| s.app.data.as_ref().unwrap().tree.secs;
+        let (gone, stay, took, version) = (s.id("weg.zip"), s.id("ton.mp3"), secs(&s), s.app.version);
+        look(&mut s, true);
+        assert!(s.app.quiet.is_none(), "war gar nicht weg");
+        s.app.pick(Some(stay));
+        std::fs::remove_file(s.dir.join("gross/weg.zip")).unwrap();
+        look(&mut s, false);
+        look(&mut s, true);
+        assert!(s.app.quiet.is_none(), "nur kurz weg");
+        s.app.away = Some(long_ago);
+        look(&mut s, true);
+        assert!(s.app.quiet.is_some() && s.app.run.is_none());
+        wait(&mut s);
+        let t = &s.app.data.as_ref().unwrap().tree;
+        assert!(!t.exists(gone) && t.exists(stay) && s.app.version == version + 1);
+        assert_eq!((s.app.sel, secs(&s)), (Some(stay), took));
+        let before = s.app.before;
+        assert!(before.is_some());
+        // Kleinkram ändert die Anzeige „weniger als vorher“ nicht
+        std::fs::write(s.dir.join("gross/neu.txt"), b"x").unwrap();
+        s.app.away = Some(long_ago);
+        look(&mut s, true);
+        wait(&mut s);
+        assert_eq!(s.app.before, before);
+        s.id("neu.txt");
+        // Eine offene Frage wartet auf ihre Antwort, das Ergebnis wird verworfen und kommt später mit
+        std::fs::remove_file(s.dir.join("gross/neu.txt")).unwrap();
+        s.app.away = Some(long_ago);
+        look(&mut s, true);
+        s.key(K::Delete);
+        assert!(s.app.ask.is_some());
+        let version = s.app.version;
+        wait(&mut s);
+        assert!(s.app.ask.is_some() && s.app.version == version);
+        s.key(K::Escape);
+        // F5 geht vor
+        s.app.away = Some(long_ago);
+        look(&mut s, true);
+        s.key(K::F5);
+        assert!(s.app.quiet.is_none() && s.app.run.is_some());
+        s.settle();
+        assert!(s.app.version == version + 1 && s.app.data.as_ref().unwrap().tree.name(stay) == "ton.mp3");
+    }
+
     /// Stürzt der Scan ab, bleibt der alte Stand stehen, und es geht weiter.
     #[test]
     fn scan_abgestuerzt() {
@@ -2973,7 +3092,7 @@ mod tests {
         let front = |s: &mut Stage, focused: bool| {
             let mut raw = egui::RawInput::default();
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
-            s.ctx.run_ui(raw, |ui| s.app.pasted(ui.ctx())).textures_delta.clear();
+            s.ctx.run_ui(raw, |ui| s.app.returned(ui.ctx())).textures_delta.clear();
         };
         front(&mut s, true);
         s.step(vec![Event::Cut]);

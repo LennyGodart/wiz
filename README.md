@@ -65,7 +65,7 @@ Measured on Windows 11 (Samsung 980 PRO, i9-11900K), the whole drive C: with 2.2
 
 Most of it is plain reading: the file list of this drive is 5.7 GB, the calculation afterwards takes less than 50 ms. With 4.87 million files it was 1.15 s on the same drive.
 
-**On Windows, F5 only fetches the changes** since the last scan, Windows keeps a complete record of them. This works without administrator rights, too. If something is missing there, wiz reads everything again. Shift+F5 always reads everything. No result is stored on the disk: the first scan after the start is always a full one.
+**On Windows, F5 only fetches the changes** since the last scan, Windows keeps a complete record of them. This works without administrator rights, too. If something is missing there, wiz reads everything again. When you come back to wiz from another program, it shows the new state without F5. Shift+F5 always reads everything. No result is stored on the disk: the first scan after the start is always a full one.
 
 ### Memory
 

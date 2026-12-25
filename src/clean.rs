@@ -71,7 +71,8 @@ const PLACES: &[Places] = &[
             // nur das Gehörte, die Downloads liegen in Storage
             "Users/*/AppData/Local/Spotify/Data",
             "Users/*/AppData/Local/Packages/SpotifyAB.SpotifyMusic_zpdnekdrzrea0/LocalCache/Spotify/Data",
-            "Users/*/AppData/Local/JetBrains/*/caches|index",
+            // nicht caches: Daran hängen die alten Stände der Local History
+            "Users/*/AppData/Local/JetBrains/*/index",
             "Users/*/AppData/Roaming/Adobe/Common/Media Cache|Media Cache Files|Peak Files",
             // nicht alles darin: Unter Content.Outlook liegen geöffnete Anhänge
             "Users/*/AppData/Local/Microsoft/Windows/INetCache/IE|Low",
