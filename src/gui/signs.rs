@@ -111,10 +111,10 @@ impl Sign {
                 }
             }
             Sign::Moon => {
-                // großer Kreis, aus dem rechts oben ein zweiter ausgeschnitten ist
-                let mut edge = arc(8.0, 8.0, 6.5, 0.045, 0.734);
-                edge.extend(arc(11.0, 5.5, 5.5, 0.625, 0.154));
-                path(&edge, true);
+                // großer Kreis, aus dem rechts oben ein zweiter ausgeschnitten ist. Zwei Striche: An den
+                // Spitzen einer geschlossenen Linie wachsen Stacheln
+                path(&arc(8.0, 8.0, 6.5, 0.045, 0.734), false);
+                path(&arc(11.0, 5.5, 5.5, 0.625, 0.154), false);
             }
         }
     }
@@ -122,8 +122,8 @@ impl Sign {
 
 /// Alle nebeneinander, zum Ansehen.
 #[cfg(test)]
-pub const ALL: [Sign; 14] =
-    [Sign::Check, Sign::Folder, Sign::Open, Sign::Search, Sign::Copy, Sign::Trash, Sign::Close, Sign::Right, Sign::Rescan, Sign::Warn, Sign::Up, Sign::Sun, Sign::Moon, Sign::Stop];
+pub const ALL: [Sign; 15] =
+    [Sign::Check, Sign::Folder, Sign::Open, Sign::Search, Sign::Copy, Sign::Trash, Sign::Close, Sign::Right, Sign::Rescan, Sign::Warn, Sign::Up, Sign::Sun, Sign::Moon, Sign::Stop, Sign::Download];
 
 #[cfg(test)]
 mod tests {
@@ -134,6 +134,7 @@ mod tests {
     #[test]
     fn bleiben_im_feld() {
         let ctx = egui::Context::default();
+        let mut signs = Vec::new();
         let mut out = ctx.run_ui(Default::default(), |ui| {
             for (i, s) in ALL.into_iter().enumerate() {
                 let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("zeichen").with(i)));
@@ -142,8 +143,18 @@ mod tests {
                 p.for_each_shape(|x| all = all.union(x.shape.visual_bounding_rect()));
                 assert!(all.is_positive(), "{s:?} zeichnet nichts");
                 assert!(Rect::from_center_size(pos2(100.0, 100.0), vec2(19.0, 19.0)).contains_rect(all), "{s:?} ragt hinaus: {all:?}");
+                let mut shapes = Vec::new();
+                p.for_each_shape(|x| shapes.push(x.clone()));
+                signs.push((s, shapes));
             }
         });
         out.textures_delta.clear();
+        // auch das, was wirklich auf dem Schirm landet: Spitze Ecken können weit hinausragen
+        for (s, shapes) in signs {
+            for m in ctx.tessellate(shapes, 1.0) {
+                let egui::epaint::Primitive::Mesh(m) = m.primitive else { continue };
+                assert!(Rect::from_center_size(pos2(100.0, 100.0), vec2(21.0, 21.0)).contains_rect(m.calc_bounds()), "{s:?} hat Stacheln: {:?}", m.calc_bounds());
+            }
+        }
     }
 }
