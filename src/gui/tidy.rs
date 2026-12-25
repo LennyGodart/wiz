@@ -3,13 +3,14 @@
 use super::*;
 use parts::{tick, Tick};
 use wiz::clean::{Group, How};
-use wiz::pack::{games, guess, Stock};
+use wiz::pack::{games, guess, loose, Stock};
+use wiz::steam;
 use wiz::twins::{self, Found, Search, Twin};
 
 const TALL: f32 = 38.0;
 const TWINS: &str = "Doppelte Dateien";
-const GAMES: &str = "Spiele kleiner ablegen";
-/// So groß muss ein Spiel sein und so viel muss es sparen, dazu mindestens ein Zwanzigstel.
+const GAMES: &str = "Spiele";
+/// So groß muss ein Spiel sein. Zum Packen vorgeschlagen wird, was genauso viel spart, dazu mindestens ein Zwanzigstel.
 const GAME: u64 = if cfg!(test) { 1 << 20 } else { 1 << 30 };
 
 /// Was aufgeklappt ist; Gruppen am Namen, gleiche Dateien an der ersten.
@@ -39,13 +40,22 @@ enum Do {
     Stop,
     Windows,
     Pack(u32),
+    Leave(usize),
 }
 
-/// Ein Spiel und was das Packen ungefähr spart.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// Ein Spiel und was das Packen ungefähr spart, 0 = lohnt nicht.
+#[derive(Clone, PartialEq, Debug)]
 struct Game {
     id: u32,
     gain: u64,
+    steam: Option<steam::Game>,
+}
+
+impl Game {
+    /// Seit wann es niemand gestartet hat, soweit bekannt.
+    fn idle(&self) -> u32 {
+        self.steam.as_ref().map_or(0, |s| if s.played > 0 { s.played } else { s.since })
+    }
 }
 
 #[derive(Default)]
@@ -53,9 +63,11 @@ pub struct Tidy {
     groups: Option<Vec<Group>>,
     found: Option<Found>,
     job: Option<(Arc<Progress>, Receiver<Result<Found, String>>)>,
-    /// geschätzt wird im Hintergrund, sobald der Reiter offen ist
+    /// was lange niemand gespielt hat, zuerst. Nachgesehen wird im Hintergrund, sobald der Reiter offen ist
     games: Option<Vec<Game>>,
     tasting: Option<(Arc<Progress>, Receiver<Vec<(Game, String, u64)>>)>,
+    /// Rückfrage: dieses Spiel deinstallieren? Dazu, was es belegt.
+    leave: Option<(steam::Game, u64)>,
     /// schon geschätzt: Pfad -> (belegt, gespart)
     tasted: HashMap<String, (u64, u64)>,
     open: HashSet<Fold>,
@@ -76,6 +88,30 @@ fn now() -> u32 {
 impl Tidy {
     pub fn busy(&self) -> bool {
         self.job.is_some()
+    }
+
+    pub fn asking(&self) -> bool {
+        self.leave.is_some()
+    }
+
+    /// Gelöscht wird dabei nichts, das übernimmt Steam.
+    pub fn ask(&mut self, ctx: &egui::Context, th: &Theme) {
+        let Some((g, room)) = &self.leave else { return };
+        let mut go = false;
+        let body = |ui: &mut Ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&g.name).font(strong(13.0))).wrap_mode(egui::TextWrapMode::Wrap));
+            ui.label(format!("Macht {} frei. Das Deinstallieren übernimmt Steam, dafür öffnet es sich.", bytes(*room)));
+            ui.label(egui::RichText::new("Herunterladen lässt sich das Spiel jederzeit wieder. Spielstände und Mods, die nicht bei Steam gesichert sind, können dabei verloren gehen.").color(th.soft));
+        };
+        let close = parts::dialog(ctx, th, "Spiel deinstallieren", body, |ui, _| {
+            go = (Button { icon: Sign::Trash, text: "Deinstallieren", ..Default::default() }).show(ui, th).clicked();
+        });
+        if go && !cfg!(test) {
+            sys::open(&format!("steam://uninstall/{}", g.app));
+        }
+        if go || close {
+            self.leave = None;
+        }
     }
 
     fn halt(&mut self) {
@@ -99,16 +135,16 @@ impl Tidy {
                 let mut all = Vec::new();
                 for (g, path, used) in got.unwrap_or_default() {
                     self.tasted.insert(path, (used, g.gain));
-                    if g.gain >= GAME && g.gain * 20 >= used {
-                        all.push(g);
-                    }
+                    let gain = if g.gain >= GAME && g.gain * 20 >= used { g.gain } else { 0 };
+                    all.push(Game { gain, ..g });
                 }
-                all.sort_by_key(|g| (std::cmp::Reverse(g.gain), g.id));
+                // die Reihenfolge nach Größe bleibt, wo nichts bekannt ist
+                all.sort_by_key(|g| if g.idle() > 0 { g.idle() } else { u32::MAX });
                 self.games = Some(all);
             }
             return;
         }
-        if self.games.is_some() || !cfg!(windows) {
+        if self.games.is_some() {
             return;
         }
         let (prog, (tx, rx), ctx, known) = (Arc::new(Progress::default()), channel(), ctx.clone(), self.tasted.clone());
@@ -118,10 +154,18 @@ impl Tidy {
             let look = |id: u32| {
                 let (path, used) = (t.label(id), t.alloc(id));
                 let gain = known.get(&path).filter(|k| k.0 == used).map(|k| k.1);
-                (id, path, used, gain.ok_or_else(|| Stock::new(t, id)))
+                (id, path, used, gain.ok_or_else(|| if loose(t, id) { Stock::new(t, id) } else { Stock::default() }))
             };
             let all: Vec<_> = games(t, GAME).into_iter().map(look).collect();
             drop(d); // solange ihn jemand hält, wartet das Eintragen von Änderungen
+            // je Bibliothek einmal lesen
+            let mut libs: HashMap<std::path::PathBuf, Vec<steam::Game>> = HashMap::new();
+            let mut known = |path: &str| {
+                let p = std::path::Path::new(path);
+                let lib = p.parent().filter(|c| c.file_name().is_some_and(|n| n.eq_ignore_ascii_case("common")))?.parent()?;
+                let all = libs.entry(lib.into()).or_insert_with(|| steam::games(lib));
+                all.iter().find(|g| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(&g.dir))).cloned()
+            };
             let taste = |(id, path, used, gain): (u32, String, u64, Result<u64, Stock>)| {
                 let gain = match gain {
                     Ok(g) => g,
@@ -129,7 +173,7 @@ impl Tidy {
                     Err(s) if s.direct => 0,
                     Err(s) => guess(&s.plain, 150, &p).ok()?,
                 };
-                Some((Game { id, gain }, path, used))
+                Some((Game { id, gain, steam: known(&path) }, path, used))
             };
             let _ = tx.send(all.into_iter().map_while(taste).collect());
             ctx.request_repaint();
@@ -429,13 +473,22 @@ impl App {
             Line::Games => {
                 let all = y.games.as_deref().unwrap_or_default();
                 let side = if all.len() == 1 { "1 Spiel".to_owned() } else { format!("{} Spiele", all.len()) };
-                let below = "Löscht nichts, Windows packt sie zusammen. Rechts steht, was es etwa spart".into();
-                View { key: key.with(GAMES), level: 0.0, name: GAMES.into(), below, size: Some(all.iter().map(|g| g.gain).sum()), side, tick: None, fold: Some(Fold::Group(GAMES)), id: None }
+                let gain: u64 = all.iter().map(|g| g.gain).sum();
+                let pack = if gain > 0 { format!(". Packen spart etwa {} und löscht nichts", bytes(gain)) } else { String::new() };
+                let below = format!("Am längsten nicht gespielt zuerst{pack}");
+                View { key: key.with(GAMES), level: 0.0, name: GAMES.into(), below, size: Some(all.iter().map(|g| t.alloc(g.id)).sum()), side, tick: None, fold: Some(Fold::Group(GAMES)), id: None }
             }
             Line::Game(i) => {
-                let g = y.games.as_ref().unwrap()[i];
-                let (name, below) = (t.name(g.id).into(), t.label(t.nodes[g.id as usize].parent));
-                View { key: key.with(("spiel", g.id)), level: 1.0, name, below, size: Some(g.gain), side: format!("von {}", bytes(t.alloc(g.id))), tick: None, fold: None, id: Some(g.id) }
+                let g = &y.games.as_ref().unwrap()[i];
+                let day = |t: u32| sys::fmt_time(t).get(..10).unwrap_or("").to_owned();
+                let below = match &g.steam {
+                    Some(s) if s.played > 0 => format!("Zuletzt gespielt {}", day(s.played)),
+                    Some(s) if s.since > 0 => format!("Seit {} nicht gestartet", day(s.since)),
+                    _ => t.label(t.nodes[g.id as usize].parent),
+                };
+                let name = g.steam.as_ref().map(|s| s.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| t.name(g.id).into());
+                let side = if g.gain > 0 { format!("Packen spart {}", bytes(g.gain)) } else { String::new() };
+                View { key: key.with(("spiel", g.id)), level: 1.0, name, below, size: Some(t.alloc(g.id)), side, tick: None, fold: None, id: Some(g.id) }
             }
             Line::Copy(id) => View { key: key.with(("kopie", id)), level: 2.0, name: t.name(id).into(), below: t.label(t.nodes[id as usize].parent), size: None, side: date(id), tick: Some(y.state([id].into_iter(), 0)), fold: None, id: Some(id) },
         }
@@ -496,6 +549,16 @@ impl App {
                 Do::Stop => self.tidy.halt(),
                 Do::Pack(id) => acts.push(Act::Pack(id)),
                 Do::Windows => sys::open("ms-settings:storagesense"),
+                Do::Leave(i) => {
+                    let g = &self.tidy.games.as_ref().unwrap()[i];
+                    match g.steam.clone() {
+                        Some(s) => {
+                            let name = if s.name.is_empty() { t.name(g.id).into() } else { s.name };
+                            self.tidy.leave = Some((steam::Game { name, ..s }, t.alloc(g.id)));
+                        }
+                        None => sys::open("ms-settings:appsfeatures"),
+                    }
+                }
             }
             ui.ctx().request_repaint();
         }
@@ -536,24 +599,35 @@ impl App {
 
         // Knopf in der Zeile, wo es etwas zu starten gibt
         let mut end = r.max.x - 8.0;
-        let button = match l {
+        let one = match l {
             Line::Twins if self.tidy.busy() => Some((Button { icon: Sign::Stop, ink: Some(th.danger), text: "Stoppen", min: 100.0, ..Default::default() }, Do::Stop)),
             Line::Twins if self.tidy.found.is_none() => Some((Button { icon: Sign::Search, text: "Suchen", min: 100.0, off: self.run.is_some(), ..Default::default() }, Do::Find)),
             Line::Twins => Some((Button { icon: Sign::Rescan, ink: Some(th.accent), hint: "Noch einmal suchen", off: self.run.is_some(), ..Default::default() }, Do::Find)),
-            Line::Game(g) => Some((Button { icon: Sign::Pack, text: "Packen …", min: 100.0, off: self.moving() || self.run.is_some(), ..Default::default() }, Do::Pack(self.tidy.games.as_ref().unwrap()[g].id))),
+            Line::Game(i) => {
+                let hint = if self.tidy.games.as_ref().unwrap()[i].steam.is_some() { "Mit Steam deinstallieren …" } else { "Installierte Apps in Windows öffnen, dort lässt es sich deinstallieren" };
+                Some((Button { icon: Sign::Trash, hint, ..Default::default() }, Do::Leave(i))).filter(|_| cfg!(windows) || hint.starts_with("Mit"))
+            }
             Line::Group(g) if cfg!(windows) && self.tidy.groups.as_ref().unwrap()[g].how == How::Windows => Some((Button { icon: Sign::Open, hint: "Speicher-Einstellungen von Windows öffnen", ..Default::default() }, Do::Windows)),
             _ => None,
         };
+        let two = match l {
+            Line::Game(i) => Some(&self.tidy.games.as_ref().unwrap()[i]).filter(|g| g.gain > 0),
+            _ => None,
+        }
+        .map(|g| (Button { icon: Sign::Pack, text: "Packen …", min: 100.0, off: self.moving() || self.run.is_some(), ..Default::default() }, Do::Pack(g.id)));
         let mut wide = 72.0;
-        if let Some((b, a)) = button {
+        for (n, (b, a)) in [one, two].into_iter().enumerate().filter_map(|(n, b)| Some((n, b?))) {
             let place = Rect::from_min_max(pos2(r.max.x - 190.0, r.min.y), pos2(end, r.max.y));
-            let mut c = ui.new_child(egui::UiBuilder::new().id_salt(v.key.with("knopf")).max_rect(place).layout(Layout::right_to_left(Align::Center)));
+            let mut c = ui.new_child(egui::UiBuilder::new().id_salt(v.key.with(("knopf", n))).max_rect(place).layout(Layout::right_to_left(Align::Center)));
             let b = b.show(&mut c, &th);
             end = b.rect.min.x - 8.0;
             wide = if v.size.is_some() { 72.0 } else { 0.0 };
             if b.clicked() {
                 todo.push(a);
             }
+        }
+        if matches!(l, Line::Game(_)) {
+            end = r.max.x - 150.0; // die Zahlen stehen untereinander, mit und ohne Knopf
         }
         if let Some(s) = v.size {
             right(ui, end, y1, &bytes(s), font(13.0), text);
@@ -699,14 +773,18 @@ mod tests {
     fn spiele_vorschlagen() {
         let mut s = Stage::set("spiele", |d| {
             let mut x = 1u64;
-            let noise = std::iter::repeat_with(|| {
+            let mut noise = std::iter::repeat_with(|| {
                 x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(31) ^ 5;
                 x as u8
             });
-            for (p, b) in [("Weltraum/daten.pak", vec![7u8; 3 << 20]), ("Klein/daten.pak", vec![7; 1000]), ("Filme/film.bik", noise.take(3 << 20).collect()), ("Direkt/dstorage.dll", vec![7; 3 << 20])] {
+            for (p, b) in [("Weltraum/daten.pak", vec![7u8; 3 << 20]), ("Klein/daten.pak", vec![7; 1000]), ("Weltraum/ton.ogg", noise.by_ref().take(2 << 20).collect()), ("Filme/film.bik", noise.take(3 << 20).collect()), ("Direkt/dstorage.dll", vec![7; 3 << 20]), ("Launcher/x.dll", vec![7; 3 << 20])] {
                 let p = d.join("steamapps/common").join(p);
                 std::fs::create_dir_all(p.parent().unwrap()).unwrap();
                 std::fs::write(p, b).unwrap();
+            }
+            for (app, dir, name, played) in [(5, "Weltraum", "Der Weltraum", 1_700_000_000), (6, "Filme", "Kino", 1_500_000_000)] {
+                let text = format!("\"AppState\"\n{{\n\"appid\" \"{app}\"\n\"name\" \"{name}\"\n\"installdir\" \"{dir}\"\n\"LastPlayed\" \"{played}\"\n}}\n");
+                std::fs::write(d.join(format!("steamapps/appmanifest_{app}.acf")), text).unwrap();
             }
             std::fs::create_dir_all(d.join("common/Anderes")).unwrap();
             std::fs::write(d.join("common/Anderes/x"), vec![7u8; 3 << 20]).unwrap();
@@ -716,18 +794,30 @@ mod tests {
             for _ in 0..500 {
                 s.step(vec![]);
                 if let Some(g) = &s.app.tidy.games {
-                    return g.iter().map(|g| s.app.data.as_ref().unwrap().tree.name(g.id).to_owned()).collect::<Vec<_>>();
+                    return g.iter().map(|g| (s.app.data.as_ref().unwrap().tree.name(g.id).to_owned(), g.gain > 0)).collect::<Vec<_>>();
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             panic!("wird nicht fertig");
         };
-        assert_eq!(list(&mut s), ["Weltraum"]);
+        // am längsten nicht gespielt zuerst, Unbekanntes am Ende
+        let want = |pack| [("Filme".to_owned(), false), ("Weltraum".into(), pack), ("Direkt".into(), false)];
+        assert_eq!(list(&mut s), want(cfg!(windows)));
         click(&mut s, GAMES, 80.0);
         let id = s.id("Weltraum");
         s.step(vec![]);
         let r = s.ctx.read_response(egui::Id::unique("zeile").with(("spiel", id))).expect("Zeile fehlt").rect;
-        s.click(pos2(r.max.x - 60.0, r.center().y), 1);
+        s.click(pos2(r.max.x - 20.0, r.center().y), 1);
+        s.step(vec![]);
+        assert_eq!(s.app.tidy.leave.as_ref().map(|l| (l.0.app, l.0.name.as_str())), Some((5, "Der Weltraum")));
+        s.key(egui::Key::Escape);
+        s.step(vec![]);
+        assert!(!s.app.tidy.asking() && s.dir.join("steamapps/common/Weltraum").exists());
+        if !cfg!(windows) {
+            return; // packen kann nur Windows
+        }
+        s.time += 2.0;
+        s.click(pos2(r.max.x - 80.0, r.center().y), 1);
         assert!(s.app.pack.asking());
         for _ in 0..500 {
             s.step(vec![]);
@@ -742,8 +832,7 @@ mod tests {
             s.step(vec![]);
         }
         s.settle();
-        assert!(list(&mut s).is_empty(), "{:?}", s.app.tidy.games);
-        assert!(!s.app.tidy.lines().iter().any(|l| matches!(l, Line::Games)));
+        assert_eq!(list(&mut s), want(false), "schon gepackt");
     }
 
     /// Verschwindet die Zeile aus der Liste, muss auch ihr Häkchen weg sein.

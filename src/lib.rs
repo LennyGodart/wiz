@@ -19,6 +19,7 @@ pub mod relocate;
 pub mod remote;
 pub mod remove;
 pub mod search;
+pub mod steam;
 #[cfg_attr(windows, path = "windows/sys.rs")]
 #[cfg_attr(not(windows), path = "linux/sys.rs")]
 pub mod sys;

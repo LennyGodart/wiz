@@ -778,12 +778,17 @@ impl App {
         }
     }
 
+    /// Steht eine Frage offen, die zu dem gehört, was gerade zu sehen ist?
+    fn asked(&self) -> bool {
+        self.ask.is_some() || self.stuck.is_some() || self.pack.asking() || self.tidy.asking()
+    }
+
     /// Zurück aus dem Explorer oder einem anderen Programm: Was sich inzwischen geändert hat, holt wiz von
     /// selbst. Zu sehen ist nur das Ergebnis.
     fn returned(&mut self, ctx: &egui::Context) {
         let front = ctx.input(|i| i.viewport().focused) == Some(true);
         let away = if front { self.away.take() } else { Some(*self.away.get_or_insert_with(Instant::now)) };
-        let open = self.ask.is_some() || self.pack.asking() || self.stuck.is_some() || self.plugin.is_some() || egui::Popup::is_any_open(ctx);
+        let open = self.asked() || self.plugin.is_some() || egui::Popup::is_any_open(ctx);
         let busy = open || self.run.is_some() || self.moving() || self.tidy.busy();
         if let Some(res) = self.quiet.as_ref().and_then(|q| sent(&q.1)) {
             self.quiet = None;
@@ -2688,7 +2693,7 @@ impl App {
             let p = if p.is_dir() { p } else { p.parent().map(Into::into).unwrap_or(p) };
             acts.push(Act::Scan(p.display().to_string()));
         }
-        if self.ask.is_some() || self.pack.asking() || self.stuck.is_some() || self.plugin.is_some() || self.updates.showing() {
+        if self.asked() || self.plugin.is_some() || self.updates.showing() {
             return;
         }
         self.help ^= ctx.input(|i| i.key_pressed(K::F1));
@@ -2841,8 +2846,7 @@ impl App {
         self.poll();
         // Wer ein anderes Laufwerk misst, will nicht das alte sehen. Geht es schnell, flackert auch nichts.
         // Eine offene Frage gehört aber noch zum alten Stand, die bleibt stehen.
-        let asked = self.ask.is_some() || self.pack.asking() || self.stuck.is_some();
-        let away = !asked && self.run.as_ref().is_some_and(|r| r.other && r.since.elapsed() > Duration::from_millis(400));
+        let away = !self.asked() && self.run.as_ref().is_some_and(|r| r.other && r.since.elapsed() > Duration::from_millis(400));
         let d = self.data.clone().filter(|_| !away);
         let mut acts = Vec::new();
         self.keys(&ctx, d.as_deref(), &mut acts);
@@ -2895,11 +2899,12 @@ impl App {
             self.confirm(&ctx, d, &mut acts);
             self.explain(&ctx, &mut acts);
             self.pack.show(&ctx, &th);
+            self.tidy.ask(&ctx, &th);
         } else {
             egui::CentralPanel::default().frame(frame(0, 0, 0, 0)).show(ui, |ui| self.waiting(ui, &mut acts));
         }
         self.set_up(&ctx, &mut acts);
-        let free = self.run.is_none() && self.ask.is_none() && !self.pack.asking() && self.stuck.is_none() && self.plugin.is_none() && !self.moving() && !self.help;
+        let free = self.run.is_none() && !self.asked() && self.plugin.is_none() && !self.moving() && !self.help;
         self.updates.show(&ctx, &th, free);
         if self.help && help::show(&ctx, &th) {
             self.help = false;
