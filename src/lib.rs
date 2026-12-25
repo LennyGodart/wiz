@@ -97,6 +97,12 @@ pub fn init_pool() {
     let _ = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).build_global();
 }
 
+/// Auf diesen Threads rechnen statt auf dem eigenen. Ein einzelner Unterordner geht sonst dort weiter, wo
+/// gerade gerechnet wird, und Tausende ineinander sprengen den Stapel des Aufrufers.
+pub(crate) fn pooled<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    rayon::scope(|_| f())
+}
+
 /// Eingabe -> Pfad. „C:“ allein hieße „aktueller Ordner auf C:“, gemeint ist das ganze Laufwerk.
 pub fn fix_drive(input: &str) -> PathBuf {
     let clean = &spelled(input.trim().trim_matches('"'));

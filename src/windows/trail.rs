@@ -196,14 +196,12 @@ pub fn look(old: &Tree, prog: &Progress, t0: Instant) -> Result<News, String> {
     // Namen erst zur Seite schreiben, die meisten gibt es schon
     let names = Arena::new();
     let all = Shared::new(&old.root_path, prog, &names, &old.table, true);
-    let read: Vec<(u64, u32, Block)> = list
-        .into_par_iter()
-        .map(|(id, d)| {
-            // Umbenannt, verschoben oder neu angelegt gilt als neuer Ordner: Die Pfade darin stimmen nicht mehr
-            let same = |id: u64, name: &str| trail.node(id).is_some_and(|n| n != d && old.nodes[n as usize].parent == d && old.dir(n).is_some() && old.name(n) == name);
-            (id, d, walk::folder(&old.path_of(d).to_string_lossy(), d, &all, Some(&same)))
-        })
-        .collect();
+    let one = |(id, d): (u64, u32)| {
+        // Umbenannt, verschoben oder neu angelegt gilt als neuer Ordner: Die Pfade darin stimmen nicht mehr
+        let same = |id: u64, name: &str| trail.node(id).is_some_and(|n| n != d && old.nodes[n as usize].parent == d && old.dir(n).is_some() && old.name(n) == name);
+        (id, d, walk::folder(&old.path_of(d).to_string_lossy(), d, &all, Some(&same)))
+    };
+    let read: Vec<(u64, u32, Block)> = crate::pooled(|| list.into_par_iter().map(one).collect());
     walk::clear();
     prog.go_on()?;
     prof("  Ordner gelesen", t0.elapsed());

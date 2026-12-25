@@ -163,7 +163,7 @@ pub fn once(path: &str, keep: bool, job: &Job) -> Result<(), Trouble> {
             _ => Ok(run.file(up.as_fd(), &name, at)),
         }
     };
-    if go().map_err(|e| trouble(path, words(e)))? {
+    if crate::pooled(go).map_err(|e| trouble(path, words(e)))? {
         return Ok(());
     }
     if job.stop.load(Relaxed) {

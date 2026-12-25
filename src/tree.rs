@@ -323,9 +323,12 @@ impl Tree {
     }
     /// Den Inhalt aller Ordner ab `least` Platz vorab sortieren, auf allen Kernen.
     pub fn sort_ahead(&self, from: u32, least: u64) {
+        crate::pooled(|| self.sort_below(from, least));
+    }
+    fn sort_below(&self, from: u32, least: u64) {
         let kids = self.kids(from);
         let big = &kids[..kids.partition_point(|&k| self.weight(k) >= least.max(1))];
-        big.par_iter().filter(|&&k| self.is_dir(k)).for_each(|&k| self.sort_ahead(k, least));
+        big.par_iter().filter(|&&k| self.is_dir(k)).for_each(|&k| self.sort_below(k, least));
     }
     pub fn size(&self, i: u32) -> u64 {
         self.dir(i).map_or_else(|| self.nodes[i as usize].size, |d| d.size)

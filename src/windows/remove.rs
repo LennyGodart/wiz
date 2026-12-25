@@ -147,7 +147,7 @@ fn round(path: &str, keep: bool, job: &Job) -> Result<(), (Trouble, bool)> {
         Err(e) => return Err((Trouble { path: path.into(), why: words(&e), left: 1, ..Default::default() }, false)),
     };
     let run = Run { job, left: AtomicU64::new(0), bad: Mutex::new(Vec::new()) };
-    if run.any(&p, &m, keep) {
+    if crate::pooled(|| run.any(&p, &m, keep)) {
         return Ok(());
     }
     if job.stop.load(Relaxed) {
@@ -406,6 +406,37 @@ mod tests {
         // was es nicht mehr gibt, ist gelöscht
         assert_eq!(forever(&gone.display().to_string(), &job), Ok(()));
         fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Jeder Ordner enthält nur den nächsten: Scan, F5 und Löschen dürfen nicht auf dem Stapel des
+    /// Aufrufers in die Tiefe gehen. Der ist hier absichtlich winzig.
+    #[test]
+    fn sehr_tief() {
+        let d = place("ebenen");
+        let deep = |n: usize| raw(&format!("{}{}", d.display(), r"\a".repeat(n)));
+        fs::create_dir_all(deep(400)).unwrap();
+        fs::write(deep(400).join("ende"), vec![1; 5000]).unwrap();
+        let top = d.display().to_string();
+        let small = |f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().stack_size(160 << 10).spawn(f).unwrap().join().unwrap();
+        let (tree, late) = (std::sync::Arc::new(Mutex::new(None)), deep(1).join("neu"));
+        let (t, p) = (tree.clone(), top.clone());
+        small(Box::new(move || *t.lock().unwrap() = Some(crate::scan(&p, &Default::default()).unwrap())));
+        // noch einmal so tief, neu dazugekommen
+        fs::create_dir_all(raw(&format!("{}{}", late.display(), r"\b".repeat(400)))).unwrap();
+        let t = tree.clone();
+        small(Box::new(move || {
+            let mut t = t.lock().unwrap();
+            let t = t.as_mut().unwrap();
+            if let Some(news) = crate::changes(t, &Default::default()).unwrap() {
+                t.update(news);
+                assert_eq!(t.dir(t.root).unwrap().folders, 801);
+            }
+        }));
+        assert_eq!(tree.lock().unwrap().as_ref().unwrap().dir(0).unwrap().files, 1);
+        // so viel macht die Karte im Fenster
+        small(Box::new(move || tree.lock().unwrap().as_ref().unwrap().sort_ahead(0, 0)));
+        small(Box::new(move || assert_eq!(forever(&top, &Job::default()), Ok(()))));
+        assert!(!d.exists());
     }
 
     #[test]

@@ -64,7 +64,7 @@ pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Result
     let rs = root.to_string_lossy().into_owned();
     let own = if cfg!(windows) { 0 } else { sys::file_size(&rs).map_or(0, |x| x.1) };
     all.store.add(&[Node { alloc: own, name: NameWriter::new(&arena).push_str(&rs).at, tag: DIR, ..Default::default() }]);
-    let top = list(&rs, 0, &all, None, Sum::Top);
+    let top = crate::pooled(|| list(&rs, 0, &all, None, Sum::Top));
     clear();
     prog.go_on()?;
     if !top.ok && top.len == 0 {
