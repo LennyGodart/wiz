@@ -83,9 +83,9 @@ wiz reads the file list past the Windows cache, so it does not stay there either
 ## Using wiz
 
 - **Gauge:** the whole drive by kind of file, free space on the right. A click filters the map and the file list.
-- **Map:** every file is an area as big as the space it takes. Double-click or the mouse wheel goes into a folder, Backspace goes back out.
-- **Lists:** folder tree, all files, extensions. A click on a column head sorts, a second one reverses. Ctrl and Shift select several entries, on the map as well, to delete them or copy their paths in one go.
-- **Search:** part of a name or `*.mp4`, case does not matter. Size and age work too: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (not changed for a year), `<7 Tage` (changed in the last 7 days). The units are German: `Tage`, `Wochen`, `Monate`, `Jahre`.
+- **Map:** every file is an area as big as the space it takes. Double-click or the mouse wheel goes into a folder, Backspace goes back out. The side buttons of the mouse go back and forward. During a search only the matches light up.
+- **Lists:** folder tree, all files, extensions. While the map shows a folder, one tick limits files and extensions to it. "Größte Dateien darin" (largest files inside) in the right-click menu does both in one go. A click on a column head sorts, a second one reverses. Ctrl and Shift select several entries, on the map as well, to delete them or copy their paths in one go.
+- **Search:** part of a name or `*.mp4`, case does not matter. Size and age work too: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (not changed for a year), `<7 Tage` (changed in the last 7 days). The units are German: `Tage`, `Wochen`, `Monate`, `Jahre`. The arrow in the search field offers examples to click.
 - **Clean up ("Aufräumen"):** what usually can go, in groups: recycle bin with the old names and places, temporary files, caches of browsers and programs, build output of projects, old installers. Tick, confirm once, gone. On request wiz also looks for duplicate files of 1 MB and more and compares them byte by byte. One copy of each always stays.
 - **Space taken or file size:** compressed files and files that are only in the cloud take less space than their size.
 
@@ -93,12 +93,14 @@ wiz reads the file list past the Windows cache, so it does not stay there either
 |---|---|
 | F5 | fetch the changes since the last scan |
 | Shift+F5 | read the whole drive again (on Linux F5 always does) |
-| Ctrl+F | search |
+| Ctrl+F or just type | search |
+| Ctrl+1 to Ctrl+4 | folders, files, extensions, clean up |
 | Arrow keys, Page Up/Down, Home, End | move through the lists, with Shift select several |
 | Ctrl+A | select everything in the file list |
 | Ctrl+C | copy the paths of the selection |
 | Enter | open or close a folder, open a file, show it in Explorer from the file list |
 | Backspace | map one level up |
+| Alt+Left, Alt+Right | map back and forward |
 | Del | move the selection to the recycle bin, asks first |
 | Shift+Del | delete the selection for good, asks first |
 | Esc | stop a running scan, otherwise clear search or filter |

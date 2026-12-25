@@ -43,6 +43,8 @@ With BitLocker and in other special cases wiz reads through the Windows volume i
 
 Without administrator rights Windows does not hand out the MFT. wiz then reads every folder on its own and remembers its ID. At the next F5 the change journal tells any user in which folders something happened, just without names; exactly those folders are read again.
 
+On F5 a separate thread only reads what has changed. The changes then go straight into the existing tree, so it never sits in memory twice. Free numbers are reused in the process, so an entry only counts as the same file if it is still at the same path.
+
 ## What is where
 
 | File | Contents |
@@ -54,7 +56,7 @@ Without administrator rights Windows does not hand out the MFT. wiz then reads e
 | `src/relocate.rs` | lay out the file list fresh |
 | `src/remote.rs`, `src/shellport/` | servers through Shellport |
 | `src/remove.rs` | delete with and without the recycle bin |
-| `src/tree.rs`, `src/names.rs` | tree, totals, names |
+| `src/tree.rs`, `src/nodes.rs`, `src/names.rs` | tree, totals, entries, names |
 | `src/walk.rs` | scan folder by folder |
 | `src/search.rs` | search by name, size and age |
 | `src/clean.rs`, `src/twins.rs`, `src/gui/tidy.rs` | clean up: what can go, duplicate files, and the tab for it |

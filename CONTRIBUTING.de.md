@@ -43,6 +43,8 @@ Bei BitLocker und in anderen Sonderfällen liest wiz über das Laufwerk von Wind
 
 Ohne Adminrechte gibt Windows die MFT nicht her. Dann liest wiz jeden Ordner einzeln und merkt sich seine Kennung. Beim nächsten F5 nennt das Änderungsjournal jedem Benutzer, in welchen Ordnern sich etwas getan hat, nur ohne Namen; genau diese Ordner werden neu gelesen.
 
+Bei F5 liest ein eigener Thread nur, was sich geändert hat. Eingetragen wird es danach direkt in den vorhandenen Baum: So liegt er nie doppelt im Speicher. Freie Nummern werden dabei neu vergeben, dieselbe Datei ist deshalb nur, was noch am selben Pfad liegt.
+
 ## Was wo steht
 
 | Datei | Inhalt |
@@ -54,7 +56,7 @@ Ohne Adminrechte gibt Windows die MFT nicht her. Dann liest wiz jeden Ordner ein
 | `src/relocate.rs` | Dateiliste frisch ablegen |
 | `src/remote.rs`, `src/shellport/` | Server über Shellport |
 | `src/remove.rs` | Löschen mit und ohne Papierkorb |
-| `src/tree.rs`, `src/names.rs` | Baum, Summen, Namen |
+| `src/tree.rs`, `src/nodes.rs`, `src/names.rs` | Baum, Summen, Einträge, Namen |
 | `src/walk.rs` | Scan Ordner für Ordner |
 | `src/search.rs` | Suche nach Name, Größe und Alter |
 | `src/clean.rs`, `src/twins.rs`, `src/gui/tidy.rs` | Aufräumen: was weg kann, doppelte Dateien, der Reiter dazu |

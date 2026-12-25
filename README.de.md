@@ -81,9 +81,9 @@ wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt 
 ## Bedienung
 
 - **Messlatte:** das ganze Laufwerk nach Dateiarten, rechts der freie Platz. Ein Klick filtert Karte und Dateiliste.
-- **Karte:** jede Datei eine Fläche, so groß wie ihr Platzbedarf. Doppelklick oder Mausrad geht in einen Ordner hinein, Rücktaste wieder hinaus.
-- **Listen:** Ordnerbaum, alle Dateien, Endungen. Ein Klick auf einen Spaltenkopf sortiert, ein zweiter dreht um. Strg und Umschalt wählen mehrere Einträge aus, auch auf der Karte, zum Löschen oder Kopieren der Pfade auf einmal.
-- **Suche:** Teile des Namens oder `*.mp4`, Groß und Klein ist egal. Dazu Größe und Alter: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (seitdem nicht geändert), `<7 Tage` (in dieser Zeit geändert).
+- **Karte:** jede Datei eine Fläche, so groß wie ihr Platzbedarf. Doppelklick oder Mausrad geht in einen Ordner hinein, Rücktaste wieder hinaus. Die Daumentasten der Maus blättern zurück und vor. Bei einer Suche leuchten nur die Treffer.
+- **Listen:** Ordnerbaum, alle Dateien, Endungen. Zeigt die Karte einen Ordner, lassen sich Dateien und Endungen mit einem Haken auf ihn begrenzen. „Größte Dateien darin“ im Menü der rechten Maustaste macht beides auf einmal. Ein Klick auf einen Spaltenkopf sortiert, ein zweiter dreht um. Strg und Umschalt wählen mehrere Einträge aus, auch auf der Karte, zum Löschen oder Kopieren der Pfade auf einmal.
+- **Suche:** Teile des Namens oder `*.mp4`, Groß und Klein ist egal. Dazu Größe und Alter: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (seitdem nicht geändert), `<7 Tage` (in dieser Zeit geändert). Der Pfeil im Suchfeld zeigt Beispiele zum Anklicken.
 - **Aufräumen:** was meistens weg kann, nach Gruppen: Papierkorb mit altem Namen und Ort, temporäre Dateien, Zwischenspeicher von Browsern und Programmen, Bauergebnisse von Projekten, alte Installationsdateien. Ankreuzen, einmal bestätigen, weg. Auf Wunsch sucht wiz auch doppelte Dateien ab 1 MB und vergleicht sie Byte für Byte. Von jeder bleibt immer eine übrig.
 - **Belegt oder Dateigröße:** Komprimierte Dateien und solche, die nur in der Cloud liegen, belegen weniger, als sie groß sind.
 
@@ -91,12 +91,14 @@ wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt 
 |---|---|
 | F5 | Änderungen seit dem letzten Scan holen |
 | Umschalt+F5 | ganze Platte neu lesen (Linux: macht F5 immer) |
-| Strg+F | suchen |
+| Strg+F oder lostippen | suchen |
+| Strg+1 bis Strg+4 | Ordner, Dateien, Endungen, Aufräumen |
 | Pfeile, Bild auf/ab, Pos1, Ende | durch die Listen, mit Umschalt mehrere auswählen |
 | Strg+A | in der Dateiliste alles auswählen |
 | Strg+C | Pfade der Auswahl kopieren |
 | Eingabe | Ordner auf- und zuklappen, Datei öffnen, in der Dateiliste im Explorer zeigen |
 | Rücktaste | Karte eine Ebene höher |
+| Alt+Links, Alt+Rechts | Karte zurück und vor |
 | Entf | Auswahl in den Papierkorb, mit Rückfrage |
 | Umschalt+Entf | Auswahl endgültig löschen, mit Rückfrage |
 | Esc | laufenden Scan stoppen, sonst Suche oder Filter aufheben |
