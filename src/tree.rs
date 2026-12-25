@@ -396,6 +396,17 @@ impl Tree {
         below.split(cut).filter(|p| !p.is_empty()).try_fold(self.root, |i, name| self.kids(i).iter().copied().find(|&k| self.name(k) == name))
     }
 
+    /// Dasselbe, aber unter Windows gilt auch ein anders geschriebener Name (`Fotos` statt `fotos`).
+    pub fn find_any(&self, path: &str) -> Option<u32> {
+        if cfg!(not(windows)) || self.is_remote() {
+            return self.find(path);
+        }
+        let low = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<Vec<_>>();
+        let below = low(path).strip_prefix(&low(&self.label(self.root))[..])?.iter().collect::<String>();
+        let same = |k: u32, name: &str| self.name(k).chars().flat_map(char::to_lowercase).eq(name.chars());
+        below.split('\\').filter(|p| !p.is_empty()).try_fold(self.root, |i, name| self.kids(i).iter().copied().find(|&k| same(k, name)))
+    }
+
     pub fn is_under(&self, mut i: u32, anc: u32) -> bool {
         for _ in 0..4096 {
             if i == anc {

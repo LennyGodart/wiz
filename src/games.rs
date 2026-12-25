@@ -75,12 +75,13 @@ pub fn folders(t: &Tree, least: u64) -> Vec<u32> {
 pub struct Libraries(HashMap<PathBuf, Vec<Steam>>);
 
 impl Libraries {
-    /// Was Steam über das Spiel in diesem Ordner weiß.
+    /// Was Steam über das Spiel in diesem Ordner weiß. Von einem alten Eintrag kann noch etwas daliegen, dann
+    /// zählt der neuere.
     pub fn find(&mut self, folder: &str) -> Option<Steam> {
         let p = Path::new(folder);
         let name = p.file_name()?;
         let lib = p.parent().filter(|c| c.file_name().is_some_and(|n| n.eq_ignore_ascii_case("common")))?.parent()?;
-        self.0.entry(lib.into()).or_insert_with(|| noted(lib)).iter().find(|g| name.eq_ignore_ascii_case(&g.dir)).cloned()
+        self.0.entry(lib.into()).or_insert_with(|| noted(lib)).iter().filter(|g| name.eq_ignore_ascii_case(&g.dir)).max_by_key(|g| (g.played, g.since)).cloned()
     }
 }
 
@@ -188,8 +189,12 @@ mod tests {
         put("appmanifest_70.acf", text("70", "\t\"name\"\t\t\"Das \\\"große\\\" Spiel\"\n\t\"installdir\"\t\t\"Gross\"\n\t\"LastPlayed\"\t\t\"1700000000\"\n"));
         put("appmanifest_71.acf", text("71", "\t\"installdir\"\t\t\"Alt\"\n"));
         put("appmanifest_72.acf", text("72", ""));
+        put("appmanifest_69.acf", text("69", "\t\"installdir\"\t\t\"gross\"\n\t\"LastPlayed\"\t\t\"1600000000\"\n"));
         put("appmanifest_73.acf", "\"AppState\"\n{\n\t\"appid\"\t\"7".into());
         put("libraryfolders.vdf", text("74", "\t\"installdir\"\t\t\"Nein\"\n"));
+        // zwei Einträge für denselben Ordner: der alte zählt nicht
+        assert_eq!(Libraries::default().find(d.join("common/Gross").to_str().unwrap()).unwrap().app, 70);
+        std::fs::remove_file(d.join("appmanifest_69.acf")).unwrap();
         let mut all = noted(&d);
         all.sort_by_key(|g| g.app);
         let t = crate::scan(top.to_str().unwrap(), &crate::Progress::default()).unwrap();

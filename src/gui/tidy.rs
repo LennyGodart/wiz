@@ -1207,6 +1207,37 @@ mod tests {
         assert!(s.app.tidy.folders.is_empty() && s.app.tidy.sets().is_empty() && shown(&s) == 0);
     }
 
+    /// VeraCrypt stellt nach dem Schreiben in einen Container das alte Datum wieder ein. Größe und Datum sagen dann
+    /// nicht, dass er sich geändert hat.
+    #[test]
+    fn geaendert_mit_altem_datum() {
+        let ask = |s: &mut Stage| {
+            let (ctx, id) = (s.ctx.clone(), s.app.tidy.sets()[0].files[1].id);
+            s.app.act(&ctx, Act::Delete(Ask { ids: vec![id], forever: true, tidy: true }));
+            finish_delete(s);
+        };
+        let write = |s: &Stage, body: &[u8]| {
+            use std::io::Write;
+            for p in ["eins/a.mov", "zwei/a.mov"] {
+                let mut f = std::fs::File::options().write(true).open(s.dir.join(p)).unwrap();
+                let when = f.metadata().unwrap().modified().unwrap();
+                f.write_all(if p.starts_with("eins") { body } else { &[5] }).unwrap();
+                f.set_modified(when).unwrap();
+            }
+        };
+        let mut s = pair("container");
+        write(&s, &[6]);
+        ask(&mut s);
+        assert_eq!(left(&s), 2);
+        assert!(s.app.note.as_ref().unwrap().0.contains("bleib"), "{:?}", s.app.note);
+        // nur angefasst, der Inhalt ist noch derselbe
+        write(&s, &[5]);
+        search(&mut s);
+        write(&s, &[5]);
+        ask(&mut s);
+        assert_eq!(left(&s), 1);
+    }
+
     /// Wild ankreuzen, auf- und zuklappen, dazwischen verschwinden Dateien: Von jedem Inhalt bleibt immer
     /// eine Kopie, und was angekreuzt ist, steht auch in der Liste.
     #[test]

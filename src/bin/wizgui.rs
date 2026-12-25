@@ -24,7 +24,7 @@ use parts::{bevel, chip, dialog, entry, field, fit, focus_ring, gap, left, meter
 use rayon::prelude::*;
 use signs::Sign;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -351,8 +351,8 @@ impl Ask {
 /// Warum etwas weg kann, ohne dass Inhalt verloren geht. Nachgeprüft wird direkt vor dem Löschen.
 #[derive(Clone)]
 enum Proof {
-    /// Doppelte Datei: Größe und Änderung, dazu Pfad und Änderung der anderen, die bleibt
-    Twin(u64, u32, String, u32),
+    /// Doppelte Datei: Größe, sie selbst, dazu Pfad und Stand der anderen, die bleibt
+    Twin(u64, twins::Twin, String, twins::Twin),
     /// Der Inhalt liegt ausgepackt daneben
     Archive(twins::archive::Archive),
     /// Seit so vielen Tagen hat sich nichts daran geändert
@@ -360,9 +360,9 @@ enum Proof {
 }
 
 impl Proof {
-    fn holds(&self, path: &str) -> bool {
+    fn holds(&self, path: &str, stop: &AtomicBool) -> bool {
         match self {
-            Proof::Twin(size, mine, keep, theirs) => twins::both((path, *mine), (keep, *theirs), *size),
+            Proof::Twin(size, mine, keep, theirs) => twins::both((path, mine), (keep, theirs), *size, stop),
             Proof::Archive(z) => z.still(path),
             Proof::Old(days) => clean::rested(path, *days),
         }
@@ -406,7 +406,7 @@ impl Wish {
 fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
     let (mut bad, mut kept, mut gone, mut unfit, mut lost) = (None, 0, 0, Vec::new(), 0);
     // Ist die andere inzwischen weg oder verändert, wäre das hier die letzte
-    let last = |x: &Target| x.proof.as_ref().is_some_and(|p| !p.holds(&x.path));
+    let last = |x: &Target| x.proof.as_ref().is_some_and(|p| !p.holds(&x.path, &job.stop));
     // Einzelne Dateien kommen gemeinsam in den Papierkorb, das ist viel schneller. Von zwei gleichen darf dabei
     // nie auch die andere auf der Liste stehen: Geprüft wird ja, bevor eine von beiden weg ist. Aus demselben
     // Grund geht ein Archiv immer einzeln, nach allem anderen: Sein Inhalt könnte auch auf der Liste stehen
@@ -428,17 +428,17 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
     }
     gone += quick.len();
     for x in list.iter().filter(|x| !quick.contains(x.path.as_str())) {
-        if last(x) {
+        if last(x) && !job.stop.load(Relaxed) {
             match x.proof {
                 Some(Proof::Old(_)) => unfit.push("daran hat sich inzwischen etwas geändert".into()),
                 _ => kept += 1,
             }
             continue;
         }
-        let res = if forever {
-            remove::sweep(&x.path, x.inside, x.note.as_deref(), job)
-        } else if job.stop.load(Relaxed) {
+        let res = if job.stop.load(Relaxed) {
             Err(Trouble { stopped: true, ..Default::default() })
+        } else if forever {
+            remove::sweep(&x.path, x.inside, x.note.as_deref(), job)
         } else {
             remove::to_bin(&x.path, x.size).map(|()| _ = job.done.fetch_add(x.files, Relaxed))
         };
@@ -1449,7 +1449,7 @@ impl App {
                         files: t.dir(i).map_or(1, |x| x.files as u64),
                         size: t.alloc(i).max(t.size(i)),
                         inside: tidy && self.tidy.inside(i),
-                        proof: twin.map(|(size, me, keep)| Proof::Twin(size, me.mtime, t.label(keep.id), keep.mtime)).or_else(|| self.tidy.archive(i).filter(|_| tidy).cloned().map(Proof::Archive)).or_else(|| aged.get(&i).copied().map(Proof::Old)),
+                        proof: twin.map(|(size, me, keep)| Proof::Twin(size, me, t.label(keep.id), keep)).or_else(|| self.tidy.archive(i).filter(|_| tidy).cloned().map(Proof::Archive)).or_else(|| aged.get(&i).copied().map(Proof::Old)),
                         note: clean::note(t, i),
                     });
                     true
@@ -5073,9 +5073,9 @@ mod tests {
     fn gemeinsam_in_den_papierkorb() {
         let s = Stage::set("gemeinsam", |d| ["a", "b", "c", "d", "e"].iter().for_each(|n| std::fs::write(d.join(n), vec![7; 5000]).unwrap()));
         let t = &s.app.data.as_ref().unwrap().tree;
-        let (since, when) = (SystemTime::now(), |n: &str| t.mtime(s.id(n)));
-        let path = |n: &str| t.label(s.id(n));
-        let one = |n: &str, other: &str| Target { path: path(n), files: 1, size: 5000, inside: false, proof: (!other.is_empty()).then(|| Proof::Twin(5000, when(n), path(other), when(other))), note: None };
+        let (since, path) = (SystemTime::now(), |n: &str| t.label(s.id(n)));
+        let twin = |n: &str| twins::Twin::new(s.id(n), &path(n), t.mtime(s.id(n)));
+        let one = |n: &str, other: &str| Target { path: path(n), files: 1, size: 5000, inside: false, proof: (!other.is_empty()).then(|| Proof::Twin(5000, twin(n), path(other), twin(other))), note: None };
         let job = Job::default();
         let r = clear(&[one("a", "b"), one("b", "a"), one("c", "e"), one("d", "")], false, &job);
         assert_eq!((r.gone, r.kept, r.lost, job.done.load(Relaxed)), (3, 1, 0, 3));

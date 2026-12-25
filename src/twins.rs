@@ -8,7 +8,7 @@ use std::fmt::Write;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 pub mod archive;
@@ -36,6 +36,8 @@ pub struct Twin {
     pub mtime: u32,
     /// Prüfsumme des Pfads. Nach einem Rescan kann die Nummer einer anderen Datei gehören
     place: u64,
+    /// `sys::touched`, kurz bevor sie gelesen wurde
+    touched: i64,
 }
 
 fn place(path: &str) -> u64 {
@@ -45,6 +47,10 @@ fn place(path: &str) -> u64 {
 }
 
 impl Twin {
+    pub fn new(id: u32, path: &str, mtime: u32) -> Twin {
+        Twin { id, mtime, place: place(path), touched: sys::touched(path) }
+    }
+
     /// Steht sie im Baum noch genauso da wie bei der Suche?
     pub fn here(&self, t: &Tree, size: u64) -> bool {
         t.exists(self.id) && t.nodes[self.id as usize].size == size && t.mtime(self.id) == self.mtime && place(&t.label(self.id)) == self.place
@@ -291,9 +297,28 @@ fn still(path: &str, size: u64, mtime: u32) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size && unix(&m) == mtime)
 }
 
-/// Beide (Pfad, Änderung) noch unverändert, und wirklich zwei Dateien statt zwei Wege zur selben?
-pub fn both(a: (&str, u32), b: (&str, u32), size: u64) -> bool {
-    still(a.0, size, a.1) && still(b.0, size, b.1) && matches!((sys::file_id(a.0), sys::file_id(b.0)), (Some(x), Some(y)) if x != y)
+/// Sind beide noch gleich, und wirklich zwei Dateien statt zwei Wege zur selben? Manche Programme stellen nach
+/// dem Schreiben das alte Datum wieder ein (VeraCrypt bei seinen Containern). Wurde seit der Suche eine der
+/// beiden angefasst, wird darum noch einmal verglichen.
+pub fn both(a: (&str, &Twin), b: (&str, &Twin), size: u64, stop: &AtomicBool) -> bool {
+    [a, b].iter().all(|x| still(x.0, size, x.1.mtime))
+        && matches!((sys::file_id(a.0), sys::file_id(b.0)), (Some(x), Some(y)) if x != y)
+        && ([a, b].iter().all(|x| sys::touched(x.0) == x.1.touched) || same([a, b].map(|x| One { id: x.1.id, mtime: x.1.mtime, path: x.0.into() }), size, stop))
+}
+
+/// Byte für Byte derselbe Inhalt?
+fn same(pair: [One; 2], size: u64, stop: &AtomicBool) -> bool {
+    let mut open = pair.iter().filter_map(|one| Some((open(one, size, true)?, Buf::new(1 << 20))));
+    let (Some((mut a, mut x)), Some((mut b, mut y))) = (open.next(), open.next()) else { return false };
+    let mut left = size;
+    while left > 0 {
+        let n = left.min(1 << 20) as usize;
+        if stop.load(Relaxed) || !fill(&mut a, &mut x, n) || !fill(&mut b, &mut y, n) || x[..n] != y[..n] {
+            return false;
+        }
+        left -= n as u64;
+    }
+    true
 }
 
 /// Nach Anfang und Ende trennen. Mehrere Namen derselben Datei belegen keinen Platz, einer genügt.
@@ -347,6 +372,7 @@ fn fill(file: &mut File, buf: &mut [u8], n: usize) -> bool {
 fn equal(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Vec<Twin>> {
     struct Open {
         one: One,
+        twin: Twin,
         file: File,
         buf: Buf,
     }
@@ -356,7 +382,7 @@ fn equal(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Ve
     let first: Vec<Open> = g
         .into_iter()
         .filter_map(|one| match open(&one, size, true) {
-            Some(file) => Some(Open { one, file, buf: Buf::new(part) }),
+            Some(file) => Some(Open { twin: Twin::new(one.id, &one.path, one.mtime), one, file, buf: Buf::new(part) }),
             None => {
                 bad();
                 None
@@ -393,10 +419,10 @@ fn equal(size: u64, g: Vec<One>, skipped: &AtomicU64, prog: &Progress) -> Vec<Ve
     let mut out = Vec::new();
     for c in classes {
         // vielleicht wurde gerade in eine geschrieben
-        let mut c: Vec<One> = c.into_iter().map(|f| f.one).filter(|f| still(&f.path, size, f.mtime)).collect();
-        c.sort_by(|a, b| (a.mtime, a.path.len(), &a.path).cmp(&(b.mtime, b.path.len(), &b.path)));
+        let mut c: Vec<(One, Twin)> = c.into_iter().map(|f| (f.one, f.twin)).filter(|(f, _)| still(&f.path, size, f.mtime)).collect();
+        c.sort_by(|(a, _), (b, _)| (a.mtime, a.path.len(), &a.path).cmp(&(b.mtime, b.path.len(), &b.path)));
         if c.len() > 1 {
-            out.push(c.iter().map(|f| Twin { id: f.id, mtime: f.mtime, place: place(&f.path) }).collect());
+            out.push(c.into_iter().map(|x| x.1).collect());
         }
     }
     out
@@ -449,7 +475,7 @@ mod tests {
         all.iter().flat_map(|s| s.iter()).for_each(|p| make(p));
         let t = crate::scan(top.to_str().unwrap(), &Progress::default()).unwrap();
         let id = |p: &str| t.find(&top.join(p).display().to_string().replace('/', std::path::MAIN_SEPARATOR_STR)).unwrap();
-        let sets: Vec<Set> = all.iter().map(|s| Set { size: 10, files: s.iter().map(|p| Twin { id: id(p), mtime: 0, place: 0 }).collect() }).collect();
+        let sets: Vec<Set> = all.iter().map(|s| Set { size: 10, files: s.iter().map(|p| Twin { id: id(p), mtime: 0, place: 0, touched: 0 }).collect() }).collect();
         let got = folders(&t, &sets);
         assert_eq!(got.len(), 1);
         assert_eq!((&got[0].tops, &got[0].sets, got[0].spare), (&vec![id("neu"), id("neu/alt")], &vec![0, 1, 2], 30));

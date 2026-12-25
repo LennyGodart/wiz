@@ -112,9 +112,15 @@ fn pool(items: &[Item]) -> Result<rayon::ThreadPool, String> {
     rayon::ThreadPoolBuilder::new().num_threads(if slow { 1 } else { 4 }).build().map_err(|e| e.to_string())
 }
 
+/// Liegt sie noch ganz auf dieser Platte? Seit dem Scan kann OneDrive sie ausgelagert haben, und Lesen lüde sie
+/// wieder herunter.
+fn here(path: &str) -> bool {
+    crate::twins::archive::local(Path::new(path)).is_some()
+}
+
 /// Welcher Anteil fällt bei dem Stück an dieser Stelle weg?
 fn taste(path: &str, at: u64) -> Option<f64> {
-    let mut f = File::open(path).ok()?;
+    let mut f = File::open(path).ok().filter(|_| here(path))?;
     f.seek(SeekFrom::Start(at / CHUNK as u64 * CHUNK as u64)).ok()?;
     let mut b = Vec::with_capacity(CHUNK);
     f.take(CHUNK as u64).read_to_end(&mut b).ok()?;
@@ -163,7 +169,7 @@ pub fn run(items: &[Item], back: bool, prog: &Progress) -> Result<Report, String
             if prog.go_on().is_err() || full.load(Relaxed) > 0 {
                 return;
             }
-            if (back || worth(i)) && !again(&i.path) {
+            if here(&i.path) && (back || worth(i)) && !again(&i.path) {
                 match sys::pack(&i.path, back) {
                     sys::Packed::Done(now) => {
                         room.fetch_add(now.abs_diff(i.alloc), Relaxed);

@@ -1,8 +1,8 @@
 //! ZIP- und RAR-Dateien, deren Inhalt schon ausgepackt daneben liegt. Verglichen wird mit den Prüfsummen, die
 //! darin stehen: Wer eine der Dateien seitdem geändert hat, für den ist das Archiv das Original und bleibt außen
 //! vor. Ausgepackt wird nichts.
-use super::{fill, open, place, unix, Buf, One, Twin};
-use crate::{Progress, Tree};
+use super::{fill, open, unix, Buf, One, Twin};
+use crate::{sys, Progress, Tree};
 use rayon::prelude::*;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
@@ -33,7 +33,7 @@ pub struct Archive {
 impl Archive {
     /// Steht das Archiv im Baum noch genauso da, und die größte Datei daraus auch?
     pub fn here(&self, t: &Tree) -> bool {
-        self.file.here(t, self.size) && t.find(&self.top).is_some()
+        self.file.here(t, self.size) && t.find_any(&self.top).is_some()
     }
 
     /// Direkt vor dem Löschen: das Archiv noch dasselbe, und der ganze Inhalt noch so da wie bei der Suche?
@@ -106,11 +106,11 @@ pub(super) fn check(z: Likely, prog: &Progress) -> Option<Archive> {
     let big = z.all.iter().max_by_key(|e| e.size)?;
     // im Baum stehen die Pfade so, wie Windows sie schreibt
     let top = z.base.join(big.path.replace('/', std::path::MAIN_SEPARATOR_STR)).display().to_string();
-    Some(Archive { file: Twin { id: z.one.id, mtime: z.one.mtime, place: place(&z.one.path) }, size: z.size, files: z.all.len() as u64, base: z.base, top, seal: z.seal })
+    Some(Archive { file: Twin::new(z.one.id, &z.one.path, z.one.mtime), size: z.size, files: z.all.len() as u64, base: z.base, top, seal: z.seal })
 }
 
 /// Nur echte Dateien, die ganz auf dieser Platte liegen: Was in der Cloud liegt, lüde das Lesen herunter.
-fn local(p: &Path) -> Option<std::fs::Metadata> {
+pub(crate) fn local(p: &Path) -> Option<std::fs::Metadata> {
     let m = std::fs::symlink_metadata(p).ok().filter(|m| m.is_file())?;
     #[cfg(windows)]
     {
@@ -127,9 +127,11 @@ fn local(p: &Path) -> Option<std::fs::Metadata> {
 fn seal(base: &Path, all: &[Entry]) -> Option<u64> {
     let mut h = DefaultHasher::new();
     for e in all {
-        let m = local(&base.join(&e.path)).filter(|m| m.len() == e.size)?;
+        let path = base.join(&e.path);
+        let m = local(&path).filter(|m| m.len() == e.size)?;
         let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         h.write_u128(at);
+        h.write_i64(sys::touched(path.to_str()?));
     }
     Some(h.finish())
 }
@@ -172,20 +174,21 @@ fn zip(mut file: impl Read + Seek, size: u64) -> Option<Vec<Entry>> {
     let from = size.saturating_sub(22 + 0xFFFF);
     let tail = piece(from, size - from)?;
     let end = (0..=tail.len().checked_sub(22)?).rev().find(|&i| tail[i..].starts_with(b"PK\x05\x06") && tail.len() - i - 22 == num(&tail, i + 20, 2) as usize)?;
-    let (mut parts, mut count, mut long, mut at) = (num(&tail, end + 4, 4), num(&tail, end + 10, 2), num(&tail, end + 12, 4), from + end as u64);
-    if count == 0xFFFF || long == 0xFFFF_FFFF || num(&tail, end + 16, 4) == 0xFFFF_FFFF {
+    let (mut parts, mut count, mut long, mut begin, mut at) = (num(&tail, end + 4, 4), num(&tail, end + 10, 2), num(&tail, end + 12, 4), num(&tail, end + 16, 4), from + end as u64);
+    if count == 0xFFFF || long == 0xFFFF_FFFF || begin == 0xFFFF_FFFF {
         // Sehr große haben davor noch ein zweites Ende mit längeren Zahlen
         let hint = piece(at.checked_sub(20)?, 20)?;
         if hint.starts_with(b"PK\x06\x07") {
             at = num(&hint, 8, 8);
             let more = piece(at, 56).filter(|m| m.starts_with(b"PK\x06\x06"))?;
-            (parts, count, long) = (num(&more, 16, 8), num(&more, 32, 8), num(&more, 40, 8));
+            (parts, count, long, begin) = (num(&more, 16, 8), num(&more, 32, 8), num(&more, 40, 8), num(&more, 48, 8));
         }
     }
-    if parts != 0 || long > ROOM {
+    // Steht das Verzeichnis nicht dort, wo es selbst sagt, liegt vor dem ZIP noch etwas anderes in der Datei
+    if parts != 0 || long > ROOM || at.checked_sub(long)? != begin {
         return None;
     }
-    let dir = piece(at.checked_sub(long)?, long)?;
+    let dir = piece(begin, long)?;
     let (mut all, mut i) = (Vec::new(), 0);
     for _ in 0..count {
         let head = dir.get(i..i + 46).filter(|h| h.starts_with(b"PK\x01\x02"))?;
@@ -453,6 +456,16 @@ mod tests {
         put("raus/groß.bin", &big);
         put("kein/a.zip", &big);
         put("allein/a.zip", &pack(small, 0x800, false));
+        // Zwei Archive hintereinander in einer Datei: Ausgepackt ist nur das hintere
+        put("davor/a.zip", &[pack(&[("fehlt", b"wichtig")], 0x800, false), pack(small, 0x800, false)].concat());
+        small.iter().for_each(|(p, b)| put(&format!("davor/a/{p}"), b));
+        put("davor/b.zip", &[&b"etwas davor"[..], &pack(small, 0x800, true)].concat());
+        small.iter().for_each(|(p, b)| put(&format!("davor/b/{p}"), b));
+        // Ordner anders geschrieben als das Archiv. Nur unter Windows ist das derselbe
+        if cfg!(windows) {
+            put("Schreibweise/fotos.zip", &pack(small, 0x800, false));
+            small.iter().for_each(|(p, b)| put(&format!("Schreibweise/FOTOS/{}", p.to_ascii_uppercase()), b));
+        }
 
         let find = || {
             let t = crate::scan(top.to_str().unwrap(), &Progress::default()).unwrap();
@@ -464,7 +477,10 @@ mod tests {
         let (t, all) = find();
         let mut got: Vec<&str> = all.iter().map(|z| t.name(z.file.id)).collect();
         got.sort();
+        got.retain(|n| cfg!(not(windows)) || *n != "fotos.zip");
+        assert_eq!(all.len() - got.len(), cfg!(windows) as usize);
         assert_eq!(got, ["a (12).zip", "a.zip", "b.zip", "c.zip", "g.rar", "x.ZIP"]);
+        assert!(all.iter().all(|z| z.here(&t)), "steht gleich wieder nicht mehr in der Liste");
         assert!(all.iter().all(|z| z.files == 3 && z.here(&t) && z.still(&t.label(z.file.id))));
 
         // nach der Suche geändert, gelöscht, ZIP erneuert
@@ -482,6 +498,7 @@ mod tests {
         let (t, fresh) = find();
         let mut got: Vec<&str> = fresh.iter().map(|z| t.name(z.file.id)).collect();
         got.sort();
+        got.retain(|n| *n != "fotos.zip");
         assert_eq!(got, ["a (12).zip", "a.zip"]);
         // in der Liste bleibt nur, was es im neuen Baum noch gibt
         assert!(fresh.iter().all(|z| z.here(&t)) && !all.iter().any(|z| z.top.contains("mac") && z.here(&t)));

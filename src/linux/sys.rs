@@ -249,6 +249,11 @@ fn settled(path: &Path) -> PathBuf {
 pub fn file_id(path: &str) -> Option<(u64, u64)> {
     std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
+/// Wann an der Datei zuletzt irgendetwas geschrieben oder umgestellt wurde. Anders als das Änderungsdatum
+/// setzt das kein Programm zurück.
+pub fn touched(path: &str) -> i64 {
+    std::fs::metadata(path).map_or(0, |m| m.ctime() * 1_000_000_000 + m.ctime_nsec())
+}
 pub fn refresh_bin() {}
 /// Den Papierkorb unterscheidet hier schon sein Ort.
 pub fn sid() -> &'static str {

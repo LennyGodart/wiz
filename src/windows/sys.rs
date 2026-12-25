@@ -472,6 +472,13 @@ pub fn link_count(path: &str) -> Option<u32> {
 pub fn file_id(path: &str) -> Option<(u64, u64)> {
     id_of(&open_existing(path, 0x80, 0)?)
 }
+/// Wann an der Datei zuletzt irgendetwas geschrieben oder umgestellt wurde. Anders als das Änderungsdatum
+/// setzt das kein Programm zurück. 0: Das Dateisystem führt es nicht.
+pub fn touched(path: &str) -> i64 {
+    let mut o = [0i64; 5]; // FILE_BASIC_INFO
+    let ok = open_existing(path, 0x80, 0).is_some_and(|h| unsafe { GetFileInformationByHandleEx(h.0, 0, o.as_mut_ptr().cast(), 40) } != 0);
+    if ok { o[3] } else { 0 }
+}
 fn id_of(h: &Handle) -> Option<(u64, u64)> {
     let mut o = [0u64; 3]; // FILE_ID_INFO
     let ok = unsafe { GetFileInformationByHandleEx(h.0, 18, o.as_mut_ptr().cast(), 24) };
