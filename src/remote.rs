@@ -105,11 +105,19 @@ pub fn find(text: &str) -> Result<Option<Target>, String> {
     if cfg!(not(windows)) || text.contains('\\') || text.is_empty() || text.as_bytes().get(1) == Some(&b':') {
         return Ok(None);
     }
+    if !likely(text) {
+        return Ok(None);
+    }
     ready()?;
     match plain(text) {
         Some(t) => Ok(Some(t)),
         None => Ok(pick(text, &hosts()?)),
     }
+}
+
+/// Kann da überhaupt ein Server gemeint sein? Nachfragen kostet bis zu 10 s.
+fn likely(text: &str) -> bool {
+    text.len() <= 1000 && text.contains(char::is_alphanumeric) && !text.contains(|c: char| c.is_control() || "<>|*".contains(c))
 }
 
 /// `NAS` und `NAS:/volume1` sagen schon alles. Ob es den Server gibt, merkt Shellport beim Messen.
@@ -411,6 +419,16 @@ pub fn handle() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsinn_fragt_nicht_nach() {
+        for text in ["\"", "?", ">1 GB", "*.mkv", "a|b", "\0", &"x".repeat(2000)] {
+            assert!(!likely(text) && find(text).is_ok_and(|t| t.is_none()), "{text}");
+        }
+        for text in ["nas", "10.0.0.5", "\"NUT Server\":/var", "was braucht auf dem nas in /volume2 Platz?"] {
+            assert!(likely(text), "{text}");
+        }
+    }
 
     #[test]
     fn server_im_text_finden() {

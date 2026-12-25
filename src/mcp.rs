@@ -365,13 +365,18 @@ fn cancel(line: &str, current: &Current) {
     }
 }
 
+/// Zeile für Zeile. Was kein gültiger Text ist, beendet nichts, sondern wird als kaputte Anfrage beantwortet.
+fn lines(from: impl BufRead) -> impl Iterator<Item = String> {
+    from.split(b'\n').map_while(Result::ok).map(|l| String::from_utf8_lossy(&l).trim_end().to_owned())
+}
+
 /// Läuft, bis die Eingabe endet.
 pub fn serve() {
     let (mut server, mut out) = (Server::default(), std::io::stdout().lock());
     let (tx, rx) = channel();
     let current = server.current.clone();
     std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        for line in lines(std::io::stdin().lock()) {
             cancel(&line, &current);
             if tx.send(line).is_err() {
                 return;
@@ -398,6 +403,12 @@ pub fn serve() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kaputte_zeilen_beenden_nichts() {
+        let got: Vec<String> = lines(&b"{\"a\":1}\r\n\xff\xfe\n\r\nletzte"[..]).collect();
+        assert_eq!(got, ["{\"a\":1}", "\u{FFFD}\u{FFFD}", "", "letzte"]);
+    }
 
     #[test]
     fn gespraech() {
