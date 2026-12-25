@@ -35,8 +35,8 @@ pub(crate) struct Shared<'a> {
     pub store: Store,
     /// (Kennung, Platz) der gelesenen Unterordner, wenn verlangt
     pub dirs: Option<Mutex<Vec<(u64, u32)>>>,
-    /// Unterordner, die sich nicht (ganz) lesen ließen
-    pub errors: AtomicU64,
+    /// Kennungen der Unterordner, die sich nicht (ganz) lesen ließen
+    pub shut: Mutex<Vec<u64>>,
     /// Ordner, die nach `Progress::enough` nicht mehr an die Reihe kamen
     missed: Mutex<Vec<u32>>,
     /// (Platz, Datum) der Unterordner, für die im Ordner darüber noch ein altes stand
@@ -49,7 +49,7 @@ pub(crate) struct Shared<'a> {
 impl<'a> Shared<'a> {
     /// `ids`: Kennungen der Ordner mitlesen
     pub fn new(root: &Path, prog: &'a Progress, arena: &'a Arena, table: &'a ExtTable, ids: bool) -> Self {
-        Shared { prog, arena, table, seen: Seen::default(), store: Store::new(), dirs: ids.then(Mutex::default), errors: AtomicU64::new(0), missed: Mutex::default(), dates: Mutex::default(), twins: Mutex::default(), edges: sys::Edges::new(root) }
+        Shared { prog, arena, table, seen: Seen::default(), store: Store::new(), dirs: ids.then(Mutex::default), shut: Mutex::default(), missed: Mutex::default(), dates: Mutex::default(), twins: Mutex::default(), edges: sys::Edges::new(root) }
     }
 }
 
@@ -69,10 +69,12 @@ pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Result
     prog.go_on()?;
     crate::prof("Ordner gelesen", t0.elapsed());
     #[cfg_attr(not(windows), allow(unused_variables))]
-    let Shared { store, dirs, errors, missed, dates, .. } = all;
+    let Shared { store, dirs, shut, missed, dates, .. } = all;
+    let shut = shut.into_inner().unwrap();
+    let errors = shut.len() as u64 + !top.ok as u64;
     #[cfg(windows)]
     if let (Some(t), Some(d)) = (&mut trail, dirs) {
-        t.add(d.into_inner().unwrap());
+        t.add(d.into_inner().unwrap(), shut);
     }
     let (mut nodes, missed) = (store.done(), missed.into_inner().unwrap());
     dates.into_inner().unwrap().iter().for_each(|d| nodes[d.0 as usize].mtime = d.1);
@@ -89,7 +91,7 @@ pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Result
     t.missing = missed.len() as u64;
     // was fehlt, holt nur ein ganzer Scan
     t.trail = trail.filter(|_| missed.is_empty());
-    t.errors = errors.into_inner() + !top.ok as u64;
+    t.errors = errors;
     t.method = method;
     t.secs = t0.elapsed().as_secs_f64();
     Ok(t)
@@ -193,11 +195,11 @@ fn list(path: &str, parent: u32, all: &Shared, known: Option<&dyn Fn(u64, &str) 
         d.lock().unwrap().extend(dirs.iter().map(|d| (d.1, block.first + d.0)));
     }
     let tops = matches!(sum, Sum::Top).then(|| all.prog.tops.get_or_init(|| dirs.iter().map(|d| (d.2.clone(), AtomicU64::new(0))).collect()));
-    dirs.into_par_iter().enumerate().for_each(|(i, (at, _, name, listed))| {
+    dirs.into_par_iter().enumerate().for_each(|(i, (at, id, name, listed))| {
         let sum = tops.and_then(|t| t.get(i)).map_or(sum, |t| Sum::In(&t.1));
         let b = list(&join(path, &name), block.first + at, all, None, sum);
         if !b.ok {
-            all.errors.fetch_add(1, Relaxed);
+            all.shut.lock().unwrap().push(id);
         }
         if b.when > 0 && b.when != listed {
             all.dates.lock().unwrap().push((block.first + at, b.when));

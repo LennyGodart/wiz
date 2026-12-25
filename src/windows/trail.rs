@@ -33,6 +33,8 @@ pub struct Trail {
     top: u64,
     /// ließen sich zuletzt nicht lesen, obwohl sich darin etwas geändert hat
     again: Vec<u64>,
+    /// ließen sich noch nie lesen, meist fehlen die Rechte
+    shut: HashSet<u64>,
     /// (Kennung bei NTFS, Knoten) aller gelesenen Ordner, nach Kennung sortiert
     dirs: Vec<(u64, u32)>,
     /// Offene Dateien und ihr Ordner: Weiteres Wachsen meldet Windows erst beim Schließen. None =
@@ -122,11 +124,12 @@ impl Trail {
             return None; // hinter einer Verknüpfung auf ein anderes Laufwerk
         }
         let [journal, _, next] = query(&open(&disk).ok()?).ok()?;
-        Some(Trail { disk, journal, next, top: id, again: vec![], dirs: vec![(id, 0)], open: None })
+        Some(Trail { disk, journal, next, top: id, again: vec![], shut: HashSet::new(), dirs: vec![(id, 0)], open: None })
     }
 
-    /// Die übrigen gelesenen Ordner: (Kennung, Knoten)
-    pub fn add(&mut self, mut dirs: Vec<(u64, u32)>) {
+    /// Die übrigen gelesenen Ordner: (Kennung, Knoten), und welche davon sich nicht lesen ließen
+    pub fn add(&mut self, mut dirs: Vec<(u64, u32)>, shut: Vec<u64>) {
+        self.shut = shut.into_iter().collect();
         dirs.append(&mut self.dirs);
         dirs.par_sort_unstable();
         dirs.shrink_to_fit();
@@ -167,7 +170,8 @@ pub struct News {
     fresh: Vec<(u64, u32)>,
     /// Knoten in `Trail::dirs`, die in wiz selbst gelöscht wurden
     holes: Vec<u32>,
-    errors: u64,
+    /// neue Ordner, die sich nicht lesen ließen
+    shut: Vec<u64>,
     /// gilt für ein Ergebnis mit diesem Stand
     from: u64,
     next: u64,
@@ -192,7 +196,7 @@ pub fn look(old: &Tree, prog: &Progress, t0: Instant) -> Result<News, String> {
     // Namen erst zur Seite schreiben, die meisten gibt es schon
     let names = Arena::new();
     let all = Shared::new(&old.root_path, prog, &names, &old.table, true);
-    let read = list
+    let read: Vec<(u64, u32, Block)> = list
         .into_par_iter()
         .map(|(id, d)| {
             // Umbenannt, verschoben oder neu angelegt gilt als neuer Ordner: Die Pfade darin stimmen nicht mehr
@@ -206,16 +210,33 @@ pub fn look(old: &Tree, prog: &Progress, t0: Instant) -> Result<News, String> {
 
     // Zurückgeholt bekommt so ein Ordner eine neue Nummer, zu seiner Kennung darf es dann nur die geben
     let holes = trail.dirs.par_iter().map(|d| d.1).filter(|&d| old.nodes[d as usize].name == 0).collect();
-    let Shared { store, dirs, errors, dates, .. } = all;
-    let (fresh, errors) = (dirs.unwrap().into_inner().unwrap(), errors.into_inner());
+    let Shared { store, dirs, shut, dates, .. } = all;
+    let (fresh, shut) = (dirs.unwrap().into_inner().unwrap(), shut.into_inner().unwrap());
+    // Ein Ordner, der noch da ist und sich nicht mehr lesen lässt, bleibt stehen, wie er war. Ist etwas
+    // daraus woanders aufgetaucht, stünde es doppelt da
+    let moved: Vec<u32> = fresh.iter().filter_map(|f| trail.node(f.0)).collect();
+    let there = |id: u64, d: u32| sys::file_id(&old.path_of(d).to_string_lossy()).is_some_and(|f| f.1 == id);
+    let stale: HashSet<u32> = if moved.is_empty() { HashSet::new() } else { read.par_iter().filter(|r| !r.2.ok && there(r.0, r.1)).map(|r| r.1).collect() };
+    let within = |mut n: u32| loop {
+        if n == old.root || old.nodes[n as usize].name == 0 {
+            return false;
+        }
+        n = old.nodes[n as usize].parent;
+        if stale.contains(&n) {
+            return true;
+        }
+    };
+    if !stale.is_empty() && moved.into_iter().any(within) {
+        return Err("etwas wurde aus einem gesperrten Ordner verschoben".into());
+    }
     let mut items = store.done();
     dates.into_inner().unwrap().iter().for_each(|d| items[d.0 as usize].mtime = d.1);
-    Ok(News { read, items, names, fresh, holes, errors, from: trail.next, next, open, t0 })
+    Ok(News { read, items, names, fresh, holes, shut, from: trail.next, next, open, t0 })
 }
 
 /// Eintragen und Summen neu rechnen. Der Baum wird dabei selbst geändert: Eine Kopie bräuchte bei
 /// Millionen Dateien kurz das Doppelte an Speicher.
-pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, errors, from, next, open, t0 }: News) {
+pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, shut, from, next, open, t0 }: News) {
     let mut trail = t.trail.take().filter(|t| t.next == from).expect("Änderungen zu einem anderen Stand");
     let mut known = std::mem::take(&mut t.known);
     let had = known.len();
@@ -241,6 +262,7 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, error
             place[all].fill(OFF);
             continue;
         }
+        trail.shut.remove(&id);
         let mut gone: Vec<u32> = Vec::new();
         let mut had: HashMap<&str, u32> = HashMap::new();
         for &k in kids(d) {
@@ -291,7 +313,10 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, error
     if lost.iter().any(|&l| l != 0) {
         trail.dirs.retain(|d| lost[d.1 as usize / 64] >> (d.1 % 64) & 1 == 0);
     }
-    trail.again = missed.into_iter().filter(|d| nodes[d.1 as usize].name != 0).map(|d| d.0).collect();
+    // neu und gleich gesperrt: Vielleicht nur kurz, beim nächsten Mal noch einmal versuchen
+    trail.again = shut.clone();
+    trail.shut.extend(shut);
+    trail.again.extend(missed.into_iter().filter(|d| nodes[d.1 as usize].name != 0).map(|d| d.0));
     let mut names = NameWriter::new(arena);
     let mut put = |i: usize, parent: u32| {
         let n = Node { parent, name: names.push_str(aside.get(items[i].name)).at, ..items[i] };
@@ -321,6 +346,9 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, error
         trail.dirs.extend(fresh.into_iter().map(|(id, i)| (id, place[i as usize])).filter(|d| d.1 != OFF));
         trail.dirs.sort(); // das meiste liegt schon richtig, das geht schnell
     }
+    let mut shut = std::mem::take(&mut trail.shut);
+    shut.retain(|&id| trail.node(id).is_some());
+    trail.shut = shut;
     if known.len() > had {
         known.sort();
         known.dedup(); // eine frei gewordene Nummer, die wieder ein Ordner ist
@@ -331,9 +359,9 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, error
 
     t.known = known;
     t.finish();
+    t.errors = trail.shut.len() as u64;
     t.trail = Some(trail);
     t.follows = true;
-    t.errors += errors;
     t.method = format!("Änderungen seit dem letzten Scan: {count} (ohne Adminrechte)");
     t.secs = t0.elapsed().as_secs_f64();
     prof("Baum fertig", t0.elapsed());
@@ -431,6 +459,41 @@ mod tests {
     }
 
     /// In wiz gelöscht, dann aus dem Papierkorb zurückgeholt: Es sind wieder dieselben Ordner.
+    /// Ordner, die gerade niemand lesen darf: Sie zählen genau einmal, und nichts darin steht doppelt da.
+    #[test]
+    fn gesperrte_ordner() {
+        let top = std::env::temp_dir().join(format!("wiz-zu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        for p in ["a/x/1.dat", "b/2.dat", "zu/3.dat"] {
+            fs::create_dir_all(top.join(p).parent().unwrap()).unwrap();
+            fs::write(top.join(p), vec![1; 5000]).unwrap();
+        }
+        let shut = |p: &str| OpenOptions::new().access_mode(1).share_mode(0).custom_flags(0x0200_0000).open(top.join(p)).unwrap();
+        let prog = Progress::default();
+        let files = |t: &Tree| t.dir(t.root).unwrap().files;
+        let lock = shut("zu");
+        let mut t = crate::scan(top.to_str().unwrap(), &prog).unwrap();
+        assert_eq!((t.errors, files(&t)), (1, 2));
+        // unter neuem Namen immer noch gesperrt: ein Ordner, nicht zwei
+        drop(lock);
+        fs::rename(top.join("zu"), top.join("fest zu")).unwrap();
+        let lock = shut("fest zu");
+        rescan(&mut t, &prog);
+        assert_eq!((t.errors, files(&t)), (1, 2));
+        // wieder frei, sonst hat sich nichts geändert
+        drop(lock);
+        rescan(&mut t, &prog);
+        assert_eq!((t.errors, files(&t)), (0, 3));
+        // aus einem gesperrten Ordner heraus verschoben
+        fs::rename(top.join("a/x"), top.join("b/x")).unwrap();
+        let lock = shut("a");
+        assert!(look(&t, &prog, Instant::now()).is_err());
+        drop(lock);
+        rescan(&mut t, &prog);
+        assert_eq!((t.errors, files(&t)), (0, 3));
+        fs::remove_dir_all(&top).unwrap();
+    }
+
     #[test]
     fn geloescht_und_zurueckgeholt() {
         let top = std::env::temp_dir().join(format!("wiz-spur-zurueck-{}", std::process::id()));

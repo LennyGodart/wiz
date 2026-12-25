@@ -83,7 +83,8 @@ impl Wanted {
             }
             name = format!("{} {}", name[..at].trim_end(), rest.trim_start()).trim().to_owned();
         }
-        self.dirs = !name.is_empty();
+        // bei `!a | !b` bleibt nur der Strich übrig
+        self.dirs = name.split('|').any(|n| !n.trim().is_empty());
         self.name = Pattern::new(&name);
     }
 
@@ -360,6 +361,7 @@ mod tests {
         // halb getippt, und ein Ausrufezeichen im Namen
         assert!(Wanted::read("film !", NOW).not.is_empty() && Wanted::read("film !", NOW).name.matches("Film.mkv"));
         assert!(Wanted::read("Mamma Mia!", NOW).not.is_empty() && !Wanted::read("!alt", NOW).dirs);
+        assert!(!Wanted::read("!alt | !neu", NOW).dirs && Wanted::read("!alt | neu", NOW).dirs);
         let w = Wanted::read("mein >5 film", NOW);
         assert!(w.min == 5 * mb && w.name.matches("Mein Film.mkv"));
     }
