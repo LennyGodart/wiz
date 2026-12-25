@@ -264,6 +264,9 @@ pub fn list_dir(path: &str, _: bool, mut f: impl FnMut(Entry)) -> (bool, u32) {
 pub fn can_pack(_: &str) -> bool {
     false
 }
+pub fn odd(_: &str) -> bool {
+    false
+}
 pub fn is_packed(_: &str) -> bool {
     false
 }

@@ -134,7 +134,10 @@ mod tests {
         assert!(!d.join("ganz").exists() && !d.join("datei").exists() && d.join("bleibt/1").exists());
         assert_eq!(job.done.load(Relaxed), if cfg!(windows) { 4 } else { 5 });
         job.stop.store(true, Relaxed);
-        assert!(sweep(&at("bleibt"), false, None, &job).unwrap_err().stopped && d.join("bleibt/1").exists());
+        // angehalten: weder der Ordner noch eine einzelne Datei
+        for p in ["bleibt", "bleibt/1"] {
+            assert!(sweep(&at(p), false, None, &job).unwrap_err().stopped && d.join("bleibt/1").exists());
+        }
         fs::remove_dir_all(d).unwrap();
     }
 

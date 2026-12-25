@@ -141,6 +141,10 @@ pub fn forever(path: &str, job: &Job) -> Result<(), Trouble> {
 
 /// `keep`: von einem Ordner nur den Inhalt.
 pub fn once(path: &str, keep: bool, job: &Job) -> Result<(), Trouble> {
+    let halt = || Trouble { path: path.into(), why: "abgebrochen".into(), stopped: true, ..Default::default() };
+    if job.stop.load(Relaxed) {
+        return Err(halt());
+    }
     if !ready(path)? {
         return Ok(());
     }
@@ -149,19 +153,21 @@ pub fn once(path: &str, keep: bool, job: &Job) -> Result<(), Trouble> {
     let (Some(at), Some(name)) = (p.parent(), p.file_name()) else { return Err(trouble(path, "das lässt sich nicht löschen")) };
     let name = CString::new(name.as_bytes()).map_err(|_| trouble(path, "der Name enthält ungültige Zeichen"))?;
     let run = Run { job, left: AtomicU64::new(0), bad: Mutex::new(None) };
-    let go = || -> Result<(), Errno> {
+    // wahr, wenn nichts übrig ist
+    let go = || -> Result<bool, Errno> {
         let up = rfs::open(at, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
         let s = rfs::statat(&up, &name, AtFlags::SYMLINK_NOFOLLOW)?;
         match FileType::from_raw_mode(s.st_mode) {
-            FileType::Directory => run.dir(up.as_fd(), &name, at, keep),
-            FileType::Symlink if keep => return Err(Errno::LOOP),
-            _ => run.file(up.as_fd(), &name, at),
-        };
-        Ok(())
+            FileType::Directory => Ok(run.dir(up.as_fd(), &name, at, keep)),
+            FileType::Symlink if keep => Err(Errno::LOOP),
+            _ => Ok(run.file(up.as_fd(), &name, at)),
+        }
     };
-    go().map_err(|e| trouble(path, words(e)))?;
+    if go().map_err(|e| trouble(path, words(e)))? {
+        return Ok(());
+    }
     if job.stop.load(Relaxed) {
-        return Err(Trouble { path: path.into(), why: "abgebrochen".into(), stopped: true, ..Default::default() });
+        return Err(halt());
     }
     match run.bad.into_inner().unwrap() {
         None => Ok(()),

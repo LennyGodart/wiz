@@ -620,7 +620,7 @@ fn files(n: u64) -> String {
 
 /// Im Papierkorb heißen die Dateien anders, von dort holt sie nur Windows richtig zurück.
 fn movable(t: &Tree, id: u32) -> bool {
-    removable(t, id) && clean::note(t, id).is_none()
+    removable(t, id) && clean::note(t, id).is_none() && !sys::odd(&t.label(id))
 }
 
 /// „VLC, Runtime Broker (gehört zu Windows)“
@@ -870,8 +870,13 @@ impl App {
             self.reload();
             self.say(text, bad);
         }
+        let searching = self.tidy.busy();
         if let Some(e) = self.tidy.poll(self.data.as_ref().map(|d| &d.tree)) {
             self.say(e, true);
+        }
+        // Von gleichen Dateien muss jetzt eine übrig bleiben, die offene Frage stimmt vielleicht nicht mehr
+        if searching && !self.tidy.busy() && self.ask.take_if(|a| a.tidy).is_some() {
+            self.say("Doppelte Dateien sind gefunden, bitte die Häkchen noch einmal ansehen", false);
         }
     }
 

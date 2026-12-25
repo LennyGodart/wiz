@@ -836,6 +836,20 @@ mod tests {
         assert_eq!(left(&s), 1);
     }
 
+    /// Endet die Suche, während noch gefragt wird, können beide Kopien in der Frage stehen.
+    #[test]
+    fn suche_endet_waehrend_der_frage() {
+        let mut s = pair("frage");
+        let (d, ctx) = (s.app.data.clone().unwrap(), s.ctx.clone());
+        let ids: Vec<u32> = s.app.tidy.sets()[0].files.iter().map(|f| f.id).collect();
+        s.app.tidy.find(&d.tree, &ctx);
+        drop(d);
+        s.app.ask = Some(Ask { ids, forever: true, tidy: true });
+        s.settle();
+        assert!(s.app.ask.is_none() && left(&s) == 2);
+        assert!(s.app.note.as_ref().unwrap().0.contains("noch einmal"));
+    }
+
     #[test]
     fn letzte_kopie_bleibt() {
         let mut s = Stage::set("letzte", |d| {

@@ -153,6 +153,12 @@ pub fn refresh_bin() {
     unsafe { SHUpdateRecycleBinIcon() };
 }
 
+/// Findet Windows unter diesem Pfad etwas anderes? Punkte und Leerzeichen am Ende lässt es weg und trifft
+/// so die Datei daneben, und `*` meint alles. Solche Namen kommen von Linux und vom Mac.
+pub fn odd(path: &str) -> bool {
+    path.split('\\').any(|n| n.ends_with(['.', ' ']) || n.contains(['*', '?', '<', '>', '|', '"', '/'])) && !path.starts_with(r"\\?\")
+}
+
 /// In den Papierkorb legen. Passt es dort nicht hinein, fragt Windows selbst, ob es ganz weg soll.
 pub fn recycle(path: &str) -> Result<(), String> {
     const DELETE: u32 = 3;
@@ -212,6 +218,9 @@ extern "system" {
 /// Neustart-Manager von Windows: wer hat diese Datei offen? Danach `then` in derselben Sitzung.
 fn with_users<T>(path: &str, then: impl FnOnce(u32, Vec<User>) -> T) -> Option<T> {
     let (mut h, mut key) = (0u32, [0u16; 33]);
+    if odd(path) {
+        return None; // das wären die Programme der Datei daneben
+    }
     if unsafe { RmStartSession(&mut h, 0, key.as_mut_ptr()) } != 0 {
         return None;
     }

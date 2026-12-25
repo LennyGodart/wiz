@@ -119,22 +119,27 @@ impl Run<'_> {
         all && (keep || self.check(p, fs::remove_dir(p)))
     }
 
-    fn any(&self, p: &Path, m: &Metadata, keep: bool) {
+    /// Wahr, wenn nichts übrig ist.
+    fn any(&self, p: &Path, m: &Metadata, keep: bool) -> bool {
         let t = m.file_type();
         if t.is_symlink() && keep {
-            self.check(p, Err(io::Error::other(LINK)));
+            self.check(p, Err(io::Error::other(LINK)))
         } else if t.is_symlink_dir() {
-            self.check(p, fs::remove_dir(p));
+            self.check(p, fs::remove_dir(p))
         } else if t.is_dir() {
-            self.dir(p, keep);
+            self.dir(p, keep)
         } else {
-            self.file(p);
+            self.file(p)
         }
     }
 }
 
 /// Ein Durchgang. `true` neben dem Grund heißt: Warten könnte helfen.
 fn round(path: &str, keep: bool, job: &Job) -> Result<(), (Trouble, bool)> {
+    let halt = || (Trouble { path: path.into(), why: "abgebrochen".into(), stopped: true, ..Default::default() }, false);
+    if job.stop.load(Relaxed) {
+        return Err(halt());
+    }
     let p = raw(path);
     let m = match fs::symlink_metadata(&p) {
         Ok(m) => m,
@@ -142,9 +147,11 @@ fn round(path: &str, keep: bool, job: &Job) -> Result<(), (Trouble, bool)> {
         Err(e) => return Err((Trouble { path: path.into(), why: words(&e), left: 1, ..Default::default() }, false)),
     };
     let run = Run { job, left: AtomicU64::new(0), bad: Mutex::new(Vec::new()) };
-    run.any(&p, &m, keep);
+    if run.any(&p, &m, keep) {
+        return Ok(());
+    }
     if job.stop.load(Relaxed) {
-        return Err((Trouble { path: path.into(), why: "abgebrochen".into(), stopped: true, ..Default::default() }, false));
+        return Err(halt());
     }
     let bad = run.bad.into_inner().unwrap();
     // Was ein Programm offen hat, lässt sich beheben: das zuerst nennen
@@ -174,6 +181,10 @@ pub fn forever(path: &str, job: &Job) -> Result<(), Trouble> {
 
 /// In den Papierkorb. Ist eine Datei offen, meldet wiz das selbst, statt Windows fragen zu lassen.
 pub fn to_bin(path: &str) -> Result<(), Trouble> {
+    let trouble = |why: &str| Trouble { path: path.into(), why: why.into(), left: 1, ..Default::default() };
+    if sys::odd(path) {
+        return Err(trouble("der Papierkorb kommt mit diesem Namen nicht zurecht, endgültig löschen geht"));
+    }
     let p = raw(path);
     if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
         for round in 0..6 {
@@ -185,7 +196,8 @@ pub fn to_bin(path: &str) -> Result<(), Trouble> {
             }
         }
     }
-    sys::recycle(path).map_err(|why| Trouble { path: path.into(), stopped: why.is_empty(), why, left: 1, users: vec![] })
+    sys::recycle(path).map_err(|why| Trouble { stopped: why.is_empty(), ..trouble(&why) })?;
+    if fs::symlink_metadata(&p).is_ok() { Err(trouble("Windows hat es liegen lassen")) } else { Ok(()) }
 }
 
 // ---------- Zurückholen ----------
@@ -280,6 +292,29 @@ mod tests {
         assert_eq!(restore(&bin.join("$IAlt.txt"), &at("alt.txt")), Ok(()));
         assert_eq!(fs::read_to_string(d.join("alt.txt")).unwrap(), "alt");
         assert_eq!(restore(&bin.join("$IWeg.txt"), &at("weg.txt")), Err("liegt nicht mehr im Papierkorb".into()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Für Windows sind `bericht.` und `bericht` dasselbe: In den Papierkorb käme die falsche Datei.
+    #[test]
+    fn seltsame_namen() {
+        let d = place("namen");
+        let at = |n: &str| format!(r"{}\{n}", d.display());
+        for n in ["bericht", "bericht.", "bericht ", "ordner"] {
+            fs::write(raw(&at(n)), n).unwrap();
+        }
+        fs::create_dir(raw(&at("ordner."))).unwrap();
+        fs::write(raw(&at(r"ordner.\x")), "x").unwrap();
+        for n in ["bericht.", "bericht ", r"ordner.\x", "*"] {
+            assert!(to_bin(&at(n)).unwrap_err().why.contains("Papierkorb"), "{n}");
+        }
+        assert!(!sys::odd(&at("bericht")) && !sys::odd(r"\\nas\freigabe\.config\a b..c"));
+        // endgültig trifft es die richtige
+        for n in ["bericht.", "bericht ", "ordner."] {
+            assert_eq!(forever(&at(n), &Job::default()), Ok(()));
+        }
+        assert_eq!(fs::read_to_string(at("bericht")).unwrap(), "bericht");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 2);
         fs::remove_dir_all(d).unwrap();
     }
 
