@@ -48,6 +48,9 @@ impl Map {
     pub fn area(&self, id: u32) -> Option<Rect> {
         self.hits.iter().find(|h| h.1 == id).map(|h| h.0)
     }
+    pub fn areas(&self, which: impl Fn(u32) -> bool) -> Vec<Rect> {
+        self.hits.iter().filter(|h| which(h.1)).map(|h| h.0).collect()
+    }
 }
 
 struct Canvas {

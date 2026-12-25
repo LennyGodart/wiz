@@ -184,7 +184,7 @@ enum Act {
     Zoom(u32),
     Open(u32),
     Explorer(u32),
-    Copy(u32),
+    Copy(Vec<u32>),
     Ask(Ask),
     Delete(Ask),
     /// gescheitertes Löschen wiederholen; `true` beendet vorher die genannten Programme
@@ -235,6 +235,7 @@ impl Ask {
 
 struct Target {
     path: String,
+    files: u64,
     /// nur den Inhalt, der Ordner bleibt
     inside: bool,
     /// Doppelte Datei: Größe und Änderung, dazu Pfad und Änderung der anderen, die bleibt
@@ -267,16 +268,20 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Result<(), Trouble> {
     for x in list {
         // Ist die andere inzwischen weg oder verändert, wäre das hier die letzte
         if x.twin.as_ref().is_none_or(|(size, mine, keep, theirs)| still(&x.path, *size, *mine) && still(keep, *size, *theirs)) {
-            go.push((x.path.clone(), x.inside));
+            go.push((x.path.clone(), x.inside, x.files));
         } else {
             left += 1;
         }
     }
     let mut res = if forever {
-        remove::sweep(&go, job)
+        remove::sweep(&go.into_iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(), job)
     } else {
         let mut all = Ok(());
-        for (path, _) in &go {
+        for (path, _, files) in &go {
+            if job.stop.load(Relaxed) {
+                return Err(Trouble { stopped: true, ..Default::default() });
+            }
+            job.done.fetch_add(*files, Relaxed);
             match remove::to_bin(path) {
                 Err(t) if t.stopped => return Err(t),
                 Err(t) => all = Err(Trouble { left: t.left + all.as_ref().err().map_or(0, |a: &Trouble| a.left), ..t }),
@@ -340,6 +345,10 @@ struct App {
     hover: Option<u32>,
     ask: Option<Ask>,
     tidy: tidy::Tidy,
+    /// mit Strg oder Umschalt dazugenommen, `sel` gehört immer dazu
+    more: HashSet<u32>,
+    /// von hier aus reicht Umschalt
+    anchor: Option<u32>,
     origins: std::cell::RefCell<HashMap<u32, Option<(String, u32)>>>,
     bin: Option<Deleting>,
     stuck: Option<Stuck>,
@@ -368,11 +377,26 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
         item(ui, (Sign::Open, th.soft), "Datei öffnen", "", near, Act::Open(id));
     }
     item(ui, (Sign::Folder, th.folder), SHOW, "", near, Act::Explorer(id));
-    item(ui, (Sign::Copy, th.soft), "Pfad kopieren", "", true, Act::Copy(id));
+    item(ui, (Sign::Copy, th.soft), "Pfad kopieren", "", true, Act::Copy(vec![id]));
     rule(ui, th);
     let can = removable(t, id);
     item(ui, (Sign::Trash, th.soft), "In den Papierkorb …", "Entf", can, Ask::one(id, false));
     item(ui, (Sign::Close, th.danger), "Endgültig löschen …", "Umschalt+Entf", can, Ask::one(id, true));
+}
+
+/// Dasselbe für mehrere ausgewählte Einträge.
+fn menu_all(ui: &mut Ui, th: &Theme, t: &Tree, ids: &[u32], acts: &mut Vec<Act>) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if entry(ui, th, (Sign::Copy, th.soft), &format!("{} Pfade kopieren", num(ids.len() as u64)), "", true) {
+        acts.push(Act::Copy(ids.to_vec()));
+    }
+    rule(ui, th);
+    let can = ids.iter().any(|&i| removable(t, i));
+    for (icon, label, key, forever) in [((Sign::Trash, th.soft), "Alle in den Papierkorb …", "Entf", false), ((Sign::Close, th.danger), "Alle endgültig löschen …", "Umschalt+Entf", true)] {
+        if entry(ui, th, icon, label, key, can) {
+            acts.push(Act::Ask(Ask { ids: ids.to_vec(), forever, tidy: false }));
+        }
+    }
 }
 
 /// Wurzel und Verwaltungsdateien von NTFS ($MFT, $LogFile …) lassen sich nicht löschen, auf Servern nichts.
@@ -393,6 +417,22 @@ fn who(users: &[sys::User]) -> String {
         }
     }
     names.join(", ")
+}
+
+fn scroller(name: &str) -> egui::ScrollArea {
+    egui::ScrollArea::vertical().id_salt(name).auto_shrink(false).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+}
+
+/// Liste, in der die Zeile `at` zu sehen ist. Gerollt wird nur, wenn sie es noch nicht ist.
+fn scrolled(ui: &Ui, name: &str, tall: f32, at: Option<usize>) -> egui::ScrollArea {
+    let area = scroller(name);
+    let Some(top) = at.map(|i| i as f32 * tall) else { return area };
+    let (room, now) = (ui.available_height(), egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(name))).map_or(0.0, |s| s.clamped_offset().y));
+    match () {
+        _ if top < now => area.vertical_scroll_offset(if now - top > room { (top - room / 2.0).max(0.0) } else { top }),
+        _ if top + tall > now + room => area.vertical_scroll_offset(if top - now > 2.0 * room { top - room / 2.0 } else { top + tall - room }),
+        _ => area,
+    }
 }
 
 /// Schöne Schrittweite für die Skala: 1, 2 oder 5 mal Zehnerpotenz, in GB (1024) gerechnet.
@@ -462,6 +502,8 @@ impl App {
             hover: None,
             ask: None,
             tidy: Default::default(),
+            more: HashSet::new(),
+            anchor: None,
             origins: Default::default(),
             bin: None,
             stuck: None,
@@ -510,6 +552,7 @@ impl App {
         if keep {
             self.open.retain(|&i| t.dir(i).is_some());
             self.sel = self.sel.filter(|&i| t.exists(i));
+            self.more.retain(|&i| t.exists(i));
             if t.dir(self.root).is_none() {
                 self.root = t.root;
             }
@@ -521,7 +564,7 @@ impl App {
         } else {
             self.tidy.reset();
             self.open.clear();
-            self.sel = None;
+            self.pick(None);
             self.root = t.root;
             self.focus = Focus::All;
         }
@@ -564,11 +607,12 @@ impl App {
         }
         let parent = d.tree.nodes[id as usize].parent;
         d.tree.remove(id);
-        if self.sel.is_some_and(|s| !d.tree.exists(s)) {
-            self.sel = Some(parent);
-        }
         let t = &d.tree;
         self.open.retain(|&i| t.dir(i).is_some());
+        self.more.retain(|&i| t.exists(i));
+        if self.sel.is_some_and(|s| !t.exists(s)) {
+            self.pick(Some(parent));
+        }
         self.changed();
     }
 
@@ -600,9 +644,64 @@ impl App {
         self.hover = None;
     }
 
+    /// Genau diesen einen Eintrag auswählen.
+    fn pick(&mut self, id: Option<u32>) {
+        (self.sel, self.anchor) = (id, id);
+        self.more.clear();
+    }
+
+    /// Strg+Klick: dazunehmen oder wieder weglassen.
+    fn add(&mut self, id: u32) {
+        self.anchor = Some(id);
+        if self.sel == Some(id) {
+            self.sel = self.more.iter().next().copied();
+            self.sel.map(|s| self.more.remove(&s));
+        } else if !self.more.remove(&id) {
+            self.more.extend(self.sel.replace(id));
+        }
+    }
+
+    /// Umschalt+Klick: alles von der letzten Auswahl bis hier, so wie es gerade in der Liste steht.
+    fn span(&mut self, id: u32) {
+        let list: Vec<u32> = match self.tab {
+            Tab::Folders => self.rows.iter().flatten().map(|r| r.0).collect(),
+            Tab::Files => self.hits.iter().flat_map(|h| &h.ids).copied().collect(),
+            _ => vec![],
+        };
+        let place = |i: Option<u32>| i.and_then(|i| list.iter().position(|&x| x == i));
+        let (Some(a), Some(b)) = (place(self.anchor.or(self.sel)), place(Some(id))) else { return self.pick(Some(id)) };
+        self.anchor = Some(list[a]);
+        self.sel = Some(id);
+        self.more = list[a.min(b)..=a.max(b)].iter().copied().filter(|&i| i != id).collect();
+    }
+
+    fn is_on(&self, id: u32) -> bool {
+        self.sel == Some(id) || self.more.contains(&id)
+    }
+
+    /// Alles Ausgewählte, das Größte zuerst. Was in einem ausgewählten Ordner steckt, zählt nicht doppelt.
+    fn picked(&self, t: &Tree) -> Vec<u32> {
+        let covered = |i: u32| {
+            let mut up = i;
+            while up != t.root {
+                up = t.nodes[up as usize].parent;
+                if self.is_on(up) {
+                    return true;
+                }
+            }
+            false
+        };
+        let mut v: Vec<u32> = self.sel.iter().chain(&self.more).copied().filter(|&i| t.exists(i)).collect();
+        if v.len() > 1 {
+            v.retain(|&i| !covered(i));
+            v.sort_by_key(|&i| (std::cmp::Reverse(t.weight(i)), i));
+        }
+        v
+    }
+
+    /// In der Ordnerliste zeigen, dafür alles darüber aufklappen.
     fn reveal(&mut self, id: u32) {
         let Some(d) = self.data.clone() else { return };
-        self.sel = Some(id);
         let mut i = id;
         while i != d.tree.root && i != NONE {
             i = d.tree.nodes[i as usize].parent;
@@ -621,11 +720,20 @@ impl App {
         match a {
             Act::Scan(p) => self.scan(p, false),
             Act::Full(p) => self.scan(p, true),
-            Act::Pick(id) => self.sel = Some(id),
+            Act::Pick(id) => {
+                // in einer Liste gehören Strg und Umschalt zum Klick
+                let m = ctx.input(|i| i.modifiers);
+                match (m.shift, m.command) {
+                    (true, _) => self.span(id),
+                    (_, true) => self.add(id),
+                    _ => self.pick(Some(id)),
+                }
+            }
             Act::Reveal(id) => {
                 if self.tab != Tab::Files {
                     self.tab = Tab::Folders;
                 }
+                if ctx.input(|i| i.modifiers.command) { self.add(id) } else { self.pick(Some(id)) }
                 self.reveal(id);
             }
             Act::Toggle(id) => {
@@ -637,9 +745,9 @@ impl App {
             Act::Zoom(id) => self.go(id),
             Act::Open(id) => sys::open(&path(self, id)),
             Act::Explorer(id) => sys::show(&path(self, id)),
-            Act::Copy(id) => {
-                ctx.copy_text(path(self, id));
-                self.say("Pfad kopiert", false);
+            Act::Copy(ids) => {
+                ctx.copy_text(ids.iter().map(|&i| path(self, i)).collect::<Vec<_>>().join("\n"));
+                self.say(if ids.len() == 1 { "Pfad kopiert".into() } else { format!("{} Pfade kopiert", num(ids.len() as u64)) }, false);
             }
             Act::Ask(mut a) => {
                 // was schon im Papierkorb liegt, kann nur noch ganz weg
@@ -653,12 +761,13 @@ impl App {
                 let Some(&first) = ids.first() else { return };
                 let target = |&i: &u32| Target {
                     path: t.label(i),
+                    files: t.dir(i).map_or(1, |x| x.files as u64),
                     inside: tidy && self.tidy.inside(i),
                     twin: self.tidy.other(i, &ids).filter(|_| tidy).map(|(size, mine, keep, theirs)| (size, mine, t.label(keep), theirs)),
                 };
                 let mut list: Vec<Target> = ids.iter().map(target).collect();
                 // zu einem Stück aus dem Papierkorb gehört die Notiz daneben
-                list.extend(ids.iter().filter_map(|&i| clean::note(t, i)).map(|path| Target { path, inside: false, twin: None }));
+                list.extend(ids.iter().filter_map(|&i| clean::note(t, i)).map(|path| Target { path, files: 0, inside: false, twin: None }));
                 let w = Wish {
                     version: self.version,
                     list,
@@ -862,13 +971,15 @@ impl App {
             resp.on_hover_text(tip);
 
             gap(ui, &th);
-            let sel = d.and_then(|d| self.sel.filter(|&s| d.tree.exists(s)).map(|s| (&d.tree, s)));
-            let id = sel.map_or(0, |x| x.1);
-            let near = sel.is_some_and(|(t, _)| !t.is_remote());
+            let sel = d.map_or(vec![], |d| self.picked(&d.tree));
+            let id = sel.first().copied().unwrap_or(0);
+            let near = !sel.is_empty() && d.is_some_and(|d| !d.tree.is_remote());
+            let can = d.is_some_and(|d| sel.iter().any(|&s| removable(&d.tree, s)));
+            let any = !sel.is_empty();
             for (icon, ink, hint, on, a) in [
                 (Sign::Folder, th.folder, SHOW_SELECTED, near, Act::Explorer(id)),
-                (Sign::Copy, th.text, "Pfad der Auswahl kopieren", sel.is_some(), Act::Copy(id)),
-                (Sign::Trash, th.text, "Auswahl in den Papierkorb (Entf)\nMit Umschalt+Entf endgültig löschen", sel.is_some_and(|(t, s)| removable(t, s)), Ask::one(id, false)),
+                (Sign::Copy, th.text, "Pfad der Auswahl kopieren", any, Act::Copy(sel.clone())),
+                (Sign::Trash, th.text, "Auswahl in den Papierkorb (Entf)\nMit Umschalt+Entf endgültig löschen", can, Act::Ask(Ask { ids: sel, forever: false, tidy: false })),
             ] {
                 if (Button { icon, ink: Some(ink), hint, off: !on, ..Default::default() }).show(ui, &th).clicked() {
                     acts.push(a);
@@ -1123,10 +1234,6 @@ impl App {
         [th.text, th.soft, th.mute]
     }
 
-    fn scroller(name: &str) -> egui::ScrollArea {
-        egui::ScrollArea::vertical().id_salt(name).auto_shrink(false).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-    }
-
     fn folders(&mut self, ui: &mut Ui, d: &Data, acts: &mut Vec<Act>) {
         let th = self.th;
         let t = &d.tree;
@@ -1145,17 +1252,12 @@ impl App {
         }
         let fixed: f32 = cols.iter().map(|c| c.1).sum::<f32>();
         let rows = self.rows.as_ref().unwrap();
-        let mut area = Self::scroller("ordner");
-        if std::mem::take(&mut self.scroll) {
-            if let Some(i) = self.sel.and_then(|s| rows.iter().position(|r| r.0 == s)) {
-                area = area.vertical_scroll_offset((i as f32 * ROW - ui.available_height() / 2.0).max(0.0));
-            }
-        }
-        area.show_rows(ui, ROW, rows.len(), |ui, range| {
+        let at = if std::mem::take(&mut self.scroll) { self.sel.and_then(|s| rows.iter().position(|r| r.0 == s)) } else { None };
+        scrolled(ui, "ordner", ROW, at).show_rows(ui, ROW, rows.len(), |ui, range| {
             for &(id, lvl, more) in &rows[range] {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, self.sel == Some(id), t.name(id)));
-                let on = self.sel == Some(id);
+                let on = self.is_on(id);
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, on, t.name(id)));
                 let [text, soft, mute] = self.row_back(ui, r, &resp, on);
                 let y = r.center().y;
                 let dir = t.is_dir(id);
@@ -1232,7 +1334,7 @@ impl App {
                 if resp.double_clicked() && !on_knob {
                     acts.push(if t.elsewhere(id) { Act::Scan(t.label(id)) } else if dir { Act::Toggle(id) } else { Act::Open(id) });
                 }
-                resp.context_menu(|ui| menu(ui, &th, t, id, acts));
+                self.row_menu(&resp, t, id, acts);
             }
         });
     }
@@ -1255,11 +1357,13 @@ impl App {
             return;
         }
         const TALL: f32 = 38.0;
-        Self::scroller("dateien").show_rows(ui, TALL, h.ids.len(), |ui, range| {
+        let at = if std::mem::take(&mut self.scroll) { self.sel.and_then(|s| h.ids.iter().position(|&i| i == s)) } else { None };
+        scrolled(ui, "dateien", TALL, at).show_rows(ui, TALL, h.ids.len(), |ui, range| {
             for &id in &h.ids[range] {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), TALL), Sense::click());
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, self.sel == Some(id), t.name(id)));
-                let [text, _, mute] = self.row_back(ui, r, &resp, self.sel == Some(id));
+                let on = self.is_on(id);
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, on, t.name(id)));
+                let [text, _, mute] = self.row_back(ui, r, &resp, on);
                 let (y1, y2) = (r.min.y + 12.0, r.min.y + 27.0);
                 if t.is_dir(id) {
                     Sign::Folder.paint(ui.painter(), pos2(r.min.x + 15.0, y1), 15.0, th.folder);
@@ -1277,9 +1381,18 @@ impl App {
                 if resp.double_clicked() {
                     acts.push(Act::Explorer(id));
                 }
-                resp.context_menu(|ui| menu(ui, &th, t, id, acts));
+                self.row_menu(&resp, t, id, acts);
             }
         });
+    }
+
+    /// Rechte Maustaste in einer Liste: auf einer Auswahl aus mehreren gilt das Menü für alle.
+    fn row_menu(&self, resp: &Response, t: &Tree, id: u32, acts: &mut Vec<Act>) {
+        let all = if !self.more.is_empty() && self.is_on(id) { self.picked(t) } else { vec![] };
+        if resp.secondary_clicked() && !self.is_on(id) {
+            acts.push(Act::Pick(id));
+        }
+        resp.context_menu(|ui| if all.len() > 1 { menu_all(ui, &self.th, t, &all, acts) } else { menu(ui, &self.th, t, id, acts) });
     }
 
     fn types(&mut self, ui: &mut Ui, d: &Data, acts: &mut Vec<Act>) {
@@ -1299,7 +1412,7 @@ impl App {
             }
             v
         });
-        Self::scroller("endungen").show_rows(ui, ROW, order.len(), |ui, range| {
+        scroller("endungen").show_rows(ui, ROW, order.len(), |ui, range| {
             for &i in &order[range] {
                 let e = &t.exts[i as usize];
                 let v = if t.metric == Metric::Alloc { e.alloc } else { e.size };
@@ -1450,7 +1563,7 @@ impl App {
             }
         }
 
-        if let Some(r) = self.sel.filter(|&s| s != self.root).and_then(|s| m.area(s)) {
+        for r in m.areas(|i| i != self.root && self.is_on(i)) {
             let r = pts(r);
             p.rect_stroke(r.expand(1.0), 0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Outside);
             p.rect_stroke(r, 0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
@@ -1485,7 +1598,7 @@ impl App {
         } else if resp.clicked() {
             acts.push(Act::Reveal(h));
         }
-        resp.context_menu(|ui| menu(ui, &th, t, h, acts));
+        self.row_menu(&resp, t, h, acts);
     }
 
     // ---------- Fußzeile ----------
@@ -1506,11 +1619,12 @@ impl App {
             let (w, done) = (&b.wish, b.job.done.load(Relaxed));
             let is = if w.ids.len() > 1 { "werden" } else { "wird" };
             let s = match (w.forever, w.dir) {
+                (false, _) if w.several() => format!("{} {is} in den Papierkorb gelegt: {} von {} Dateien", w.name, num(done), num(w.files)),
                 (false, _) => format!("{} {is} in den Papierkorb gelegt", w.name),
                 (true, false) => format!("{} {is} gelöscht", w.name),
                 (true, true) => format!("{} {is} gelöscht: {} von {} Dateien", w.name, num(done), num(w.files)),
             };
-            if w.forever && w.dir {
+            if w.forever && w.dir || w.several() {
                 let place = Rect::from_min_max(pos2(end - 90.0, r.min.y), r.max);
                 let mut c = ui.new_child(egui::UiBuilder::new().id_salt("anhalten").max_rect(place));
                 if (Button { text: "Anhalten", min: 90.0, ..Default::default() }).show(&mut c, &th).clicked() {
@@ -1540,6 +1654,13 @@ impl App {
             let (x, y, w) = cell(ui, r.min.x, end);
             left(ui, x, y, text, font(13.0), if *bad { th.danger } else { th.text }, w);
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
+        let ids = t.filter(|_| self.hover.is_none() && !self.more.is_empty()).map_or(vec![], |t| self.picked(t));
+        if let Some(t) = t.filter(|_| ids.len() > 1) {
+            let files: u64 = ids.iter().map(|&i| t.dir(i).map_or(1, |x| x.files as u64)).sum();
+            let (x, y, w) = cell(ui, r.min.x, end);
+            left(ui, x, y, &format!("{} Einträge ausgewählt, zusammen {} in {} Dateien", num(ids.len() as u64), bytes(ids.iter().map(|&i| t.weight(i)).sum()), num(files)), font(13.0), th.text, w);
             return;
         }
         let Some((t, id)) = t.and_then(|t| Some((t, self.hover.or(self.sel).filter(|&i| t.exists(i))?))) else {
@@ -1746,7 +1867,7 @@ impl App {
         let job = Arc::new(Job::default());
         let ((tx, rx), c, j, forever) = (channel(), ctx.clone(), job.clone(), w.forever);
         if w.several() {
-            let list: Vec<Target> = w.list.iter().map(|x| Target { path: x.path.clone(), inside: x.inside, twin: x.twin.clone() }).collect();
+            let list: Vec<Target> = w.list.iter().map(|x| Target { path: x.path.clone(), files: x.files, inside: x.inside, twin: x.twin.clone() }).collect();
             std::thread::spawn(move || {
                 let _ = tx.send(clear(&list, forever, &j));
                 sys::refresh_bin();
@@ -1846,30 +1967,41 @@ impl App {
         let Some(s) = self.sel.filter(|&s| t.exists(s)) else { return };
         // Umschalt+Entf kommt unter Windows als „Ausschneiden“ an, Strg+X aber auch
         let (cut, shift) = ctx.input(|i| (i.events.contains(&egui::Event::Cut), i.modifiers.shift && !i.modifiers.command));
-        if (hit(K::Delete) || cut && shift) && removable(t, s) && self.bin.is_none() {
-            acts.push(Ask::one(s, shift));
+        if (hit(K::Delete) || cut && shift) && self.bin.is_none() {
+            let ids = self.picked(t);
+            if ids.iter().any(|&i| removable(t, i)) {
+                acts.push(Act::Ask(Ask { ids, forever: shift, tidy: false }));
+            }
+        }
+        // hinauf und hinunter in der Liste, die gerade zu sehen ist
+        let step = [(K::ArrowDown, 1), (K::ArrowUp, -1), (K::PageDown, 15), (K::PageUp, -15), (K::End, isize::MAX), (K::Home, isize::MIN)].into_iter().find(|x| hit(x.0));
+        if let Some((_, by)) = step {
+            let list: Vec<u32> = match (&self.rows, &self.hits, self.tab) {
+                (Some(rows), _, Tab::Folders) => rows.iter().map(|r| r.0).collect(),
+                (_, Some(h), Tab::Files) => h.ids.clone(),
+                _ => return,
+            };
+            if let Some(i) = list.iter().position(|&i| i == s) {
+                let to = list[i.saturating_add_signed(by).min(list.len() - 1)];
+                if ctx.input(|i| i.modifiers.shift) { self.span(to) } else { self.pick(Some(to)) }
+                self.scroll = true;
+            }
+            return;
+        }
+        if self.tab == Tab::Files && ctx.input(|i| i.modifiers.command && i.key_pressed(K::A)) {
+            if let Some((first, last)) = self.hits.as_ref().and_then(|h| h.ids.first().copied().zip(h.ids.last().copied())) {
+                self.pick(Some(first));
+                self.span(last);
+            }
         }
         if self.tab != Tab::Folders {
             return;
-        }
-        if let Some(rows) = &self.rows {
-            let at = rows.iter().position(|r| r.0 == s);
-            let to = match at {
-                Some(i) if hit(K::ArrowDown) => Some((i + 1).min(rows.len() - 1)),
-                Some(i) if hit(K::ArrowUp) => Some(i.saturating_sub(1)),
-                _ => None,
-            };
-            if let Some(i) = to {
-                self.sel = Some(rows[i].0);
-                self.scroll = true;
-                return;
-            }
         }
         let opened = self.open.contains(&s);
         if (hit(K::ArrowRight) && !opened && t.is_dir(s)) || (hit(K::ArrowLeft) && opened) {
             acts.push(Act::Toggle(s));
         } else if hit(K::ArrowLeft) && s != t.root {
-            self.sel = Some(t.nodes[s as usize].parent);
+            self.pick(Some(t.nodes[s as usize].parent));
             self.scroll = true;
         }
     }
@@ -2108,6 +2240,54 @@ mod tests {
         assert_eq!(t.dir(t.root).unwrap().files, 4);
         assert!(s.id("neu.zip") > 0);
         assert!(s.app.before.is_some());
+    }
+
+    #[test]
+    fn mehrere_auswaehlen() {
+        let mut s = Stage::set("mehrere", |d| std::fs::write(d.join("drei.txt"), vec![1u8; 100_000]).unwrap());
+        let rows = |s: &Stage| s.app.rows.iter().flatten().map(|r| r.0).collect::<Vec<_>>();
+        s.step(vec![]);
+        let ctx = s.ctx.clone();
+        let root = s.app.data.as_ref().unwrap().tree.root;
+        let click = |s: &mut Stage, id: u32, m: Modifiers| {
+            s.step(vec![Event::ModifiersChanged(m)]);
+            s.app.act(&ctx, Act::Pick(id));
+            s.step(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        };
+        let (none, ctrl, shift) = (Modifiers::NONE, Modifiers::CTRL | Modifiers::COMMAND, Modifiers::SHIFT);
+        let all = rows(&s);
+        assert!(all.len() > 3, "{all:?}");
+        let (a, b, c) = (all[1], all[2], all[3]);
+        let on = |s: &Stage| all.iter().copied().filter(|&i| s.app.is_on(i)).collect::<Vec<_>>();
+        click(&mut s, a, none);
+        click(&mut s, c, ctrl);
+        assert_eq!(on(&s), [a, c]);
+        click(&mut s, c, ctrl);
+        assert_eq!(on(&s), [a]);
+        click(&mut s, a, none);
+        click(&mut s, c, shift);
+        assert_eq!(on(&s), [a, b, c]);
+        // von derselben Stelle aus neu gezogen
+        click(&mut s, b, shift);
+        assert_eq!(on(&s), [a, b]);
+        // die Wurzel deckt alles darunter ab
+        click(&mut s, root, ctrl);
+        assert_eq!(s.app.picked(&s.app.data.as_ref().unwrap().tree), [root]);
+        click(&mut s, b, none);
+        assert_eq!(on(&s), [b]);
+        s.key(K::ArrowUp);
+        assert_eq!(on(&s), [a]);
+        // Entf fragt für alle zusammen, die Karte wählt nur eins
+        click(&mut s, b, ctrl);
+        s.key(K::Delete);
+        assert_eq!(s.app.ask.as_ref().map(|x| (x.ids.len(), x.forever, x.tidy)), Some((2, false, false)));
+        s.step(vec![]);
+        assert!(s.ctx.memory(|m| m.top_modal_layer().is_some()));
+        let ids = s.app.ask.take().unwrap().ids;
+        s.app.act(&ctx, Act::Delete(Ask { ids, forever: true, tidy: false }));
+        finish_delete(&mut s);
+        let t = &s.app.data.as_ref().unwrap().tree;
+        assert_eq!((t.exists(a), t.exists(b), t.exists(c), s.app.more.len()), (false, false, true, 0));
     }
 
     #[test]

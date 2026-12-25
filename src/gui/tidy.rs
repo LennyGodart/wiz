@@ -310,7 +310,7 @@ impl App {
         list.spacing_mut().item_spacing.y = 0.0;
         let lines = self.tidy.lines();
         let mut todo = Vec::new();
-        Self::scroller("aufraeumen").show_rows(&mut list, TALL, lines.len(), |ui, range| {
+        scroller("aufraeumen").show_rows(&mut list, TALL, lines.len(), |ui, range| {
             for &l in &lines[range] {
                 self.line(ui, d, l, acts, &mut todo);
             }
