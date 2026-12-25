@@ -72,6 +72,12 @@ pub fn stage(msi: &Path, version: &str, pid: u32) -> Result<(), String> {
     copy(&PathBuf::from(format!("{}.sig", msi.display())), &format!("{MSI}.sig"))?;
     copy(&std::env::current_exe().map_err(|e| e.to_string())?, "helfer.exe")?;
     Command::new(dir.join("helfer.exe")).args(["--update-run", version, &pid.to_string()]).current_dir(&dir).creation_flags(0x0800_0000 | 0x0000_0008).spawn().map_err(|e| format!("Helfer: {e}"))?;
+    // Die Kopie reicht. Weg darf nur, was wizgui geladen hat, nicht eine Datei von anderswo
+    if let Some(from) = msi.parent().filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("wiz-update-"))) {
+        let _ = std::fs::remove_file(msi);
+        let _ = std::fs::remove_file(format!("{}.sig", msi.display()));
+        let _ = std::fs::remove_dir(from);
+    }
     Ok(())
 }
 

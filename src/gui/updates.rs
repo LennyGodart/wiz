@@ -24,6 +24,25 @@ pub struct Updater {
     admin: bool,
 }
 
+/// Jedes offene wiz lädt in seinen eigenen Ordner, sonst kämen sich zwei Fenster in die Quere.
+const FOLDER: &str = "wiz-update";
+fn folder() -> PathBuf {
+    std::env::temp_dir().join(format!("{FOLDER}-{}", std::process::id()))
+}
+
+/// Was abgebrochene Updates im Ordner für Temporäres zurückgelassen haben. Einen Tag alt muss es
+/// sein: Jüngeres lädt vielleicht gerade ein anderes wiz.
+fn sweep(temp: &std::path::Path, age: std::time::Duration) {
+    for e in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let ours = name.to_str().and_then(|n| n.strip_prefix(FOLDER)).is_some_and(|r| r.is_empty() || r.strip_prefix('-').is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit())));
+        // Verknüpfungen zählen hier nicht als Ordner
+        if ours && e.file_type().is_ok_and(|t| t.is_dir()) && e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t >= age)) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// Lässt sich hier selbst installieren? Sonst gibt es den Weg über die Downloadseite.
 fn can_install() -> bool {
     #[cfg(windows)]
@@ -45,6 +64,7 @@ impl Updater {
     /// Beim Start: Ergebnis des letzten Updates zeigen, sonst bei GitHub fragen.
     pub fn start(ctx: &egui::Context, admin: bool) -> Self {
         let settings = Settings::load();
+        std::thread::spawn(|| sweep(&std::env::temp_dir(), std::time::Duration::from_secs(86_400)));
         #[cfg(windows)]
         if let Some((text, bad)) = update::finish_note() {
             return Updater { settings, state: Some(State::Done(text, bad)), admin };
@@ -106,7 +126,10 @@ impl Updater {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 State::Loading { rel, file, rx: channel().1 }
             }
-            Err(why) => State::Failed(rel, why),
+            Err(why) => {
+                let _ = std::fs::remove_dir_all(folder());
+                State::Failed(rel, why)
+            }
         });
     }
     #[cfg(not(windows))]
@@ -116,7 +139,8 @@ impl Updater {
 
     /// Installer und Unterschrift laden und prüfen, im Hintergrund.
     fn load(&mut self, ctx: &egui::Context, rel: Release) {
-        let dir = std::env::temp_dir().join("wiz-update");
+        let dir = folder();
+        let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join(format!("wiz-{}.msi", rel.version));
         let ((tx, rx), c, r, f) = (channel(), ctx.clone(), rel.clone(), file.clone());
         std::thread::spawn(move || {
@@ -128,15 +152,16 @@ impl Updater {
                 update::download(msi, &f)?;
                 let data = std::fs::read(&f).map_err(|e| e.to_string())?;
                 if !update::verify(&r.version, &data, &std::fs::read_to_string(&sig_file).unwrap_or_default()) {
-                    let _ = std::fs::remove_file(&f);
                     return Err("Die Unterschrift des Updates stimmt nicht. Es wurde nichts installiert".into());
                 }
                 Ok(())
             })();
+            if res.is_err() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
             let _ = tx.send(res);
             c.request_repaint();
         });
-        let _ = std::fs::remove_file(&file);
         self.state = Some(State::Loading { rel, file, rx });
     }
 
@@ -305,7 +330,25 @@ mod tests {
             Some(State::Failed(_, why)) => assert!(why.contains("Unterschrift"), "{why}"),
             _ => panic!("muss abgelehnt werden"),
         }
+        assert!(!folder().exists(), "der falsche Installer liegt noch da");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raeumt_nur_eigenes_weg() {
+        let d = std::env::temp_dir().join(format!("wiz-upd-reste-{}", std::process::id()));
+        for p in ["wiz-update", "wiz-update-123", "wiz-update-", "wiz-update-12a", "wiz-updates", "anderes"] {
+            std::fs::create_dir_all(d.join(p)).unwrap();
+            std::fs::write(d.join(p).join("a.msi"), "1").unwrap();
+        }
+        std::fs::write(d.join("wiz-update-9"), "eine Datei").unwrap();
+        sweep(&d, std::time::Duration::from_secs(3600));
+        assert!(d.join("wiz-update-123").exists(), "das lädt vielleicht gerade");
+        sweep(&d, std::time::Duration::ZERO);
+        let mut left: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["anderes", "wiz-update-", "wiz-update-12a", "wiz-update-9", "wiz-updates"]);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// Ohne Netz oder mit kaputter Antwort: still, kein Fenster.
