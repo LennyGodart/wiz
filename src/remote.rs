@@ -245,6 +245,9 @@ fn build(text: &str, root: &str) -> Option<Tree> {
         let (nums, name) = line.split_once(" /")?;
         let f: Vec<&str> = nums.split(' ').collect();
         let n = |i: usize| f.get(i)?.parse::<i64>().ok();
+        // Unsinn vom Server soll keine Summe überlaufen lassen: höchstens 8 Petabyte je Eintrag
+        let bytes = |i: usize| Some(n(i)?.clamp(0, 1 << 53));
+        let blocks = |i: usize| Some(n(i)?.clamp(0, 1 << 44) * 512);
         let time = |i: usize| Some(n(i)?.clamp(0, u32::MAX as i64) as u32);
         let at = |i: usize| local.get(n(i)? as usize).copied();
         let id = nodes.len() as u32;
@@ -267,7 +270,7 @@ fn build(text: &str, root: &str) -> Option<Tree> {
                                 counts[parent as usize].1 += 1;
                             }
                             let st = w.push_str(if name.is_empty() { "/" } else { name });
-                            nodes.push(Node { alloc: (n(4)? * 512) as u64, parent, name: st.at, mtime: time(8)?, tag: DIR, ..Default::default() });
+                            nodes.push(Node { alloc: blocks(4)? as u64, parent, name: st.at, mtime: time(8)?, tag: DIR, ..Default::default() });
                             counts.push((0, 0));
                             left.push([0; 3]);
                             id
@@ -275,7 +278,7 @@ fn build(text: &str, root: &str) -> Option<Tree> {
                     }
                 };
                 if mine != GONE {
-                    let inside = [n(5)? * 512, n(6)?, n(7)?];
+                    let inside = [blocks(5)?, bytes(6)?, n(7)?.clamp(0, i32::MAX as i64)];
                     // die oberen Ebenen hören bei manchen Ordnern auf: leer heißt dort noch nichts
                     let full = start || inside[2] > 0;
                     dirs.insert(key, (mine, full));
@@ -297,7 +300,7 @@ fn build(text: &str, root: &str) -> Option<Tree> {
                     (node.tag, node.mtime) = (DIR | LINK, time(2)?);
                 } else {
                     let i = if kind == "f" { 2 } else { 3 };
-                    let (alloc, size) = (n(i)? * 512, n(i + 1)?);
+                    let (alloc, size) = (blocks(i)?, bytes(i + 1)?);
                     if kind == "f" {
                         left[up].iter_mut().zip([alloc, size, 1]).for_each(|(l, x)| *l -= x);
                     } else {
@@ -319,7 +322,7 @@ fn build(text: &str, root: &str) -> Option<Tree> {
     for i in (1..nodes.len()).rev() {
         let (files, folders) = counts[i];
         let up = &mut counts[nodes[i].parent as usize];
-        (up.0, up.1) = (up.0 + files, up.1 + folders);
+        (up.0, up.1) = (up.0.saturating_add(files), up.1.saturating_add(folders));
     }
     for (i, l) in left.iter().enumerate().filter(|(_, l)| l[0] > 0 || l[1] > 0) {
         let st = w.push_str(&format!("({} kleinere Dateien)", l[2]));
