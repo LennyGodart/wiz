@@ -214,7 +214,7 @@ pub fn report(t: &Tree, from: u32, depth: usize, k: usize, nfiles: usize) -> Str
     if nfiles > 0 {
         let _ = writeln!(out, "\nGrößte Dateien:");
         // `biggest` gilt für den ganzen Scan, in einem Unterordner liegen davon vielleicht nur ein paar
-        let all = search::Wanted { name: search::Pattern::new(""), dirs: false, min: 0, since: 0, until: u32::MAX };
+        let all = search::Wanted::default();
         for i in search::find(t, from, &all, nfiles).ids {
             let _ = writeln!(out, "{:>10}  {}", human(t.weight(i)), t.label(i));
         }

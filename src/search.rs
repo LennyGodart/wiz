@@ -7,10 +7,71 @@ use std::collections::HashSet;
 pub struct Wanted {
     pub name: Pattern,
     pub dirs: bool,
-    /// mindestens so viel belegter Platz
+    /// belegter Platz
     pub min: u64,
+    pub max: u64,
     pub since: u32,
     pub until: u32,
+}
+
+/// Alle Dateien.
+impl Default for Wanted {
+    fn default() -> Self {
+        Wanted { name: Pattern::new(""), dirs: false, min: 0, max: u64::MAX, since: 0, until: u32::MAX }
+    }
+}
+
+impl Wanted {
+    /// Was im Suchfeld steht: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (älter), `<7 Tage` (neuer). Ohne
+    /// Einheit sind es MB. Der Rest ist der Name; ohne ihn geht es nur um Dateien, sonst auch um Ordner.
+    pub fn read(text: &str, now: u32) -> Self {
+        let mut w = Wanted::default();
+        let cut = |s: &str, inside: fn(char) -> bool| s.find(|c| !inside(c)).unwrap_or(s.len());
+        let first = text.find(['<', '>']).unwrap_or(text.len());
+        let mut name = text[..first].trim().to_string();
+        let mut rest = &text[first..];
+        while let Some(sign) = rest.chars().next() {
+            let end = rest[1..].find(['<', '>']).map_or(rest.len(), |i| i + 1);
+            let part = rest[1..end].trim_start();
+            rest = &rest[end..];
+            let (number, tail) = part.split_at(cut(part, |c| c.is_ascii_digit() || c == '.' || c == ','));
+            let word = tail.trim_start();
+            let (unit, after) = word.split_at(cut(word, |c| !c.is_whitespace()));
+            let unit = unit.to_lowercase();
+            const DAY: f64 = 86_400.0;
+            const UNITS: [(&str, f64, bool); 9] = [
+                ("bytes", 1.0, false), ("kb", 1024.0, false), ("mb", 1048576.0, false), ("gb", 1073741824.0, false), ("tb", 1099511627776.0, false),
+                ("tagen", DAY, true), ("wochen", 7.0 * DAY, true), ("monaten", 30.44 * DAY, true), ("jahren", 365.25 * DAY, true),
+            ];
+            // auch halb getippt: „g“, „jahr“
+            let known = UNITS.iter().find(|u| !unit.is_empty() && u.0.starts_with(&unit));
+            let after = if known.is_some() { after } else { tail };
+            if !after.trim().is_empty() {
+                name = format!("{name} {}", after.trim()).trim().into();
+            }
+            let Ok(n) = number.replace(',', ".").parse::<f64>() else { continue };
+            let (_, one, age) = *known.unwrap_or(&UNITS[2]);
+            match (sign, age) {
+                ('>', false) => w.min = (n * one) as u64,
+                (_, false) => w.max = (n * one) as u64,
+                ('>', true) => w.until = now.saturating_sub((n * one) as u32),
+                _ => w.since = now.saturating_sub((n * one) as u32),
+            }
+        }
+        w.dirs = !name.is_empty();
+        w.name = Pattern::new(&name);
+        w
+    }
+
+    /// Passen Größe, Alter und Name? Das Billige zuerst.
+    pub fn fits(&self, t: &Tree, i: u32, n: &Node) -> bool {
+        let (room, when) = (t.weight(i), t.mtime(i));
+        let dated = self.since > 0 || self.until < u32::MAX;
+        room >= self.min
+            && room <= self.max
+            && !(dated && (when == 0 || when < self.since || when > self.until))
+            && self.name.matches(t.arena.get(n.name))
+    }
 }
 
 #[derive(Default)]
@@ -24,16 +85,12 @@ pub struct Found {
 
 /// Alles unterhalb von `from`. Bei Ordnern zählt nur der oberste Treffer, sonst wäre sein Platz doppelt drin.
 pub fn find(t: &Tree, from: u32, want: &Wanted, most: usize) -> Found {
-    let dated = want.since > 0 || want.until < u32::MAX;
     let fits = |i: u32, n: &Node| {
-        let when = t.mtime(i);
         n.name != 0
             && n.is_dir() == want.dirs
             && i != from
-            && t.weight(i) >= want.min
-            && !(dated && (when == 0 || when < want.since || when > want.until))
             && !(t.is_remote() && !n.is_dir() && n.mtime == 0) // „(12 kleinere Dateien)“
-            && want.name.matches(t.arena.get(n.name))
+            && want.fits(t, i, n)
             && t.dir(n.parent).is_some()
             && t.is_under(i, from)
     };
@@ -154,7 +211,7 @@ mod tests {
         std::fs::remove_dir_all(&top).unwrap();
         t.metric = crate::Metric::Size;
         t.finish();
-        let want = |name: &str, dirs| Wanted { name: Pattern::new(name), dirs, min: 0, since: 0, until: u32::MAX };
+        let want = |name: &str, dirs| Wanted { name: Pattern::new(name), dirs, ..Default::default() };
         let look = |from, w: &Wanted, most| {
             let f = find(&t, from, w, most);
             (f.ids.iter().map(|&i| t.name(i)).collect::<Vec<_>>(), f.count, f.sum)
@@ -168,6 +225,40 @@ mod tests {
         assert_eq!(look(t.root, &Wanted { until: 1000, ..want("", false) }, 9).1, 0);
         assert_eq!(look(t.root, &Wanted { since: 1000, ..want("", false) }, 9).1, 4);
         assert_eq!(types(&t, a), [("mkv", 90_000, 1), ("tmp", 70_000, 2)]);
+    }
+
+    #[test]
+    fn suchfeld() {
+        const NOW: u32 = 2_000_000_000;
+        let (mb, day) = (1u64 << 20, 86_400);
+        let read = |s: &str| {
+            let w = Wanted::read(s, NOW);
+            (w.dirs, w.min, w.max, w.since, w.until)
+        };
+        let all = (false, 0, u64::MAX, 0, u32::MAX);
+        assert_eq!(read(""), all);
+        for s in ["*.mp4", "film", "a b"] {
+            assert_eq!(read(s), (true, all.1, all.2, all.3, all.4));
+        }
+        for s in [">1gb", "> 1 GB", ">1g", ">1024", ">1024 mb", "  >1,0 Gb "] {
+            assert_eq!(read(s), (false, 1024 * mb, u64::MAX, 0, u32::MAX), "{s}");
+        }
+        assert_eq!(read(">1,5 mb <2gb"), (false, 3 * mb / 2, 2048 * mb, 0, u32::MAX));
+        for s in [">7 tage", ">1 Woche", ">7ta", ">1w"] {
+            assert_eq!(read(s), (false, 0, u64::MAX, 0, NOW - 7 * day), "{s}");
+        }
+        assert_eq!(read("<2 Tage"), (false, 0, u64::MAX, NOW - 2 * day, u32::MAX));
+        assert_eq!(read(">99999 Jahre").4, 0);
+        // halb getippt stört nicht, der Name darf vorn und hinten stehen
+        for s in [">", "<", "> <", ">x"] {
+            assert_eq!(read(s).1, 0, "{s}");
+        }
+        for s in ["*.mp4 >1 gb", ">1 gb *.mp4", ">1gb   *.mp4  "] {
+            let w = Wanted::read(s, NOW);
+            assert!(w.dirs && w.min == 1024 * mb && w.name.matches("x.mp4") && !w.name.matches("x.mp3"), "{s}");
+        }
+        let w = Wanted::read("mein >5 film", NOW);
+        assert!(w.min == 5 * mb && w.name.matches("Mein Film.mkv"));
     }
 
     #[test]

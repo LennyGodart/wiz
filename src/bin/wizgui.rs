@@ -27,7 +27,7 @@ use std::time::Instant;
 use theme::{bytes, font, kind_of, num, percent, secs, strong, Theme, FINAL, KINDS, OTHER};
 use wiz::remove::{self, Job, Trouble};
 use wiz::clean;
-use wiz::search::Pattern;
+use wiz::search::Wanted;
 use wiz::sys::{self, DriveInfo};
 use wiz::twins::still;
 use wiz::{Metric, Progress, Tree, NONE};
@@ -866,19 +866,20 @@ impl App {
     fn find(&self, d: &Data) -> Hits {
         let (t, start) = (&d.tree, Instant::now());
         let (q, focus, sort) = (self.query.trim(), self.focus, self.sort[Tab::Files as usize]);
-        let want = Pattern::new(q);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
+        let want = Wanted::read(q, now);
         let mut all: Vec<(u64, u32)> = t
             .nodes
             .par_iter()
             .enumerate()
-            .filter(|(_, n)| {
+            .filter(|&(i, n)| {
                 n.name != 0
                     && match focus {
-                        Focus::All => !q.is_empty() || !n.is_dir(),
+                        Focus::All => want.dirs || !n.is_dir(),
                         Focus::Kind(k) => !n.is_dir() && d.kinds.get(n.ext as usize).copied().unwrap_or(OTHER) == k,
                         Focus::Ext(e) => !n.is_dir() && n.ext == e,
                     }
-                    && (q.is_empty() || want.matches(t.arena.get(n.name)))
+                    && (q.is_empty() || want.fits(t, i as u32, n))
                     && t.dir(n.parent).is_some()
             })
             .map(|(i, n)| {
@@ -1138,7 +1139,8 @@ impl App {
         let id = egui::Id::unique("suche");
         let place = Rect::from_min_max(pos2((x + 12.0).max(all.max.x - 260.0), all.min.y), pos2(all.max.x, all.min.y + BUTTON));
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt("suchfeld").max_rect(place));
-        let r = field(&mut c, &mut self.query, id, "Suchen, auch *.mp4", place.width(), 26, 24);
+        let r = field(&mut c, &mut self.query, id, "Suchen, auch *.mp4 >1 GB", place.width(), 26, 24)
+            .on_hover_text("*.mp4  Name mit Platzhalter\n>1 GB  größer als\n<10 MB  kleiner als\n>1 Jahr  seitdem nicht geändert\n<7 Tage  in dieser Zeit geändert");
         Sign::Search.paint(c.painter(), pos2(r.rect.min.x + 14.0, r.rect.center().y), 13.0, th.mute);
         if r.changed() {
             self.hits = None;
@@ -2238,6 +2240,15 @@ mod tests {
         assert_eq!(s.app.hits.as_ref().unwrap().ids, vec![s.id("ton.mp3")]);
         s.key(K::Escape);
         assert!(s.app.query.is_empty());
+        // Größe und Alter
+        let all = s.app.data.as_ref().unwrap().tree.all_files().len();
+        for (q, n) in [("<1 Tag", all), (">1 Tag", 0), (">1 TB", 0), ("*.mp? <1 TB", 2)] {
+            s.app.query = q.into();
+            s.app.hits = None;
+            s.settle();
+            assert_eq!(s.app.hits.as_ref().unwrap().count, n, "{q}");
+        }
+        s.key(K::Escape);
         s.app.act(&s.ctx.clone(), Act::Focus(Focus::Kind(0)));
         s.settle();
         assert_eq!(s.app.hits.as_ref().unwrap().ids, vec![s.id("film.mp4")]);

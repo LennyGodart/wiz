@@ -180,6 +180,7 @@ impl Server {
             min: number(args, "min_mb", 0, 1 << 40) << 20,
             since: ago("newer_than_days").unwrap_or(0),
             until: ago("older_than_days").unwrap_or(u32::MAX),
+            ..Default::default()
         };
         let (seen, id) = self.look(args, prog)?;
         let t = &seen.tree;
