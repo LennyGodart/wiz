@@ -25,6 +25,8 @@ extern "system" {
     fn CloseHandle(h: isize) -> i32;
     fn GetFileInformationByHandleEx(h: isize, class: u32, out: *mut c_void, len: u32) -> i32;
     fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
+    fn GetCompressedFileSizeW(path: *const u16, high: *mut u32) -> u32;
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     fn GlobalAlloc(flags: u32, len: usize) -> isize;
     fn GlobalLock(h: isize) -> *mut c_void;
@@ -395,6 +397,16 @@ fn standard_info(path: &str) -> Option<(u64, u64, u32)> {
     let ok = unsafe { GetFileInformationByHandleEx(h.0, 1, o.as_mut_ptr().cast(), 24) };
     (ok != 0).then_some((o[0], o[1], o[2] as u32))
 }
+/// Was eine gepackte Datei wirklich belegt.
+fn packed_size(path: &str) -> u64 {
+    let full = wide(&if path.starts_with(r"\\") { path.to_owned() } else { format!(r"\\?\{path}") });
+    let mut high = 0;
+    let low = unsafe {
+        SetLastError(0);
+        GetCompressedFileSizeW(full.as_ptr(), &mut high)
+    };
+    if low == u32::MAX && unsafe { GetLastError() } != 0 { 0 } else { (high as u64) << 32 | low as u64 }
+}
 /// (Größe, belegt)
 pub fn file_size(path: &str) -> Option<(u64, u64)> {
     standard_info(path).map(|x| (x.1, x.0))
@@ -538,8 +550,12 @@ pub fn list_dir(path: &str, ids: bool, mut f: impl FnMut(Entry)) -> (bool, u32) 
                 if name == "." {
                     own = mtime;
                 } else if name != ".." {
-                    let alloc = if attrs & 0x10 != 0 { 0 } else { u64le(rest, 48) };
-                    f(Entry { name, attrs, size: u64le(rest, 40), alloc, mtime, twin: 0, id: if ids { u64le(rest, 72) } else { 0 } });
+                    let (size, mut alloc) = (u64le(rest, 40), if attrs & 0x10 != 0 { 0 } else { u64le(rest, 48) });
+                    // von Windows gepackt: In der Liste steht 0. Lücken und Dateien in der Cloud belegen wirklich nichts
+                    if alloc == 0 && size > 4096 && attrs & (0x10 | 0x200 | 0x400 | 0x1000 | 0x4_0000 | 0x40_0000) == 0 {
+                        alloc = packed_size(&format!("{}\\{name}", path.trim_end_matches('\\')));
+                    }
+                    f(Entry { name, attrs, size, alloc, mtime, twin: 0, id: if ids { u64le(rest, 72) } else { 0 } });
                 }
                 if next == 0 {
                     break;
@@ -591,6 +607,25 @@ mod tests {
         let when = unix(std::os::windows::fs::MetadataExt::last_write_time(&std::fs::metadata(&d).unwrap()));
         assert_eq!(list_dir(&d.to_string_lossy(), true, |_| ()), (true, when));
         std::fs::remove_dir(&d).unwrap();
+    }
+
+    #[test]
+    fn gepackt_ist_nicht_leer() {
+        let d = std::env::temp_dir().join(format!("wiz-gepackt-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let text: Vec<u8> = (0..60_000u32).flat_map(|i| format!("Zeile {}\r\n", i % 977).into_bytes()).collect();
+        std::fs::write(d.join("text.txt"), &text).unwrap();
+        let done = std::process::Command::new("compact").args(["/C", "/EXE:XPRESS4K"]).arg(d.join("text.txt")).output();
+        let look = || {
+            let mut all = Vec::new();
+            list_dir(&d.to_string_lossy(), false, |e| all.push((e.name.to_owned(), e.size, e.alloc)));
+            all
+        };
+        let all = look();
+        let size = text.len() as u64;
+        assert!(done.is_ok_and(|o| o.status.success()) && all.len() == 1 && all[0].1 == size, "{all:?}");
+        assert!(all[0].2 > 4096 && all[0].2 < size / 2, "{all:?}");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
