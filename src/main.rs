@@ -97,14 +97,14 @@ fn twins(path: &str, most: usize) -> Result<String, String> {
     let prog = Progress::default();
     let found = search.run(&prog)?;
     wiz::prof(&format!("Doppelte: {} verglichen", human(prog.total.load(std::sync::atomic::Ordering::Relaxed))), start.elapsed());
-    if found.sets.is_empty() {
+    if found.sets.is_empty() && found.zips.is_empty() {
         out += "Keine doppelten Dateien ab 1 MB\n";
         if found.skipped > 0 {
             let _ = writeln!(out, "{} Dateien waren nicht lesbar", found.skipped);
         }
         return Ok(out);
     }
-    out += &wiz::twins::list(&t, &found.sets, most);
+    out += &wiz::twins::list(&t, &found, most);
     let _ = writeln!(out, "{:>10}  doppelt in {} Gruppen, {} Dateien nicht lesbar", human(found.sets.iter().map(|s| s.spare()).sum()), found.sets.len(), found.skipped);
     Ok(out)
 }

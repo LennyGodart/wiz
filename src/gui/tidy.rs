@@ -5,10 +5,12 @@ use parts::{tick, Tick};
 use wiz::clean::{Group, How};
 use wiz::games::{self, Libraries, Steam};
 use wiz::pack::{guess, loose, Stock};
+use wiz::twins::zip::Zip;
 use wiz::twins::{self, Found, Search, Twin};
 
 const TALL: f32 = 38.0;
 const TWINS: &str = "Doppelte Dateien";
+const ZIPS: &str = "Ausgepackte ZIP-Dateien";
 const GAMES: &str = "Spiele";
 /// So groß muss ein Spiel sein. Zum Packen vorgeschlagen wird, was genauso viel spart, dazu mindestens ein Zwanzigstel.
 const GAME: u64 = if cfg!(test) { 1 << 20 } else { games::LEAST };
@@ -224,6 +226,7 @@ impl Tidy {
         if let Some(f) = &mut self.found {
             f.sets.iter_mut().for_each(|s| s.files.retain(|f| f.here(t, s.size)));
             f.sets.retain(|s| s.files.len() > 1);
+            f.zips.retain(|z| z.here(t));
         }
         self.arrange(Some(t));
     }
@@ -243,7 +246,13 @@ impl Tidy {
 
     fn ready(&mut self, t: &Tree) -> &[Group] {
         if self.groups.is_none() {
-            self.groups = Some(clean::find(t, now()));
+            let mut all = clean::find(t, now());
+            let ids: Vec<u32> = self.found.iter().flat_map(|f| f.zips.iter().map(|z| z.zip.id)).collect();
+            if !ids.is_empty() {
+                // gleich über den doppelten Dateien, mit denen sie gesucht wurden
+                all.push(Group { name: ZIPS, hint: "Der ganze Inhalt liegt unverändert daneben. Selbst gepackte zum Weitergeben behalten", how: How::Delete, sum: ids.iter().map(|&i| t.alloc(i)).sum(), ids });
+            }
+            self.groups = Some(all);
             self.prune();
         }
         self.groups.as_deref().unwrap()
@@ -285,9 +294,9 @@ impl Tidy {
 
     fn find(&mut self, t: &Tree, ctx: &egui::Context) {
         self.halt();
-        self.found = None;
+        (self.groups, self.found) = (None, None);
         self.arrange(None);
-        self.prune();
+        self.ready(t);
         let (prog, (tx, rx), ctx) = (Arc::new(Progress::default()), channel(), ctx.clone());
         let (search, p) = (Search::new(t, t.root, now()), prog.clone());
         std::thread::spawn(move || {
@@ -411,6 +420,11 @@ impl Tidy {
         self.groups.iter().flatten().any(|g| g.how == How::Empty && g.ids.contains(&id))
     }
 
+    /// Ein ausgepacktes ZIP.
+    pub fn zip(&self, id: u32) -> Option<&Zip> {
+        self.found.as_ref()?.zips.iter().find(|z| z.zip.id == id)
+    }
+
     /// Zu einer doppelten Datei eine, die bleibt, auch wenn `gone` mitsamt Inhalt verschwindet:
     /// (Größe, sie selbst, die andere). Err: Sie wäre die letzte.
     pub fn other(&self, t: &Tree, id: u32, gone: &HashSet<u32>) -> Result<Option<(u64, Twin, Twin)>, ()> {
@@ -494,7 +508,7 @@ impl App {
                         let skipped = if f.skipped > 0 { format!(". {} nicht lesbar", num(f.skipped)) } else { String::new() };
                         if sets.is_empty() { format!("Keine gefunden{skipped}") } else { format!("Genau gleicher Inhalt. In Projekten sind Kopien oft Absicht{skipped}") }
                     }
-                    _ => "Vergleicht alle Dateien ab 1 MB, ohne Programme und Spiele".into(),
+                    _ => "Alles ab 1 MB, ohne Programme und Spiele, und schon ausgepackte ZIPs".into(),
                 };
                 View { key: key.with(TWINS), level: 0.0, name: TWINS.into(), below, size, side, tick: None, fold: (!sets.is_empty()).then_some(Fold::Group(TWINS)), id: None }
             }
@@ -864,7 +878,7 @@ mod tests {
         });
         s.app.tab = Tab::Tidy;
         let list = |s: &mut Stage| {
-            for _ in 0..500 {
+            for _ in 0..3000 {
                 s.step(vec![]);
                 if let Some(g) = &s.app.tidy.games {
                     return g.iter().map(|g| (s.app.data.as_ref().unwrap().tree.name(g.id).to_owned(), g.gain > 0)).collect::<Vec<_>>();
@@ -892,7 +906,7 @@ mod tests {
         s.time += 2.0;
         s.click(pos2(r.max.x - 80.0, r.center().y), 1);
         assert!(s.app.pack.asking());
-        for _ in 0..500 {
+        for _ in 0..3000 {
             s.step(vec![]);
             if s.app.pack.ready().is_some() {
                 break;
@@ -1016,6 +1030,47 @@ mod tests {
         }
     }
 
+    /// Ein ZIP, dessen Inhalt daneben liegt, steht von selbst in der Liste. Soll auch der Inhalt weg, bleibt es.
+    #[cfg(windows)]
+    #[test]
+    fn ausgepackte_zips() {
+        let mut s = Stage::set("zips", |d| {
+            let mut x = 5u64;
+            let mut noise = || {
+                x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(31) ^ 5;
+                x as u8
+            };
+            for top in ["eins", "zwei", "drei"] {
+                std::fs::create_dir_all(d.join(top).join("Übung")).unwrap();
+                std::fs::write(d.join(top).join("bild.raw"), (0..3 << 19).map(|_| noise()).collect::<Vec<_>>()).unwrap();
+                std::fs::write(d.join(top).join("Übung/text.txt"), "a".repeat(5000)).unwrap();
+                // wie es andere Programme packen: verkleinert, einmal mit dem Ordner darin und einmal ohne
+                let (dir, what) = if top == "eins" { (d.to_owned(), top) } else { (d.join(top), "*") };
+                assert!(std::process::Command::new("tar").args(["-a", "-c", "-f"]).arg(d.join(format!("{top}.zip"))).arg("-C").arg(dir).arg(what).status().unwrap().success());
+            }
+        });
+        s.app.tab = Tab::Tidy;
+        s.step(vec![]);
+        assert!(s.app.tidy.groups.as_ref().unwrap().is_empty());
+        search(&mut s);
+        s.step(vec![]);
+        let group = &s.app.tidy.groups.as_ref().unwrap()[0];
+        assert_eq!((group.name, group.ids.len()), (ZIPS, 3));
+        click(&mut s, ZIPS, 34.0);
+        let zips = ["eins.zip", "zwei.zip", "drei.zip"].map(|n| s.id(n));
+        let mut ids = s.app.tidy.chosen(&s.app.data.as_ref().unwrap().tree);
+        assert!(ids.len() == 3 && zips.iter().all(|z| ids.contains(z)));
+        // ein Ordner soll auch weg, und in einem anderen hat sich etwas geändert
+        ids.push(s.id("zwei"));
+        std::fs::write(s.dir.join("drei/Übung/text.txt"), "b".repeat(5000)).unwrap();
+        let ctx = s.ctx.clone();
+        s.app.act(&ctx, Act::Delete(Ask { ids, forever: true, tidy: true }));
+        finish_delete(&mut s);
+        let there = ["eins.zip", "eins/bild.raw", "zwei.zip", "zwei", "drei.zip"].map(|p| s.dir.join(p).exists());
+        assert_eq!(there, [false, true, true, false, true]);
+        assert_eq!(s.app.note.as_ref().unwrap().0, "2 von 4 Einträgen gelöscht. Von 2 Dateien hat sich die andere Kopie oder der ausgepackte Inhalt geändert, darum bleiben sie");
+    }
+
     /// Verschwindet die Zeile aus der Liste, muss auch ihr Häkchen weg sein.
     #[test]
     fn kein_haekchen_ohne_zeile() {
@@ -1053,7 +1108,7 @@ mod tests {
         for p in ["eins/a.mov", "zwei/a.mov"] {
             std::fs::rename(s.dir.join(p), s.dir.join(p).with_extension("alt")).unwrap();
         }
-        let old = Found { sets: vec![twins::Set { size: 2 << 20, files: before }], skipped: 0 };
+        let old = Found { sets: vec![twins::Set { size: 2 << 20, files: before }], zips: vec![], skipped: 0 };
         s.key(K::F5);
         s.settle();
         // das Ergebnis der alten Suche kommt erst jetzt an

@@ -565,7 +565,8 @@ mod tests {
         let cmd = format!("$f=[IO.File]::Open('{}','Open','Read','Read'); Start-Sleep 60", f.display());
         let mut child = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &cmd]).spawn().unwrap();
         let path = f.display().to_string();
-        let users = (0..100).find_map(|_| {
+        // Windows PowerShell kann auf einem ausgelasteten Rechner lange zum Starten brauchen
+        let users = (0..400).find_map(|_| {
             std::thread::sleep(Duration::from_millis(100));
             Some(sys::users(&path)).filter(|u| !u.is_empty())
         });

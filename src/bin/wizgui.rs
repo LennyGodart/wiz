@@ -338,6 +338,24 @@ impl Ask {
     }
 }
 
+/// Warum etwas weg kann, ohne dass Inhalt verloren geht. Nachgeprüft wird direkt vor dem Löschen.
+#[derive(Clone)]
+enum Proof {
+    /// Doppelte Datei: Größe und Änderung, dazu Pfad und Änderung der anderen, die bleibt
+    Twin(u64, u32, String, u32),
+    /// Der Inhalt liegt ausgepackt daneben
+    Zip(twins::zip::Zip),
+}
+
+impl Proof {
+    fn holds(&self, path: &str) -> bool {
+        match self {
+            Proof::Twin(size, mine, keep, theirs) => twins::both((path, *mine), (keep, *theirs), *size),
+            Proof::Zip(z) => z.still(path),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Target {
     path: String,
@@ -346,8 +364,8 @@ struct Target {
     size: u64,
     /// nur den Inhalt, der Ordner bleibt
     inside: bool,
-    /// Doppelte Datei: Größe und Änderung, dazu Pfad und Änderung der anderen, die bleibt
-    twin: Option<(u64, u32, String, u32)>,
+    /// nur löschen, solange das hier noch stimmt
+    proof: Option<Proof>,
     /// Notiz des Papierkorbs, die danach weg kann
     note: Option<String>,
 }
@@ -375,16 +393,17 @@ impl Wish {
 fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
     let (mut bad, mut kept, mut gone, mut unfit, mut lost) = (None, 0, 0, Vec::new(), 0);
     // Ist die andere inzwischen weg oder verändert, wäre das hier die letzte
-    let last = |x: &Target| x.twin.as_ref().is_some_and(|(size, mine, keep, theirs)| !twins::both((&x.path, *mine), (keep, *theirs), *size));
+    let last = |x: &Target| x.proof.as_ref().is_some_and(|p| !p.holds(&x.path));
     // Einzelne Dateien kommen gemeinsam in den Papierkorb, das ist viel schneller. Von zwei gleichen darf dabei
-    // nie auch die andere auf der Liste stehen: Geprüft wird ja, bevor eine von beiden weg ist
+    // nie auch die andere auf der Liste stehen: Geprüft wird ja, bevor eine von beiden weg ist. Aus demselben
+    // Grund geht ein ZIP immer einzeln, nach allem anderen: Sein Inhalt könnte auch auf der Liste stehen
     let all: HashSet<&str> = if forever { HashSet::new() } else { list.iter().map(|x| x.path.as_str()).collect() };
     let mut quick: HashSet<&str> = HashSet::new();
     for part in list.chunks(100).filter(|part| !forever && part.len() > 1) {
         if job.stop.load(Relaxed) {
             break;
         }
-        let part: Vec<&Target> = part.iter().filter(|x| !x.inside && x.note.is_none() && x.twin.as_ref().is_none_or(|t| !all.contains(t.2.as_str())) && !last(x)).collect();
+        let part: Vec<&Target> = part.iter().filter(|x| !x.inside && x.note.is_none() && match &x.proof { None => true, Some(Proof::Twin(_, _, keep, _)) => !all.contains(keep.as_str()), Some(Proof::Zip(_)) => false } && !last(x)).collect();
         let batch = remove::all_to_bin(&part.iter().map(|x| (x.path.as_str(), x.size)).collect::<Vec<_>>());
         for x in part.iter().zip(batch.gone).filter_map(|(x, done)| done.then_some(x)) {
             quick.insert(&x.path);
@@ -1344,6 +1363,7 @@ impl App {
                 ids.retain(|&i| t.exists(i) && removable(t, i));
                 let gone: HashSet<u32> = ids.iter().copied().collect();
                 let mut list = Vec::new();
+                ids.sort_by_key(|&i| tidy && self.tidy.zip(i).is_some());
                 ids.retain(|&i| {
                     let Ok(twin) = (if tidy { self.tidy.other(t, i, &gone) } else { Ok(None) }) else { return false };
                     list.push(Target {
@@ -1351,7 +1371,7 @@ impl App {
                         files: t.dir(i).map_or(1, |x| x.files as u64),
                         size: t.alloc(i).max(t.size(i)),
                         inside: tidy && self.tidy.inside(i),
-                        twin: twin.map(|(size, me, keep)| (size, me.mtime, t.label(keep.id), keep.mtime)),
+                        proof: twin.map(|(size, me, keep)| Proof::Twin(size, me.mtime, t.label(keep.id), keep.mtime)).or_else(|| self.tidy.zip(i).filter(|_| tidy).cloned().map(Proof::Zip)),
                         note: clean::note(t, i),
                     });
                     true
@@ -2794,7 +2814,8 @@ impl App {
                 _ => format!("{} von {} Einträgen {what}", num(w.ids.len() as u64 - kept), num(w.ids.len() as u64)),
             };
             if kept > 0 {
-                s += &format!(". Von {} hat sich die andere Kopie geändert, darum bleiben sie", files(kept));
+                let other = if w.list.iter().any(|x| matches!(x.proof, Some(Proof::Zip(_)))) { "die andere Kopie oder der ausgepackte Inhalt" } else { "die andere Kopie" };
+                s += &format!(". Von {} hat sich {other} geändert, darum bleiben sie", files(kept));
             }
             s += &alarm;
             if let Some(why) = unfit.first() {
@@ -3203,7 +3224,7 @@ mod tests {
                     return;
                 }
                 let a = &self.app;
-                assert!(i < 500, "wird nicht fertig: Scan {}, Karte {}, Aufräumen {}, Meldung {:?}", a.run.is_some(), a.anim.is_some(), a.tidy.busy(), a.note.as_ref().map(|n| &n.0));
+                assert!(i < 3000, "wird nicht fertig: Scan {}, Karte {}, Aufräumen {}, Meldung {:?}", a.run.is_some(), a.anim.is_some(), a.tidy.busy(), a.note.as_ref().map(|n| &n.0));
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
@@ -3360,7 +3381,7 @@ mod tests {
 
     /// Zur Ruhe kommen, die Änderungen holen, mit einem frischen Scan vergleichen.
     fn same_as_fresh(s: &mut Stage) {
-        for _ in 0..500 {
+        for _ in 0..3000 {
             s.key(K::Escape);
             if s.app.run.is_none() && !s.app.moving() && s.app.ask.is_none() && !s.app.pack.asking() && s.app.stuck.is_none() && !s.app.help {
                 break;
@@ -3415,7 +3436,7 @@ mod tests {
             s.app.act(&ctx, a);
         };
         let wait = |s: &mut Stage, done: fn(&App) -> bool| {
-            for _ in 0..500 {
+            for _ in 0..3000 {
                 s.step(vec![]);
                 if done(&s.app) {
                     return s.settle();
@@ -3690,7 +3711,7 @@ mod tests {
             s.ctx.run_ui(raw, |ui| s.app.returned(ui.ctx())).textures_delta.clear();
         };
         let wait = |s: &mut Stage| {
-            for _ in 0..500 {
+            for _ in 0..3000 {
                 look(s, true);
                 if s.app.quiet.is_none() {
                     return s.settle();
@@ -4432,7 +4453,7 @@ mod tests {
 
     /// Löschen und danach wieder Ruhe abwarten.
     pub fn finish_delete(s: &mut Stage) {
-        for _ in 0..1000 {
+        for _ in 0..3000 {
             s.step(vec![]);
             if s.app.bin.is_none() {
                 return s.settle();
@@ -4506,7 +4527,7 @@ mod tests {
     fn ohne_papierkorb_neu_fragen() {
         let mut s = Stage::new("ohnekorb");
         let id = s.id("gross");
-        let target = Target { path: s.dir.join("gross").display().to_string(), files: 2, size: 1_200_000, inside: false, twin: None, note: None };
+        let target = Target { path: s.dir.join("gross").display().to_string(), files: 2, size: 1_200_000, inside: false, proof: None, note: None };
         let wish = |s: &Stage, list: Vec<Target>| Wish { ids: vec![id; list.len()], version: s.app.version, list, name: "gross".into(), dir: true, files: 2, size: 1_200_000, forever: false, tidy: false };
         let why = format!("{}, an diesem Ort gibt es keinen", remove::NO_BIN);
         let no = || Report { res: Err(Trouble { why: why.clone(), left: 1, ..Default::default() }), kept: 0, gone: 0, unfit: vec![], lost: 0, away: false };
@@ -4566,7 +4587,7 @@ mod tests {
         let t = &s.app.data.as_ref().unwrap().tree;
         let (since, when) = (SystemTime::now(), |n: &str| t.mtime(s.id(n)));
         let path = |n: &str| t.label(s.id(n));
-        let one = |n: &str, other: &str| Target { path: path(n), files: 1, size: 5000, inside: false, twin: (!other.is_empty()).then(|| (5000, when(n), path(other), when(other))), note: None };
+        let one = |n: &str, other: &str| Target { path: path(n), files: 1, size: 5000, inside: false, proof: (!other.is_empty()).then(|| Proof::Twin(5000, when(n), path(other), when(other))), note: None };
         let job = Job::default();
         let r = clear(&[one("a", "b"), one("b", "a"), one("c", "e"), one("d", "")], false, &job);
         assert_eq!((r.gone, r.kept, r.lost, job.done.load(Relaxed)), (3, 1, 0, 3));

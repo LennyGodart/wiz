@@ -23,7 +23,7 @@ const SERVERS: &str = " Servers are measured through the wiz plugin in Shellport
 const LOCAL: &str = " Stays on the file system of the given folder; folders the current user may not read are counted as unreadable.";
 const FIND: &str = "Find files or folders below a path by name, size and age, biggest first, with the number and total size of all matches. Read-only. Good for questions like 'which videos over 1 GB', 'what has not been touched for a year' or 'how much do all node_modules folders take' (kind 'folder'; a match inside another match is not counted twice). Uses the kept scan if the path lies in it, otherwise scans first. On servers only the biggest files are known by name, small ones are missing here.";
 const TIDY: &str = "List what usually can go on this computer, grouped and biggest first: recycle bin, old temporary files, caches of browsers, programs and package managers, build output and node_modules of projects, crash dumps, old installers. Says for each group what happens afterwards. Also lists installed games of 1 GB and more, for Steam with the day they were last played; those are uninstalled in their launcher, never by deleting the folder. Read-only: deletes nothing. Show the person the list and let them decide before you delete anything.";
-const TWINS: &str = "Find files of 1 MB and more with exactly the same content, compared byte by byte, sorted by wasted space. Folders of installed programs, games and Windows are left out, files that are only in the cloud are not touched. Three or more such files at the same places in different folders come as one entry that names the folders; these folders can hold other files too, so never delete a whole folder because of it. Read-only. Has to read the candidates from the disk, so a whole drive can take minutes. Copies inside projects or game folders are often there on purpose: ask before you delete one, and always keep one copy.";
+const TWINS: &str = "Find files of 1 MB and more with exactly the same content, compared byte by byte, sorted by wasted space. Folders of installed programs, games and Windows are left out, files that are only in the cloud are not touched. Three or more such files at the same places in different folders come as one entry that names the folders; these folders can hold other files too, so never delete a whole folder because of it. Also lists zip files whose complete contents lie unpacked next to them, checked against the checksums in the zip. Read-only. Has to read the candidates from the disk, so a whole drive can take minutes. Copies inside projects or game folders are often there on purpose: ask before you delete one, and always keep one copy.";
 const DRIVES: &str = "List the drives of this computer with file system, free and total space. Reads no files, answers at once. Servers are not included.";
 
 /// So lange gilt eine Messung für weitere Fragen. Danach gibt wiz ihren Arbeitsspeicher frei.
@@ -239,7 +239,7 @@ impl Server {
         let found = search.run(prog)?;
         let most = number(args, "limit", 20, 500) as usize;
         let mut out = format!("{} Dateien gibt es mehrfach, {} zu viel\n\n", found.sets.len(), human(found.sets.iter().map(|s| s.spare()).sum()));
-        out += &wiz::twins::list(t, &found.sets, most);
+        out += &wiz::twins::list(t, &found, most);
         if found.skipped > 0 {
             let _ = writeln!(out, "({} Dateien ließen sich nicht lesen)", found.skipped);
         }
