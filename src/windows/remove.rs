@@ -209,6 +209,28 @@ pub fn to_bin(path: &str, size: u64) -> Result<(), Trouble> {
     if fs::symlink_metadata(&p).is_ok() { Err(trouble("Windows hat es liegen lassen")) } else { Ok(()) }
 }
 
+/// Viele einzelne Dateien auf einmal, mit ihrer Größe. `true`: ist weg. Alles andere (Ordner, gerade offen,
+/// zu groß, seltsamer Name) bleibt liegen, das ist etwas für `to_bin`. Dahinter, wie viele von den
+/// verschwundenen nicht im Papierkorb ankamen.
+pub fn all_to_bin(list: &[(&str, u64)]) -> (Vec<bool>, u64) {
+    let ready = |&(path, size): &(&str, u64)| {
+        let p = raw(path);
+        fs::symlink_metadata(&p).is_ok_and(|m| m.is_file())
+            && !path.contains('\u{FFFD}')
+            && OpenOptions::new().access_mode(0x1_0000).share_mode(7).custom_flags(0x0220_0000).open(&p).is_ok()
+            && sys::fits(path, size).is_ok()
+    };
+    let sent: Vec<bool> = list.iter().map(ready).collect();
+    let paths: Vec<&str> = list.iter().zip(&sent).filter(|x| *x.1).map(|x| x.0.0).collect();
+    if paths.len() < 2 {
+        return (vec![false; list.len()], 0);
+    }
+    let landed = sys::recycle_all(&paths);
+    let gone: Vec<bool> = list.iter().zip(sent).map(|(x, sent)| sent && fs::symlink_metadata(raw(x.0)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)).collect();
+    let lost = gone.iter().filter(|&&g| g).count().saturating_sub(landed) as u64;
+    (gone, lost)
+}
+
 // ---------- Zurückholen ----------
 
 /// Der Papierkorb, in dem landet, was an diesem Ort gelöscht wird, und der Ort als Schlüssel.
@@ -405,6 +427,33 @@ mod tests {
         assert_eq!(super::super::undo(std::slice::from_ref(&long), since), (1, None));
         assert_eq!(fs::read_to_string(raw(&long)).unwrap(), "tief");
         fs::remove_dir_all(raw(&d.display().to_string())).unwrap();
+    }
+
+    #[test]
+    #[ignore = "benutzt den echten Papierkorb"]
+    fn viele_auf_einmal() {
+        let d = place("viele");
+        let since = std::time::SystemTime::now();
+        let at = |n: &str| d.join(n).display().to_string();
+        let mut paths: Vec<String> = (0..30).map(|i| at(&format!("ü {i}.txt"))).collect();
+        paths.iter().for_each(|p| fs::write(p, "a").unwrap());
+        // das alles bleibt liegen
+        fs::create_dir(d.join("ordner")).unwrap();
+        fs::write(raw(&at("punkt.")), "a").unwrap();
+        fs::write(d.join("offen"), "a").unwrap();
+        let hold = OpenOptions::new().read(true).share_mode(1).open(d.join("offen")).unwrap();
+        paths.extend(["ordner", "punkt.", "offen", "gibt es nicht"].map(at));
+        let t = std::time::Instant::now();
+        let (gone, lost) = all_to_bin(&paths.iter().map(|p| (p.as_str(), 1)).collect::<Vec<_>>());
+        println!("30 Dateien in {:?}", t.elapsed());
+        assert_eq!((gone.iter().filter(|&&g| g).count(), lost), (30, 0));
+        assert!(gone[..30].iter().all(|&g| g) && paths[..30].iter().all(|p| !Path::new(p).exists()));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 3);
+        assert_eq!(super::super::undo(&paths[..30], since), (30, None));
+        assert!(paths[..30].iter().all(|p| fs::read_to_string(p).unwrap() == "a"));
+        drop(hold);
+        assert_eq!(forever(&at("punkt."), &Job::default()), Ok(()));
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

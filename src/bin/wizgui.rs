@@ -370,10 +370,28 @@ impl Wish {
 
 /// Mehrere Dinge löschen. Was nicht geht, wird nur gezählt.
 fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
-    let (mut bad, mut kept, mut gone, mut unfit) = (None, 0, 0, Vec::new());
-    for x in list {
-        // Ist die andere inzwischen weg oder verändert, wäre das hier die letzte
-        if x.twin.as_ref().is_some_and(|(size, mine, keep, theirs)| !twins::both((&x.path, *mine), (keep, *theirs), *size)) {
+    let (mut bad, mut kept, mut gone, mut unfit, mut lost) = (None, 0, 0, Vec::new(), 0);
+    // Ist die andere inzwischen weg oder verändert, wäre das hier die letzte
+    let last = |x: &Target| x.twin.as_ref().is_some_and(|(size, mine, keep, theirs)| !twins::both((&x.path, *mine), (keep, *theirs), *size));
+    // Einzelne Dateien kommen gemeinsam in den Papierkorb, das ist viel schneller. Von zwei gleichen darf dabei
+    // nie auch die andere auf der Liste stehen: Geprüft wird ja, bevor eine von beiden weg ist
+    let all: HashSet<&str> = if forever { HashSet::new() } else { list.iter().map(|x| x.path.as_str()).collect() };
+    let mut quick: HashSet<&str> = HashSet::new();
+    for part in list.chunks(100).filter(|part| !forever && part.len() > 1) {
+        if job.stop.load(Relaxed) {
+            break;
+        }
+        let part: Vec<&Target> = part.iter().filter(|x| !x.inside && x.note.is_none() && x.twin.as_ref().is_none_or(|t| !all.contains(t.2.as_str())) && !last(x)).collect();
+        let (done, missing) = remove::all_to_bin(&part.iter().map(|x| (x.path.as_str(), x.size)).collect::<Vec<_>>());
+        for x in part.iter().zip(done).filter_map(|(x, done)| done.then_some(x)) {
+            quick.insert(&x.path);
+            job.done.fetch_add(x.files, Relaxed);
+        }
+        lost += missing;
+    }
+    gone += quick.len();
+    for x in list.iter().filter(|x| !quick.contains(x.path.as_str())) {
+        if last(x) {
             kept += 1;
             continue;
         }
@@ -387,6 +405,7 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
         match res {
             Ok(()) => gone += 1,
             Err(t) if t.no_bin() => unfit.push(t.why),
+            Err(t) if t.why == remove::LOST => lost += 1,
             Err(t) => {
                 let halt = t.stopped;
                 bad = Some(t.after(bad.take()));
@@ -396,7 +415,7 @@ fn clear(list: &[Target], forever: bool, job: &Job) -> Report {
             }
         }
     }
-    Report { res: bad.map_or(Ok(()), Err), kept, gone, unfit, away: false }
+    Report { res: bad.map_or(Ok(()), Err), kept, gone, unfit, lost, away: false }
 }
 
 struct Report {
@@ -407,6 +426,8 @@ struct Report {
     gone: usize,
     /// gehen nicht in den Papierkorb und liegen noch da: warum
     unfit: Vec<String>,
+    /// hat Windows entgegen der Ansage endgültig gelöscht
+    lost: u64,
     /// Das Laufwerk ist abgezogen oder nicht verbunden. Dann sieht alles nur so aus, als wäre es weg.
     away: bool,
 }
@@ -2716,7 +2737,7 @@ impl App {
             });
             let res = closed.and_then(|()| if forever { remove::forever(&path, &j) } else { remove::to_bin(&path, size) });
             let gone = res.is_ok() as usize;
-            let _ = tx.send(Report { res, kept: 0, gone, unfit: vec![], away: false }.at(&root));
+            let _ = tx.send(Report { res, kept: 0, gone, unfit: vec![], lost: 0, away: false }.at(&root));
             c.request_repaint();
         });
         self.bin = Some(Deleting { wish: w, since, job, rx });
@@ -2738,7 +2759,7 @@ impl App {
     }
 
     /// `done`: so viele Dateien sind weg.
-    fn removed(&mut self, w: Wish, Report { res, kept, unfit, away, .. }: Report, done: u64) {
+    fn removed(&mut self, w: Wish, Report { res, kept, unfit, lost, away, .. }: Report, done: u64) {
         if away {
             let at = self.data.as_ref().map(|d| d.path.clone()).unwrap_or_default();
             return self.say(format!("{at} ist nicht mehr erreichbar. Was davon noch da ist, zeigt F5, sobald es wieder verbunden ist"), true);
@@ -2765,6 +2786,9 @@ impl App {
             };
             if kept > 0 {
                 s += &format!(". Von {} hat sich die andere Kopie geändert, darum bleiben sie", files(kept));
+            }
+            if lost > 0 {
+                s += &format!(". Achtung: {} hat Windows endgültig gelöscht statt in den Papierkorb gelegt", files(lost));
             }
             if let Some(why) = unfit.first() {
                 s += &if unfit.len() == 1 { format!(". 1 Eintrag bleibt: {why}") } else { format!(". {} Einträge bleiben: {why}", num(unfit.len() as u64)) };
@@ -4478,7 +4502,7 @@ mod tests {
         let target = Target { path: s.dir.join("gross").display().to_string(), files: 2, size: 1_200_000, inside: false, twin: None, note: None };
         let wish = |s: &Stage, list: Vec<Target>| Wish { ids: vec![id; list.len()], version: s.app.version, list, name: "gross".into(), dir: true, files: 2, size: 1_200_000, forever: false, tidy: false };
         let why = format!("{}, an diesem Ort gibt es keinen", remove::NO_BIN);
-        let no = || Report { res: Err(Trouble { why: why.clone(), left: 1, ..Default::default() }), kept: 0, gone: 0, unfit: vec![], away: false };
+        let no = || Report { res: Err(Trouble { why: why.clone(), left: 1, ..Default::default() }), kept: 0, gone: 0, unfit: vec![], lost: 0, away: false };
         let w = wish(&s, vec![target.clone()]);
         s.app.removed(w, no(), 0);
         s.step(vec![]);
@@ -4521,9 +4545,28 @@ mod tests {
         s.key(K::Escape);
         let w = wish(&s, vec![target.clone(), target]);
         let open = Err(Trouble { why: "wird gerade benutzt".into(), left: 3, ..Default::default() });
-        s.app.removed(w, Report { res: open, kept: 0, gone: 1, unfit: vec![why], away: false }, 1);
+        s.app.removed(w, Report { res: open, kept: 0, gone: 1, unfit: vec![why], lost: 0, away: false }, 1);
         let note = &s.app.note.as_ref().unwrap().0;
         assert!(note.contains("1 Eintrag bleibt: geht nicht in den Papierkorb") && note.contains("3 Dateien sind in Benutzung"), "{note}");
+    }
+
+    /// Zwei gleiche Dateien, und beide verlassen sich auf die andere: Eine muss übrig bleiben.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "benutzt den echten Papierkorb"]
+    fn gemeinsam_in_den_papierkorb() {
+        let s = Stage::set("gemeinsam", |d| ["a", "b", "c", "d", "e"].iter().for_each(|n| std::fs::write(d.join(n), vec![7; 5000]).unwrap()));
+        let t = &s.app.data.as_ref().unwrap().tree;
+        let (since, when) = (SystemTime::now(), |n: &str| t.mtime(s.id(n)));
+        let path = |n: &str| t.label(s.id(n));
+        let one = |n: &str, other: &str| Target { path: path(n), files: 1, size: 5000, inside: false, twin: (!other.is_empty()).then(|| (5000, when(n), path(other), when(other))), note: None };
+        let job = Job::default();
+        let r = clear(&[one("a", "b"), one("b", "a"), one("c", "e"), one("d", "")], false, &job);
+        assert_eq!((r.gone, r.kept, r.lost, job.done.load(Relaxed)), (3, 1, 0, 3));
+        let there = |n: &str| s.dir.join(n).exists();
+        assert!(there("a") != there("b") && !there("c") && !there("d") && there("e"));
+        let gone: Vec<String> = ["a", "b", "c", "d"].into_iter().filter(|n| !there(n)).map(path).collect();
+        assert_eq!(remove::undo(&gone, since), (3, None));
     }
 
     /// Stick abgezogen oder NAS aus: Nichts ist gelöscht, auch wenn es niemand mehr findet.

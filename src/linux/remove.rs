@@ -251,6 +251,11 @@ fn bin(path: &str) -> Result<(), String> {
     Err("der Papierkorb ist voll mit gleichen Namen".into())
 }
 
+/// Einzeln geht es hier schnell genug.
+pub fn all_to_bin(list: &[(&str, u64)]) -> (Vec<bool>, u64) {
+    (vec![false; list.len()], 0)
+}
+
 pub fn to_bin(path: &str, _size: u64) -> Result<(), Trouble> {
     if !ready(path)? {
         return Ok(());

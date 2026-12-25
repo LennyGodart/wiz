@@ -13,7 +13,7 @@ mod os;
 #[path = "linux/remove.rs"]
 mod os;
 use os::once;
-pub use os::{forever, restore, to_bin};
+pub use os::{all_to_bin, forever, restore, to_bin};
 
 #[derive(Default)]
 pub struct Job {
@@ -36,6 +36,8 @@ pub struct Trouble {
 
 /// So fängt `Trouble::why` an, wenn es an diesem Ort nur endgültig geht.
 pub const NO_BIN: &str = "geht nicht in den Papierkorb";
+/// Sollte nie vorkommen, wiz hält Windows vorher auf.
+pub const LOST: &str = "Windows hat es endgültig gelöscht statt in den Papierkorb gelegt";
 
 impl Trouble {
     pub fn no_bin(&self) -> bool {
