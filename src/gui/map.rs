@@ -40,9 +40,41 @@ pub struct Key {
     pub version: u64,
 }
 
+/// Das Bild auf der Grafikkarte. Der Treiber behält den Platz jedes weggeworfenen Bildes noch lange,
+/// darum wird dasselbe weiter benutzt. Es ist etwas größer als nötig, damit auch andere Größen passen.
+#[derive(Clone)]
+pub struct Sheet {
+    tex: egui::TextureHandle,
+    /// so viel davon gilt
+    px: [usize; 2],
+}
+
+impl Sheet {
+    fn new(ctx: &egui::Context, old: Option<Sheet>, img: egui::ColorImage) -> Self {
+        let px = img.resolution();
+        let had = old.as_ref().map_or([0, 0], |o| o.tex.resolution());
+        let mut tex = old.map(|o| o.tex).filter(|_| had[0] >= px[0] && had[1] >= px[1]).unwrap_or_else(|| {
+            let most = ctx.input(|i| i.max_texture_side);
+            let room = [0, 1].map(|i| had[i].max(px[i]).next_multiple_of(256).min(most).max(px[i]));
+            ctx.load_texture("karte", egui::ColorImage::filled(room, Color32::BLACK), egui::TextureOptions::LINEAR)
+        });
+        tex.set_partial([0, 0], img, egui::TextureOptions::LINEAR);
+        Sheet { tex, px }
+    }
+
+    pub fn same(&self, other: &Sheet) -> bool {
+        self.tex.id() == other.tex.id()
+    }
+
+    pub fn show(&self, p: &egui::Painter, r: Rect, tint: Color32) {
+        let [w, h] = self.tex.resolution().map(|n| n.max(1) as f32);
+        p.image(self.tex.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(self.px[0] as f32 / w, self.px[1] as f32 / h)), tint);
+    }
+}
+
 pub struct Map {
     pub key: Key,
-    pub tex: egui::TextureHandle,
+    pub sheet: Sheet,
     /// Eltern stehen vor ihren Kindern
     pub hits: Vec<(Rect, u32)>,
     pub labels: Vec<Label>,
@@ -148,14 +180,27 @@ struct Draw<'a> {
     want: Option<Wanted>,
     scale: f32,
     px: [usize; 2],
+}
+
+/// Was dabei herauskommt.
+#[derive(Default)]
+struct Out {
     tiles: Vec<Tile>,
     hits: Vec<(Rect, u32)>,
     labels: Vec<Label>,
 }
 
+impl Out {
+    fn add(&mut self, mut more: Out) {
+        self.tiles.append(&mut more.tiles);
+        self.hits.append(&mut more.hits);
+        self.labels.append(&mut more.labels);
+    }
+}
+
 impl Draw<'_> {
-    fn fill(&mut self, r: Rect, c: Color32, raised: bool) {
-        self.tiles.push(Tile::new(r, self.px, c, raised));
+    fn fill(&self, out: &mut Out, r: Rect, c: Color32, raised: bool) {
+        out.tiles.push(Tile::new(r, self.px, c, raised));
     }
 
     fn kind(&self, id: u32) -> u8 {
@@ -206,8 +251,8 @@ impl Draw<'_> {
         (mix(self.th.back, KINDS[8].1, 0.5), false)
     }
 
-    fn node(&mut self, id: u32, r: Rect, depth: u32, inside: bool) {
-        self.hits.push((r, id));
+    fn node(&self, out: &mut Out, id: u32, r: Rect, depth: u32, inside: bool) {
+        out.hits.push((r, id));
         let (w, h, s) = (r.width(), r.height(), self.scale);
         // ein Pixel Abstand zum Nachbarn, aber nur wenn danach noch etwas übrig bleibt
         let gap = if w > 4.0 && h > 4.0 { 1.0 } else { 0.0 };
@@ -216,9 +261,9 @@ impl Draw<'_> {
             let shown = self.shown(id, inside);
             let c = self.file_color(id, shown);
             // was Filter oder Suche ausblenden, bleibt flach
-            self.fill(tile, c, shown);
+            self.fill(out, tile, c, shown);
             if w > 64.0 * s && h > 20.0 * s {
-                self.labels.push(Label { area: tile, name: title(self.t, id, origin).into(), size: bytes(self.t.weight(id)), dir: false, ink: ink_on(c) });
+                out.labels.push(Label { area: tile, name: title(self.t, id, origin).into(), size: bytes(self.t.weight(id)), dir: false, ink: ink_on(c) });
             }
             return;
         }
@@ -226,15 +271,15 @@ impl Draw<'_> {
         let total = self.t.weight(id) as f64;
         if w < 5.0 || h < 5.0 || total == 0.0 {
             let (c, shown) = self.dominant(id, inside);
-            self.fill(tile, c, shown);
+            self.fill(out, tile, c, shown);
             return;
         }
         // Ordnerfläche: je tiefer, desto näher an der Linienfarbe
         let ground = mix(self.th.back, self.th.line, (0.35 + depth as f32 * 0.18).min(1.0));
-        self.fill(tile, ground, false);
+        self.fill(out, tile, ground, false);
         let head = w > 72.0 * s && h > 52.0 * s;
         if head && depth > 0 {
-            self.labels.push(Label {
+            out.labels.push(Label {
                 area: Rect::from_min_size(tile.min, vec2(tile.width(), HEAD * s)),
                 name: title(self.t, id, origin).into(),
                 size: bytes(total as u64),
@@ -260,20 +305,31 @@ impl Draw<'_> {
             items.push((k, x));
             left -= x;
         }
+        let mut other = ground;
         if let Some(k) = rest.filter(|_| left * per >= 1.0) {
             items.push((wiz::NONE, left));
             let at = items.iter().position(|i| i.1 < left).unwrap_or(items.len() - 1);
             let last = items.len() - 1;
             items[at..=last].rotate_right(1);
-            let c = mix(self.dominant(k, inside).0, ground, 0.35);
-            for (k, r) in squarify(&items, inner) {
-                if k == wiz::NONE { self.fill(r, c, false) } else { self.node(k, r, depth + 1, inside) }
-            }
+            other = mix(self.dominant(k, inside).0, ground, 0.35);
+        }
+        let areas = squarify(&items, inner);
+        let draw = |out: &mut Out, &(k, r): &(u32, Rect)| if k == wiz::NONE { self.fill(out, r, other, false) } else { self.node(out, k, r, depth + 1, inside) };
+        // die großen Ordner auf alle Kerne verteilen, sie stehen vorn
+        let least = (self.px[0] * self.px[1]) as f32 / 100.0;
+        let (big, small) = areas.split_at(areas.iter().take_while(|a| a.1.area() >= least).count());
+        if big.len() < 2 {
+            areas.iter().for_each(|a| draw(out, a));
             return;
         }
-        for (k, r) in squarify(&items, inner) {
-            self.node(k, r, depth + 1, inside);
-        }
+        let alone = |a: &[(u32, Rect)]| {
+            let mut out = Out::default();
+            a.iter().for_each(|a| draw(&mut out, a));
+            out
+        };
+        let (big, small) = rayon::join(|| big.par_chunks(1).map(alone).collect::<Vec<_>>(), || alone(small));
+        big.into_iter().for_each(|o| out.add(o));
+        out.add(small);
     }
 }
 
@@ -327,7 +383,7 @@ fn squarify(items: &[(u32, f64)], area: Rect) -> Vec<(u32, Rect)> {
 fn begin<'a>(t: &'a Tree, kinds: &'a [u8], th: Theme, key: &Key, scale: f32) -> (Draw<'a>, bool) {
     let now = now();
     let want = Some(key.query.trim()).filter(|q| !q.is_empty()).map(|q| Wanted::read(q, now));
-    let d = Draw { t, kinds, th, focus: key.focus, aged: key.aged, now, want, scale, px: key.px, tiles: Vec::new(), hits: Vec::new(), labels: Vec::new() };
+    let d = Draw { t, kinds, th, focus: key.focus, aged: key.aged, now, want, scale, px: key.px };
     let (mut up, mut inside) = (key.root, false);
     while up != t.root && !inside {
         up = t.nodes[up as usize].parent;
@@ -336,24 +392,26 @@ fn begin<'a>(t: &'a Tree, kinds: &'a [u8], th: Theme, key: &Key, scale: f32) -> 
     (d, inside)
 }
 
-/// `fresh`: Diesen Ordner gab es in diesem Stand noch nicht zu sehen.
-pub fn build(ctx: &egui::Context, t: &Tree, kinds: &[u8], th: Theme, key: Key, scale: f32, fresh: bool) -> Map {
+/// `fresh`: Diesen Ordner gab es in diesem Stand noch nicht zu sehen. `old` wird übermalt.
+#[allow(clippy::too_many_arguments)]
+pub fn build(ctx: &egui::Context, t: &Tree, kinds: &[u8], th: Theme, key: Key, scale: f32, fresh: bool, old: Option<Sheet>) -> Map {
     let start = std::time::Instant::now();
     let [w, h] = key.px;
-    let (mut d, inside) = begin(t, kinds, th, &key, scale);
+    let (d, inside) = begin(t, kinds, th, &key, scale);
     if fresh {
         // was weniger als 25 Pixel bekommt, wird nicht mehr aufgeteilt
         t.sort_ahead(key.root, (t.weight(key.root) as f64 * 25.0 / (w * h) as f64) as u64);
         wiz::prof("Karte: sortiert", start.elapsed());
     }
-    d.node(key.root, Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32)), 0, inside);
-    let Draw { tiles, hits, labels, .. } = d;
+    let mut out = Out::default();
+    d.node(&mut out, key.root, Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32)), 0, inside);
+    let Out { tiles, hits, labels } = out;
     wiz::prof(&format!("Karte: {} Flächen", hits.len()), start.elapsed());
     let img = egui::ColorImage::new([w, h], paint(&tiles, [w, h], th.back));
     wiz::prof("Karte: gemalt", start.elapsed());
-    let tex = ctx.load_texture("karte", img, egui::TextureOptions::LINEAR);
+    let sheet = Sheet::new(ctx, old, img);
     wiz::prof("Karte fertig", start.elapsed());
-    Map { key, tex, hits, labels }
+    Map { key, sheet, hits, labels }
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ mod tidy;
 #[path = "../gui/updates.rs"]
 mod updates;
 
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Key as K, Layout, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Key as K, Layout, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 use map::{Focus, Map};
 use parts::{bevel, chip, dialog, entry, field, fit, focus_ring, gap, left, meter, progress, right, rule, shorten, sunk, tabs, tick, title_bar, whole, Button, Tick, BUTTON};
 use rayon::prelude::*;
@@ -296,7 +296,7 @@ struct Hits {
 type Row = (u32, u16, u64);
 
 struct Anim {
-    old: egui::TextureHandle,
+    old: map::Sheet,
     /// Platz des Ordners in der weiteren Ansicht, als Anteil 0..1
     area: Rect,
     into: bool,
@@ -434,6 +434,8 @@ struct App {
     trip: [Vec<u32>; 2],
     map: Option<Map>,
     anim: Option<Anim>,
+    /// Beim Zoomen sind zwei Bilder der Karte zu sehen, danach wartet eins hier auf das nächste Mal
+    spare: Option<map::Sheet>,
     wheel: f32,
     hover: Option<u32>,
     ask: Option<Ask>,
@@ -635,6 +637,7 @@ impl App {
             trip: Default::default(),
             map: None,
             anim: None,
+            spare: None,
             wheel: 0.0,
             hover: None,
             ask: None,
@@ -902,7 +905,7 @@ impl App {
             let part = |r: Rect| Rect::from_min_max((r.min.to_vec2() / full).to_pos2(), (r.max.to_vec2() / full).to_pos2());
             // hinaus: der Platz steht erst fest, wenn die neue Karte gezeichnet ist
             let area = if into { m.area(to).map(part) } else { Some(Rect::NOTHING) };
-            self.anim = area.map(|area| Anim { old: m.tex.clone(), area, into, since: Instant::now() });
+            self.anim = area.map(|area| Anim { old: m.sheet.clone(), area, into, since: Instant::now() });
         }
         self.root = to;
         self.hover = None;
@@ -1965,7 +1968,11 @@ impl App {
         if self.map.as_ref().is_none_or(|m| m.key != key) {
             let before = self.map.as_ref().map(|m| m.key.root);
             let fresh = self.map.as_ref().is_none_or(|m| (m.key.root, m.key.version) != (key.root, key.version));
-            let m = map::build(ui.ctx(), t, &d.kinds, th, key, scale, fresh);
+            let mut old = self.map.take().map(|m| m.sheet);
+            if self.anim.as_ref().zip(old.as_ref()).is_some_and(|(a, o)| a.old.same(o)) {
+                std::mem::swap(&mut old, &mut self.spare);
+            }
+            let m = map::build(ui.ctx(), t, &d.kinds, th, key, scale, fresh, old);
             if let Some(a) = self.anim.as_mut().filter(|a| !a.into && a.area == Rect::NOTHING) {
                 let full = vec2(px[0] as f32, px[1] as f32);
                 match before.and_then(|b| m.area(b)) {
@@ -1977,7 +1984,6 @@ impl App {
         }
         let m = self.map.as_ref().unwrap();
         let p = ui.painter().with_clip_rect(area);
-        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
 
         // Hineinfahren: der Ordner wächst auf seinen Platz. Hinaus: umgekehrt.
         if let Some(a) = &self.anim {
@@ -1985,17 +1991,17 @@ impl App {
             if k < 1.0 {
                 let e = 1.0 - (1.0 - k).powi(3);
                 let small = Rect::from_min_max(area.min + a.area.min.to_vec2() * area.size(), area.min + a.area.max.to_vec2() * area.size());
-                let (back, front, from, to) = if a.into { (a.old.id(), m.tex.id(), small, area) } else { (m.tex.id(), a.old.id(), area, small) };
+                let (back, front, from, to) = if a.into { (&a.old, &m.sheet, small, area) } else { (&m.sheet, &a.old, area, small) };
                 let now = Rect::from_min_max(from.min.lerp(to.min, e), from.max.lerp(to.max, e));
-                p.image(back, area, uv, Color32::WHITE);
-                p.image(front, now, uv, if a.into { Color32::WHITE } else { Color32::WHITE.gamma_multiply(1.0 - e * 0.8) });
+                back.show(&p, area, Color32::WHITE);
+                front.show(&p, now, if a.into { Color32::WHITE } else { Color32::WHITE.gamma_multiply(1.0 - e * 0.8) });
                 ui.ctx().request_repaint();
                 return;
             }
             self.anim = None;
         }
         let m = self.map.as_ref().unwrap();
-        p.image(m.tex.id(), area, uv, Color32::WHITE);
+        m.sheet.show(&p, area, Color32::WHITE);
         let pts = |r: Rect| Rect::from_min_max(area.min + r.min.to_vec2() / scale, area.min + r.max.to_vec2() / scale);
         for l in &m.labels {
             let r = pts(l.area);
@@ -2717,6 +2723,7 @@ fn options(renderer: eframe::Renderer) -> eframe::NativeOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Pos2;
     use egui::{Event, Modifiers, PointerButton};
 
     /// Die echte Oberfläche ohne Fenster, mit nachgestellter Maus und Tastatur.
