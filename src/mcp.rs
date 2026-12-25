@@ -62,7 +62,7 @@ impl Seen {
         let same = |a: &str, b: &str| a == b || cfg!(windows) && here && a.to_lowercase() == b.to_lowercase();
         let id = steps.iter().try_fold(t.root, |dir, name| t.kids(dir).iter().copied().find(|&k| t.is_dir(k) && same(t.name(k), name)))?;
         // anderes Laufwerk oder Verknüpfung: steht nur als Name im Baum und braucht eine eigene Messung
-        (id == t.root || t.nodes[id as usize].attrs & 0x400 == 0 || !t.kids(id).is_empty()).then_some(id)
+        (id == t.root || t.nodes[id as usize].tag & wiz::LINK == 0 || !t.kids(id).is_empty()).then_some(id)
     }
 
     fn age(&self) -> String {

@@ -1,5 +1,5 @@
 //! Der Verzeichnisbaum: flache Tabellen statt Millionen einzelner Objekte.
-//! Ein Knoten = ein MFT-Eintrag (40 Byte), Namen liegen hintereinander in der `Arena`.
+//! Ein Knoten = ein MFT-Eintrag (32 Byte), Namen liegen hintereinander in der `Arena`.
 use crate::names::{Arena, ExtTable};
 use crate::nodes::Nodes;
 use rayon::prelude::*;
@@ -9,8 +9,18 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::Arc;
 
 pub const NONE: u32 = u32::MAX;
-/// Eigenes Bit in `Node::attrs`; Windows benutzt es dort nicht.
+/// Bits in `Node::tag`. `DIR` darf auch in Merkmalen von Windows stehen, die benutzen das Bit nicht.
 pub const DIR: u32 = 1 << 31;
+/// Verknüpfung, oder hier hängt ein anderes Laufwerk
+pub const LINK: u32 = 1 << 30;
+/// liegt ganz oder teilweise nur in der Cloud
+pub const CLOUD: u32 = 1 << 29;
+/// der Name ist nur der DOS-Kurzname
+pub const SHORT: u32 = 1 << 28;
+/// der Haupteintrag in der MFT ist gelesen
+pub const READ: u32 = 1 << 27;
+/// Der Rest ist die Nummer der Endung.
+pub const EXT: u32 = (1 << 24) - 1;
 /// So viele größte Dateien merkt sich der Baum.
 pub const BIGGEST: usize = 1000;
 
@@ -27,23 +37,37 @@ pub struct Node {
     pub name: u32,
     /// Unix-Sekunden
     pub mtime: u32,
-    pub attrs: u32,
-    /// Index in `Tree::exts` (nur Dateien)
-    pub ext: u32,
-    /// 1 = Name ist nur der DOS-Kurzname
-    pub short: u32,
+    /// `DIR`, `LINK`, … und die Nummer der Endung
+    pub tag: u32,
+}
+const _: () = assert!(std::mem::size_of::<Node>() == 32); // davon gibt es Millionen
+
+/// Was wiz von den Merkmalen braucht, die Windows zu einer Datei speichert.
+#[inline]
+pub fn flags(attrs: u32) -> u32 {
+    let set = |any: u32, bit: u32| if attrs & any != 0 { bit } else { 0 };
+    // CLOUD: OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
+    attrs & DIR | set(0x400, LINK) | set(0x1000 | 0x4_0000 | 0x40_0000, CLOUD)
 }
 
 impl Node {
     #[inline]
     pub fn is_dir(&self) -> bool {
-        self.attrs & DIR != 0
+        self.tag & DIR != 0
+    }
+    /// Index in `Tree::exts`, 0 bei Ordnern
+    #[inline]
+    pub fn ext(&self) -> u32 {
+        self.tag & EXT
+    }
+    pub fn flags(&self) -> u32 {
+        self.tag & (DIR | LINK | CLOUD)
     }
     /// Andere Datei, anderer Ort oder andere Größe? Beide Namen liegen in derselben Arena, aber an
     /// verschiedenen Stellen.
     pub fn differs(&self, o: &Node, arena: &Arena) -> bool {
         (self.name == 0) != (o.name == 0)
-            || (self.size, self.alloc, self.parent, self.mtime, self.attrs) != (o.size, o.alloc, o.parent, o.mtime, o.attrs)
+            || (self.size, self.alloc, self.parent, self.mtime, self.flags()) != (o.size, o.alloc, o.parent, o.mtime, o.flags())
             || self.name != 0 && arena.get(self.name) != arena.get(o.name)
     }
 }
@@ -102,7 +126,7 @@ pub struct Tree {
     dir_ix: Vec<u32>,
     dirs: Vec<DirAgg>,
     kids: Kids,
-    /// Statistik je Endung, Index = `Node::ext`
+    /// Statistik je Endung, Index = `Node::ext()`
     pub exts: Vec<ExtStat>,
     /// Endungen nach Größe, größte zuerst
     pub ext_order: Vec<u32>,
@@ -319,7 +343,7 @@ impl Tree {
     /// Hier hängt ein anderes Laufwerk, sein Inhalt fehlt in diesem Baum. Nicht bei
     /// Windows-Platten, dort heißt dasselbe Bit Verknüpfung.
     pub fn elsewhere(&self, i: u32) -> bool {
-        (cfg!(not(windows)) || self.is_remote()) && self.is_dir(i) && self.nodes[i as usize].attrs & 0x400 != 0
+        (cfg!(not(windows)) || self.is_remote()) && self.is_dir(i) && self.nodes[i as usize].tag & LINK != 0
     }
 
     /// Liegt auf einem Server, also nicht zum Öffnen oder Löschen.
@@ -509,7 +533,7 @@ impl Tree {
                     a = a.wrapping_add(x.alloc);
                     f += 1;
                     m = m.max(x.mtime);
-                    if let Some(e) = p.ext.get_mut(x.ext as usize) {
+                    if let Some(e) = p.ext.get_mut(x.ext() as usize) {
                         e.0 = e.0.wrapping_add(x.size);
                         e.1 = e.1.wrapping_add(x.alloc);
                         e.2 += 1;
@@ -639,7 +663,7 @@ impl Tree {
                 }
             } else {
                 let n = self.nodes[i as usize];
-                if let Some(e) = self.exts.get_mut(n.ext as usize) {
+                if let Some(e) = self.exts.get_mut(n.ext() as usize) {
                     e.size = e.size.saturating_sub(n.size);
                     e.alloc = e.alloc.saturating_sub(n.alloc);
                     e.files = e.files.saturating_sub(1);
@@ -692,7 +716,7 @@ mod tests {
             let (mut w, mut c) = (NameWriter::new(&arena), ExtCache::new(&table, &arena));
             for &(id, parent, name, dir, size) in list {
                 let s = w.push_str(name);
-                nodes[id as usize] = Node { size, alloc: size * 2, parent, name: s.at, mtime: id, attrs: if dir { DIR } else { 0 }, ext: if dir { 0 } else { c.id(s) }, short: 0 };
+                nodes[id as usize] = Node { size, alloc: size * 2, parent, name: s.at, mtime: id, tag: if dir { DIR } else { c.id(s) } };
             }
         }
         let mut t = Tree::new(nodes, arena, table, 5, "C:\\".into());

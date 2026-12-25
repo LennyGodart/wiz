@@ -30,7 +30,7 @@ pub mod walk;
 
 #[cfg(windows)]
 pub use {live::Mark, trail::Trail};
-pub use tree::{Metric, Node, Tree, NONE};
+pub use tree::{Metric, Node, Tree, LINK, NONE};
 
 /// Nur NTFS führt ein Änderungsjournal, sonst liest jeder Scan alles neu.
 #[cfg(not(windows))]

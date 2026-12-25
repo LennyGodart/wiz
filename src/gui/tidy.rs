@@ -413,8 +413,7 @@ impl App {
             if t.is_dir(id) {
                 Sign::Folder.paint(ui.painter(), pos2(x, y1), 15.0, th.folder);
             } else {
-                let k = d.kinds.get(t.nodes[id as usize].ext as usize).copied().unwrap_or(OTHER);
-                chip(ui, x, y1, KINDS[k as usize].1);
+                chip(ui, x, y1, self.color(d, id));
             }
             x += 13.0;
         } else {

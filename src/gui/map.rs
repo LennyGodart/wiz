@@ -138,7 +138,7 @@ struct Draw<'a> {
 
 impl Draw<'_> {
     fn kind(&self, id: u32) -> u8 {
-        self.kinds.get(self.t.nodes[id as usize].ext as usize).copied().unwrap_or(crate::theme::OTHER)
+        self.kinds.get(self.t.nodes[id as usize].ext() as usize).copied().unwrap_or(crate::theme::OTHER)
     }
 
     /// Ein Ordner, den die Suche findet: dann gehört alles darin zu den Treffern.
@@ -151,7 +151,7 @@ impl Draw<'_> {
         let kind = match self.focus {
             Focus::All => true,
             Focus::Kind(x) => x == self.kind(id),
-            Focus::Ext(e) => e == n.ext,
+            Focus::Ext(e) => e == n.ext(),
             Focus::Age(a) => a == age_of(n.mtime, self.now),
         };
         kind && (inside || self.want.as_ref().is_none_or(|w| w.fits(self.t, id, n)))
@@ -371,7 +371,7 @@ mod tests {
         // Größe gilt für die Dateien, nicht für den Ordner darum
         let most = files.iter().copied().max_by_key(|&i| t.weight(i)).unwrap();
         assert_eq!(lit(&format!(">{} bytes", t.weight(most)), Focus::All, t.root), [t.name(most)]);
-        let kind = d.kinds[t.nodes[s.id("ton.mp3") as usize].ext as usize];
+        let kind = d.kinds[t.nodes[s.id("ton.mp3") as usize].ext() as usize];
         assert_eq!(lit("gross", Focus::Kind(kind), t.root), ["ton.mp3"]);
     }
 

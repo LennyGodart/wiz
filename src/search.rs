@@ -128,7 +128,7 @@ pub fn sums(t: &Tree, from: u32) -> Vec<(u64, u64)> {
         .enumerate()
         .filter(|&(i, n)| n.name != 0 && !n.is_dir() && t.dir(n.parent).is_some() && t.is_under(i as u32, from))
         .fold(none, |mut sums, (i, n)| {
-            if let Some(s) = sums.get_mut(n.ext as usize) {
+            if let Some(s) = sums.get_mut(n.ext() as usize) {
                 *s = (s.0 + t.weight(i as u32), s.1 + 1);
             }
             sums

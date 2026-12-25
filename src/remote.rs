@@ -2,7 +2,7 @@
 //! um Erlaubnis und behält das Passwort für sich. Auf dem Server läuft nur `shellport/scan.sh`, das
 //! liest und nichts verändert; installiert wird dort nichts.
 use crate::names::{Arena, ExtCache, ExtTable, NameWriter, Seen};
-use crate::tree::{Node, Tree, DIR};
+use crate::tree::{Node, Tree, DIR, LINK};
 use crate::Progress;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -223,7 +223,6 @@ fn unpack(data: &[u8]) -> String {
 /// Die Stücke der Arbeiter zu einem Baum zusammensetzen. Was die Zeilen bedeuten, steht in `scan.sh`.
 fn build(text: &str, root: &str) -> Option<Tree> {
     const GONE: u32 = u32::MAX;
-    const ELSEWHERE: u32 = 0x400;
     let (arena, table) = (Arena::new(), ExtTable::default());
     let twins = Seen::default();
     let (mut w, mut ec) = (NameWriter::new(&arena).sharing(&twins), ExtCache::new(&table, &arena));
@@ -268,7 +267,7 @@ fn build(text: &str, root: &str) -> Option<Tree> {
                                 counts[parent as usize].1 += 1;
                             }
                             let st = w.push_str(if name.is_empty() { "/" } else { name });
-                            nodes.push(Node { alloc: (n(4)? * 512) as u64, parent, name: st.at, mtime: time(8)?, attrs: DIR, ..Default::default() });
+                            nodes.push(Node { alloc: (n(4)? * 512) as u64, parent, name: st.at, mtime: time(8)?, tag: DIR, ..Default::default() });
                             counts.push((0, 0));
                             left.push([0; 3]);
                             id
@@ -295,7 +294,7 @@ fn build(text: &str, root: &str) -> Option<Tree> {
                 let mut node = Node { parent, name: st.at, ..Default::default() };
                 if kind == "m" {
                     counts[up].1 += 1;
-                    (node.attrs, node.mtime) = (DIR | ELSEWHERE, time(2)?);
+                    (node.tag, node.mtime) = (DIR | LINK, time(2)?);
                 } else {
                     let i = if kind == "f" { 2 } else { 3 };
                     let (alloc, size) = (n(i)? * 512, n(i + 1)?);
@@ -304,7 +303,7 @@ fn build(text: &str, root: &str) -> Option<Tree> {
                     } else {
                         counts[up].0 += 1;
                     }
-                    (node.alloc, node.size, node.mtime, node.ext) = (alloc as u64, size as u64, time(i + 2)?, ec.id(st));
+                    (node.alloc, node.size, node.mtime, node.tag) = (alloc as u64, size as u64, time(i + 2)?, ec.id(st));
                 }
                 nodes.push(node);
                 counts.push((0, 0));

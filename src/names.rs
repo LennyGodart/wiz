@@ -327,6 +327,9 @@ impl<'a> ExtCache<'a> {
     fn lookup(&self, s: Stored) -> u32 {
         let mut g = self.table.inner.lock().unwrap();
         let (map, names) = &mut *g;
+        if names.len() > crate::tree::EXT as usize {
+            return 0; // mehr Nummern haben im Eintrag keinen Platz
+        }
         *map.entry(s.ext).or_insert_with(|| {
             let name = self.arena.raw(s.at).unwrap_or_default();
             names.push(String::from_utf8_lossy(&name[name.len() - s.ext_len.min(name.len())..]).to_ascii_lowercase());

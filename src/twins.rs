@@ -1,5 +1,6 @@
 //! Doppelte Dateien. Erst zählt die Größe, dann Anfang und Ende, zuletzt jedes einzelne Byte.
 //! Dateien, die nur in der Cloud liegen, bleiben unberührt: Lesen würde sie herunterladen.
+use crate::tree::CLOUD;
 use crate::{clean, sys, Progress, Tree};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -13,8 +14,6 @@ use std::time::Instant;
 pub const LEAST: u64 = 1 << 20;
 /// So viele Dateien sind je Vergleich höchstens gleichzeitig offen.
 const MOST: usize = 200;
-/// OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
-const CLOUD: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
 const ENDS: usize = 4096;
 
 /// Dateien mit genau demselben Inhalt.
@@ -84,7 +83,7 @@ impl Search {
             .nodes
             .par_iter()
             .enumerate()
-            .filter(|(_, n)| n.size >= LEAST && n.name != 0 && !n.is_dir() && n.alloc > 0 && n.attrs & CLOUD == 0 && t.dir(n.parent).is_some())
+            .filter(|(_, n)| n.size >= LEAST && n.name != 0 && !n.is_dir() && n.alloc > 0 && n.tag & CLOUD == 0 && t.dir(n.parent).is_some())
             .map(|(i, n)| (n.size, i as u32))
             .collect();
         all.par_sort_unstable();

@@ -1,7 +1,7 @@
 //! Ordner für Ordner lesen: ohne Adminrechte, für einzelne Ordner, Netzlaufwerke, exFAT.
 use crate::names::{Arena, ExtCache, ExtTable, NameWriter, Seen};
 use crate::nodes::Store;
-use crate::tree::{Node, Tree, DIR};
+use crate::tree::{flags, Node, Tree, DIR};
 use crate::sys::{self, Edge};
 use crate::Progress;
 use rayon::prelude::*;
@@ -58,7 +58,7 @@ pub fn scan(root: &Path, prog: &Progress, t0: Instant, method: String) -> Result
     let all = Shared::new(root, prog, &arena, &table, trail.is_some());
     let rs = root.to_string_lossy().into_owned();
     let own = if cfg!(windows) { 0 } else { sys::file_size(&rs).map_or(0, |x| x.1) };
-    all.store.add(&[Node { alloc: own, name: NameWriter::new(&arena).push_str(&rs).at, attrs: DIR, ..Default::default() }]);
+    all.store.add(&[Node { alloc: own, name: NameWriter::new(&arena).push_str(&rs).at, tag: DIR, ..Default::default() }]);
     let top = folder(&rs, 0, &all, None);
     prog.go_on()?;
     crate::prof("Ordner gelesen", t0.elapsed());
@@ -129,7 +129,7 @@ pub(crate) fn folder(path: &str, parent: u32, all: &Shared, known: Option<&dyn F
                 dirs.push((items.len() as u32, id, name.to_string()));
             }
             let (size, alloc, ext) = if dir { (0, alloc, 0) } else { (size, alloc, ec.id(st)) };
-            items.push(Node { size, alloc, parent, name: st.at, mtime, attrs: attrs & !DIR | if dir { DIR } else { 0 }, ext, short: 0 });
+            items.push(Node { size, alloc, parent, name: st.at, mtime, tag: flags(attrs & !DIR) | if dir { DIR } else { ext } });
         });
         (Block { first: all.store.add(items), len: items.len() as u32, ok }, items.iter().map(|n| n.alloc).sum())
     });

@@ -75,7 +75,7 @@ fn check(path: &str, count: usize) -> Result<(), String> {
     use std::collections::HashMap;
     let t = scan(path, &Progress::default())?;
     println!("{} in {:.1} ms", t.method, t.secs * 1e3);
-    let dirs: Vec<u32> = (0..t.nodes.len() as u32).filter(|&i| t.dir(i).is_some() && t.nodes[i as usize].attrs & 0x400 == 0).collect(); // ohne Verknüpfungen
+    let dirs: Vec<u32> = (0..t.nodes.len() as u32).filter(|&i| t.dir(i).is_some() && t.nodes[i as usize].tag & wiz::LINK == 0).collect(); // ohne Verknüpfungen
     let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
     let (mut same, mut size_bad, mut alloc_bad, mut missing, mut links, mut extra, mut locked, mut seen) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     for _ in 0..count {
@@ -195,7 +195,7 @@ fn rescans(path: &str, rounds: usize) -> Result<(), String> {
             continue;
         }
         seen += 1;
-        let same = (a.name == 0) == (b.name == 0) && (a.size, a.alloc, a.parent, a.attrs) == (b.size, b.alloc, b.parent, b.attrs) && t.arena.get(a.name) == full.arena.get(b.name);
+        let same = (a.name == 0) == (b.name == 0) && (a.size, a.alloc, a.parent, a.flags()) == (b.size, b.alloc, b.parent, b.flags()) && t.arena.get(a.name) == full.arena.get(b.name);
         if !same {
             bad += 1;
             if bad <= 12 {

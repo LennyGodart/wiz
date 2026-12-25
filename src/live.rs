@@ -7,7 +7,7 @@ use crate::mft::Volume;
 use crate::names::{Arena, ExtCache, ExtTable, NameWriter};
 use crate::ntfs::{self, u32le, u64le};
 use crate::nodes::Nodes;
-use crate::tree::{Node, DIR};
+use crate::tree::{flags, Node, DIR, SHORT};
 use rayon::prelude::*;
 use std::collections::HashSet;
 
@@ -164,9 +164,7 @@ fn fetch(d: &Device, ev: &Event, v: &Volume, id: u32, w: &mut NameWriter, ec: &m
         parent,
         name: st.at,
         mtime: p.mtime,
-        attrs: p.attrs | if p.is_dir { DIR } else { 0 },
-        ext: if p.is_dir { 0 } else { ec.id(st) },
-        short: short as u32,
+        tag: flags(p.attrs) | if short { SHORT } else { 0 } | if p.is_dir { DIR } else { ec.id(st) },
     })
 }
 

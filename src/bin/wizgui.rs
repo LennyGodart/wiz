@@ -1065,8 +1065,8 @@ impl App {
                 n.name != 0
                     && match focus {
                         Focus::All => want.dirs || !n.is_dir(),
-                        Focus::Kind(k) => !n.is_dir() && d.kinds.get(n.ext as usize).copied().unwrap_or(OTHER) == k,
-                        Focus::Ext(e) => !n.is_dir() && n.ext == e,
+                        Focus::Kind(k) => !n.is_dir() && d.kinds.get(n.ext() as usize).copied().unwrap_or(OTHER) == k,
+                        Focus::Ext(e) => !n.is_dir() && n.ext() == e,
                         Focus::Age(a) => !n.is_dir() && age_of(n.mtime, now) == a,
                     }
                     && (q.is_empty() || want.fits(t, i as u32, n))
@@ -1206,7 +1206,7 @@ impl App {
     /// Farbe einer Datei, in Listen wie auf der Karte.
     fn color(&self, d: &Data, id: u32) -> Color32 {
         let n = &d.tree.nodes[id as usize];
-        if self.aged { AGES[age_of(n.mtime, theme::now()) as usize].1 } else { KINDS[d.kinds.get(n.ext as usize).copied().unwrap_or(OTHER) as usize].1 }
+        if self.aged { AGES[age_of(n.mtime, theme::now()) as usize].1 } else { KINDS[d.kinds.get(n.ext() as usize).copied().unwrap_or(OTHER) as usize].1 }
     }
 
     /// Das ganze Laufwerk als Lineal: jede Dateiart (oder jedes Alter) ein Abschnitt, darunter die Skala, rechts der freie Platz.

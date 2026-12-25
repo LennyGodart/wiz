@@ -8,7 +8,7 @@ use crate::live::{self, Live};
 use crate::names::{Arena, ExtCache, ExtTable, NameWriter, Seen};
 use crate::nodes::Nodes;
 use crate::ntfs::{self, u32le, u64le, Geometry};
-use crate::tree::{Node, Ptr, Tree, DIR};
+use crate::tree::{flags, Node, Ptr, Tree, DIR, READ, SHORT};
 use crate::{prof, Progress};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -291,9 +291,7 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
                     parent,
                     name,
                     mtime: p.mtime,
-                    attrs: p.attrs | if p.is_dir { DIR } else { 0 },
-                    ext,
-                    short: p.short as u32,
+                    tag: flags(p.attrs) | READ | if p.short { SHORT } else { 0 } | if p.is_dir { DIR } else { ext },
                 };
                 // jeder Auftrag deckt eigene Einträge ab, also schreibt hier nur ein Thread
                 unsafe { out.at(id as usize).write(node) };
@@ -324,16 +322,16 @@ fn read_all(v: &Volume, lay: &Layout, arena: &Arena, table: &ExtTable, prog: &Pr
     rests.sort_unstable_by_key(|r| r.rec);
     for r in rests {
         let Some(n) = nodes.get_mut(r.base as usize) else { continue };
-        if n.mtime == 0 && n.attrs == 0 {
+        if n.tag & READ == 0 {
             continue; // Haupteintrag fehlt: sonst entstünde eine Datei, die es nicht gibt
         }
         n.alloc += r.alloc;
         if let Some(s) = r.size.filter(|_| !n.is_dir()) {
             n.size = s;
         }
-        if let Some((parent, name, ext)) = r.name.filter(|_| n.name == 0 || n.short == 1 && !r.short) {
-            (n.parent, n.name, n.short) = (parent, name, r.short as u32);
-            n.ext = if n.is_dir() { 0 } else { ext };
+        if let Some((parent, name, ext)) = r.name.filter(|_| n.name == 0 || n.tag & SHORT != 0 && !r.short) {
+            (n.parent, n.name) = (parent, name);
+            n.tag = n.flags() | READ | if r.short { SHORT } else { 0 } | if n.is_dir() { 0 } else { ext };
         }
     }
     let mut known = known.into_inner().unwrap();
@@ -462,7 +460,7 @@ mod tests {
         fn node(id: u32, disk: &Disk, w: &mut NameWriter, c: &mut ExtCache) -> Node {
             let Some((parent, name, dir, size)) = disk.get(&id) else { return Node::default() };
             let s = w.push_str(name);
-            Node { size: *size, alloc: size * 2, parent: *parent, name: s.at, mtime: id, attrs: if *dir { DIR } else { 0 }, ext: if *dir { 0 } else { c.id(s) }, short: 0 }
+            Node { size: *size, alloc: size * 2, parent: *parent, name: s.at, mtime: id, tag: if *dir { DIR } else { c.id(s) } }
         }
         fn show(t: &Tree) -> Vec<(String, u64, u64, usize)> {
             let mut v: Vec<_> = (0..t.nodes.len() as u32).filter(|&i| t.dir(t.nodes[i as usize].parent).is_some() && t.exists(i)).map(|i| (t.label(i), t.size(i), t.alloc(i), t.kids(i).len())).collect();

@@ -239,7 +239,7 @@ pub fn find(t: &Tree, now: u32) -> Vec<Group> {
         // im Papierkorb hat jeder Benutzer seinen eigenen Ordner, und `$I…` sind nur die Notizen zu `$R…`
         let bin = cfg!(windows) && p.name == BIN.0;
         let mine = |i: &u32| !bin || t.name(t.nodes[*i as usize].parent) == sys::sid() && t.name(*i).starts_with("$R");
-        let kind = |i: &u32| p.ext.is_empty() || !t.is_dir(*i) && p.ext.iter().any(|e| t.exts.get(t.nodes[*i as usize].ext as usize).is_some_and(|x| x.name == *e));
+        let kind = |i: &u32| p.ext.is_empty() || !t.is_dir(*i) && p.ext.iter().any(|e| t.exts.get(t.nodes[*i as usize].ext() as usize).is_some_and(|x| x.name == *e));
         let ids = p.at.iter().flat_map(|at| locate(t, at)).filter(|i| old(i) && kind(i) && mine(i) && taken.insert(*i)).collect();
         groups.push(Group { name: p.name, hint: p.hint, how: p.how, ids, sum: 0 });
     }
@@ -377,7 +377,7 @@ mod tests {
                 let (mut w, mut c) = (NameWriter::new(&arena), ExtCache::new(&table, &arena));
                 for &(id, parent, name, size, mtime) in list {
                     let s = w.push_str(name);
-                    nodes[id as usize] = Node { size, alloc: size, parent, name: s.at, mtime, attrs: if size == 0 { DIR } else { 0 }, ext: if size == 0 { 0 } else { c.id(s) }, short: 0 };
+                    nodes[id as usize] = Node { size, alloc: size, parent, name: s.at, mtime, tag: if size == 0 { DIR } else { c.id(s) } };
                 }
             }
             let mut t = Tree::new(nodes, arena, table, 1, root.into());
