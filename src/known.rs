@@ -2,7 +2,7 @@
 use crate::Tree;
 use std::path::Component;
 
-const PAGING: (&str, bool, &str) = ("/pagefile.sys", false, "Auslagerungsdatei von Windows. Einstellbar in den erweiterten Systemeinstellungen unter „Virtueller Arbeitsspeicher“");
+const PAGING: (&str, bool, &str) = ("/pagefile.sys", false, "Erweiterter Arbeitsspeicher von Windows, per Rechtsklick einstellbar");
 const RESTORE: (&str, bool, &str) = ("/System Volume Information", true, "Wiederherstellungspunkte von Windows. Einstellbar unter „Computerschutz“");
 
 /// Mit `/` vorn ab der Wurzel des Laufwerks, sonst überall. `*` steht für jeden Namen, `|` trennt

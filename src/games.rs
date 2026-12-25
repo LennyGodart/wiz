@@ -94,7 +94,7 @@ impl Libraries {
         let p = Path::new(folder);
         let name = p.file_name()?;
         let lib = p.parent().filter(|c| c.file_name().is_some_and(|n| n.eq_ignore_ascii_case("common")))?.parent()?;
-        self.0.entry(lib.into()).or_insert_with(|| noted(lib)).iter().filter(|g| name.eq_ignore_ascii_case(&g.dir)).max_by_key(|g| (g.played, g.since)).cloned()
+        self.0.entry(lib.into()).or_insert_with(|| noted(lib)).iter().filter(|g| name.eq_ignore_ascii_case(&g.dir)).max_by_key(|g| g.played.max(g.since)).cloned()
     }
 }
 
@@ -207,6 +207,12 @@ mod tests {
         put("libraryfolders.vdf", text("74", "\t\"installdir\"\t\t\"Nein\"\n"));
         // zwei Einträge für denselben Ordner: der alte zählt nicht
         assert_eq!(Libraries::default().find(d.join("common/Gross").to_str().unwrap()).unwrap().app, 70);
+        // neu installiert und noch nie gespielt ist neuer als vor Jahren gespielt
+        if cfg!(windows) {
+            put("appmanifest_75.acf", text("75", "\t\"installdir\"\t\t\"Gross\"\n\t\"LastPlayed\"\t\t\"0\"\n"));
+            assert_eq!(Libraries::default().find(d.join("common/Gross").to_str().unwrap()).unwrap().app, 75);
+            std::fs::remove_file(d.join("appmanifest_75.acf")).unwrap();
+        }
         std::fs::remove_file(d.join("appmanifest_69.acf")).unwrap();
         let mut all = noted(&d);
         all.sort_by_key(|g| g.app);

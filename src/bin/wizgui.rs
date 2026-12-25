@@ -363,7 +363,7 @@ impl Proof {
     fn holds(&self, path: &str, stop: &AtomicBool) -> bool {
         match self {
             Proof::Twin(size, mine, keep, theirs) => twins::both((path, mine), (keep, theirs), *size, stop),
-            Proof::Archive(z) => z.still(path),
+            Proof::Archive(z) => z.still(path, stop),
             Proof::Old(days) => clean::rested(path, *days),
         }
     }

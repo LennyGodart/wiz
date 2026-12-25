@@ -36,7 +36,7 @@ pub struct Twin {
     pub mtime: u32,
     /// Prüfsumme des Pfads. Nach einem Rescan kann die Nummer einer anderen Datei gehören
     place: u64,
-    /// `sys::touched`, kurz bevor sie gelesen wurde
+    /// `sys::touched`, kurz bevor sie gelesen wurde. 0: unbekannt
     touched: i64,
 }
 
@@ -299,11 +299,11 @@ fn still(path: &str, size: u64, mtime: u32) -> bool {
 
 /// Sind beide noch gleich, und wirklich zwei Dateien statt zwei Wege zur selben? Manche Programme stellen nach
 /// dem Schreiben das alte Datum wieder ein (VeraCrypt bei seinen Containern). Wurde seit der Suche eine der
-/// beiden angefasst, wird darum noch einmal verglichen.
+/// beiden angefasst oder lässt sich das nicht sagen, wird darum noch einmal verglichen.
 pub fn both(a: (&str, &Twin), b: (&str, &Twin), size: u64, stop: &AtomicBool) -> bool {
     [a, b].iter().all(|x| still(x.0, size, x.1.mtime))
         && matches!((sys::file_id(a.0), sys::file_id(b.0)), (Some(x), Some(y)) if x != y)
-        && ([a, b].iter().all(|x| sys::touched(x.0) == x.1.touched) || same([a, b].map(|x| One { id: x.1.id, mtime: x.1.mtime, path: x.0.into() }), size, stop))
+        && ([a, b].iter().all(|x| x.1.touched != 0 && sys::touched(x.0) == x.1.touched) || same([a, b].map(|x| One { id: x.1.id, mtime: x.1.mtime, path: x.0.into() }), size, stop))
 }
 
 /// Byte für Byte derselbe Inhalt?
@@ -524,6 +524,20 @@ mod tests {
         assert_eq!(got, [vec!["film (2).mp4", "film.mp4", "Kopie von film.mp4"], vec!["eins", "zwei"]]);
         assert_eq!((found.sets[0].spare(), found.skipped), (2 * N as u64, 0));
         assert_eq!(prog.done.load(Relaxed), prog.total.load(Relaxed));
+
+        // Ein USB-Stick sagt nicht, wann zuletzt geschrieben wurde: dann zählt der Inhalt
+        let blind = |p: &str| {
+            let p = top.join(p).display().to_string();
+            assert_ne!(sys::touched(&p), 0);
+            (Twin { touched: 0, ..Twin::new(0, &p, unix(&fs::metadata(&p).unwrap())) }, p)
+        };
+        let ((a, x), (b, y)) = (blind("d/eins"), blind("d/zwei"));
+        let equal = || both((&x, &a), (&y, &b), N as u64, &AtomicBool::new(false));
+        assert!(equal());
+        let when = fs::metadata(&y).unwrap().modified().unwrap();
+        put("d/zwei", N / 2, N);
+        File::options().write(true).open(&y).unwrap().set_modified(when).unwrap();
+        assert!(!equal());
 
         // seit dem Scan verändert, verschwunden, gestoppt
         put("b/Kopie von film.mp4", 5, N);

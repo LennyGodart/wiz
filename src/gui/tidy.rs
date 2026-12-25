@@ -233,8 +233,14 @@ impl Tidy {
         }
     }
 
+    /// Wovon es den Inhalt noch einmal gibt: doppelte Dateien und ausgepackte Archive.
+    fn spare(&self) -> HashSet<u32> {
+        self.whose.keys().copied().chain(self.found.iter().flat_map(|f| f.archives.iter().map(|z| z.file.id))).collect()
+    }
+
     /// Der Baum ist derselbe, aber einzelnes darin hat sich geändert.
     pub fn refresh(&mut self, t: &Tree) {
+        let was = self.spare();
         self.groups = None;
         self.forget_games();
         self.marks.retain(|&i| t.exists(i));
@@ -244,6 +250,9 @@ impl Tidy {
             f.archives.retain(|z| z.here(t));
         }
         self.arrange(Some(t));
+        // Angekreuzt, weil es das noch einmal gab: Auch wenn es in einer anderen Gruppe steht, gilt der Grund nicht mehr
+        let still = self.spare();
+        self.marks.retain(|i| !was.contains(i) || still.contains(i));
     }
 
     /// `found` ist neu oder kleiner geworden.
@@ -1236,6 +1245,24 @@ mod tests {
         write(&s, &[5]);
         ask(&mut s);
         assert_eq!(left(&s), 1);
+    }
+
+    /// Angekreuzt als doppelt, dann verschwindet die andere: Auch wenn die Datei noch in einer anderen Gruppe steht,
+    /// etwa als alte Installationsdatei, ist sie jetzt die letzte und nicht mehr angekreuzt.
+    #[test]
+    fn haekchen_nur_solange_es_doppelt_ist() {
+        let mut s = pair("grundweg");
+        std::fs::write(s.dir.join("allein"), "1").unwrap();
+        s.key(K::F5);
+        s.settle();
+        search(&mut s);
+        let (copy, alone, d) = (s.app.tidy.sets()[0].files[1].id, s.id("allein"), s.app.data.clone().unwrap());
+        s.app.tidy.marks = [copy, alone].into();
+        s.app.tidy.refresh(&d.tree);
+        assert_eq!(s.app.tidy.marks, [copy, alone].into());
+        s.app.tidy.found.as_mut().unwrap().sets[0].files.remove(0);
+        s.app.tidy.refresh(&d.tree);
+        assert_eq!(s.app.tidy.marks, [alone].into());
     }
 
     /// Wild ankreuzen, auf- und zuklappen, dazwischen verschwinden Dateien: Von jedem Inhalt bleibt immer

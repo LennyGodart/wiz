@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// Ein ZIP-Verzeichnis, das größer ist, liest wiz nicht: Es käme ganz in den Arbeitsspeicher.
 const ROOM: u64 = 32 << 20;
@@ -28,6 +28,8 @@ pub struct Archive {
     top: String,
     /// Größe und Änderung aller ausgepackten Dateien zusammen, als Prüfsumme
     seal: u64,
+    /// Fällt daran jede Änderung auf? Sonst wird vor dem Löschen noch einmal alles gelesen
+    sure: bool,
 }
 
 impl Archive {
@@ -37,10 +39,12 @@ impl Archive {
     }
 
     /// Direkt vor dem Löschen: das Archiv noch dasselbe, und der ganze Inhalt noch so da wie bei der Suche?
-    /// Gelesen werden dafür nur die Namen im Archiv.
-    pub fn still(&self, path: &str) -> bool {
+    /// Gelesen werden dafür meistens nur die Namen im Archiv.
+    pub fn still(&self, path: &str, stop: &AtomicBool) -> bool {
         let one = One { id: self.file.id, mtime: self.file.mtime, path: path.into() };
-        open(&one, self.size, false).and_then(|f| seal(&self.base, &list(f, self.size, |_| true)?)) == Some(self.seal)
+        let Some(all) = open(&one, self.size, false).and_then(|f| list(f, self.size, |_| true)) else { return false };
+        let equal = |e: &Entry| !stop.load(Relaxed) && crc(&self.base.join(&e.path), e.size, &|_| ()) == Some(e.crc);
+        seal(&self.base, &all).is_some_and(|s| s.0 == self.seal) && (self.sure || all.par_iter().with_max_len(8).all(equal))
     }
 }
 
@@ -66,7 +70,7 @@ pub(super) struct Likely {
     size: u64,
     all: Vec<Entry>,
     base: PathBuf,
-    seal: u64,
+    seal: (u64, bool),
 }
 
 impl Likely {
@@ -106,7 +110,7 @@ pub(super) fn check(z: Likely, prog: &Progress) -> Option<Archive> {
     let big = z.all.iter().max_by_key(|e| e.size)?;
     // im Baum stehen die Pfade so, wie Windows sie schreibt
     let top = z.base.join(big.path.replace('/', std::path::MAIN_SEPARATOR_STR)).display().to_string();
-    Some(Archive { file: Twin::new(z.one.id, &z.one.path, z.one.mtime), size: z.size, files: z.all.len() as u64, base: z.base, top, seal: z.seal })
+    Some(Archive { file: Twin::new(z.one.id, &z.one.path, z.one.mtime), size: z.size, files: z.all.len() as u64, base: z.base, top, seal: z.seal.0, sure: z.seal.1 })
 }
 
 /// Nur echte Dateien, die ganz auf dieser Platte liegen: Was in der Cloud liegt, lüde das Lesen herunter.
@@ -123,17 +127,19 @@ pub(crate) fn local(p: &Path) -> Option<std::fs::Metadata> {
     Some(m)
 }
 
-/// `None`, sobald eine Datei fehlt oder anders groß ist.
-fn seal(base: &Path, all: &[Entry]) -> Option<u64> {
-    let mut h = DefaultHasher::new();
+/// Die Prüfsumme und ob sie jede Änderung verrät. `None`, sobald eine Datei fehlt oder anders groß ist.
+fn seal(base: &Path, all: &[Entry]) -> Option<(u64, bool)> {
+    let (mut h, mut sure) = (DefaultHasher::new(), true);
     for e in all {
         let path = base.join(&e.path);
         let m = local(&path).filter(|m| m.len() == e.size)?;
         let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         h.write_u128(at);
-        h.write_i64(sys::touched(path.to_str()?));
+        let touched = sys::touched(path.to_str()?);
+        h.write_i64(touched);
+        sure &= touched != 0;
     }
-    Some(h.finish())
+    Some((h.finish(), sure))
 }
 
 /// `more` zählt mit.
@@ -481,15 +487,27 @@ mod tests {
         assert_eq!(all.len() - got.len(), cfg!(windows) as usize);
         assert_eq!(got, ["a (12).zip", "a.zip", "b.zip", "c.zip", "g.rar", "x.ZIP"]);
         assert!(all.iter().all(|z| z.here(&t)), "steht gleich wieder nicht mehr in der Liste");
-        assert!(all.iter().all(|z| z.files == 3 && z.here(&t) && z.still(&t.label(z.file.id))));
+        let go = AtomicBool::new(false);
+        assert!(all.iter().all(|z| z.files == 3 && z.here(&t) && z.still(&t.label(z.file.id), &go)));
+
+        // Wo sich nicht sagen lässt, wann zuletzt geschrieben wurde, zählt der Inhalt
+        let mut blind = all.iter().find(|z| t.name(z.file.id) == "g.rar").unwrap().clone();
+        let path = t.label(blind.file.id);
+        put("rar/g/Bilder/Übung.txt", b"hallO");
+        blind.seal = seal(&blind.base, &list(fs::File::open(&path).unwrap(), blind.size, |_| true).unwrap()).unwrap().0;
+        assert!(blind.sure && blind.still(&path, &go));
+        blind.sure = false;
+        assert!(!blind.still(&path, &go));
+        put("rar/g/Bilder/Übung.txt", b"hallo");
+        let (t, all) = find();
 
         // nach der Suche geändert, gelöscht, ZIP erneuert
         put("eigener/a/leer", b"");
         fs::File::options().write(true).open(top.join("eigener/a/leer")).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
         fs::remove_dir_all(top.join("lang/b/Bilder")).unwrap();
-        assert!(all.iter().any(|z| t.name(z.file.id) == "g.rar" && z.still(&t.label(z.file.id))));
+        assert!(all.iter().any(|z| t.name(z.file.id) == "g.rar" && z.still(&t.label(z.file.id), &go)));
         put("rar/g/Bilder/Übung.txt", b"hallO");
-        let ok = |name: &str| all.iter().find(|z| t.name(z.file.id) == name).is_some_and(|z| z.still(&t.label(z.file.id)));
+        let ok = |name: &str| all.iter().find(|z| t.name(z.file.id) == name).is_some_and(|z| z.still(&t.label(z.file.id), &go));
         assert_eq!(["a.zip", "b.zip", "c.zip", "x.ZIP", "g.rar"].map(ok), [false, false, true, true, false]);
         fs::remove_file(top.join("selber/x.ZIP")).unwrap();
         fs::remove_file(top.join("mac/c/groß.bin")).unwrap();

@@ -40,6 +40,7 @@ extern "system" {
     fn GlobalMemoryStatusEx(state: *mut c_void) -> i32;
     fn GetLogicalDriveStringsW(len: u32, out: *mut u16) -> u32;
     fn GetDiskFreeSpaceExW(root: *const u16, mine: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    fn GetVolumeInformationByHandleW(h: isize, name: *mut u16, nlen: u32, serial: *mut u32, maxc: *mut u32, flags: *mut u32, fs: *mut u16, fslen: u32) -> i32;
     fn GetVolumeInformationW(root: *const u16, name: *mut u16, nlen: u32, serial: *mut u32, maxc: *mut u32, flags: *mut u32, fs: *mut u16, fslen: u32) -> i32;
     fn GetCurrentProcess() -> isize;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
@@ -446,8 +447,10 @@ fn open_shared(path: &str, access: u32, share: u32, flags: u32) -> Option<Handle
     let h = unsafe { CreateFileW(long(path).as_ptr(), access, share, null(), 3, 0x0200_0000 | flags, 0) };
     (h != -1).then_some(Handle(h))
 }
-/// So darf der Pfad auch länger als 260 Zeichen sein, und Namen wie „nul“ sind nichts Besonderes.
+/// So darf der Pfad auch länger als 260 Zeichen sein, und Namen wie „nul“ sind nichts Besonderes. Schräge
+/// Striche deutet Windows dann nicht mehr um.
 pub fn exact(path: &str) -> String {
+    let path = &path.replace('/', "\\");
     if path.starts_with(r"\\?\") || path.starts_with(r"\\.\") {
         path.to_owned()
     } else if let Some(unc) = path.strip_prefix(r"\\") {
@@ -489,11 +492,15 @@ pub fn file_id(path: &str) -> Option<(u64, u64)> {
     id_of(&open_existing(path, 0x80, 0)?)
 }
 /// Wann an der Datei zuletzt irgendetwas geschrieben oder umgestellt wurde. Anders als das Änderungsdatum
-/// setzt das kein Programm zurück. 0: Das Dateisystem führt es nicht.
+/// setzt das kein Programm zurück. 0: Darauf ist hier kein Verlass. USB-Sticks führen es nicht, und viele
+/// Netzlaufwerke nennen einfach das Änderungsdatum.
 pub fn touched(path: &str) -> i64 {
-    let mut o = [0i64; 5]; // FILE_BASIC_INFO
-    let ok = open_existing(path, 0x80, 0).is_some_and(|h| unsafe { GetFileInformationByHandleEx(h.0, 0, o.as_mut_ptr().cast(), 40) } != 0);
-    if ok { o[3] } else { 0 }
+    let (mut o, mut flags, nul) = ([0i64; 5], 0, std::ptr::null_mut()); // FILE_BASIC_INFO
+    let ok = open_existing(path, 0x80, 0).is_some_and(|h| unsafe {
+        GetFileInformationByHandleEx(h.0, 0, o.as_mut_ptr().cast(), 40) != 0 && GetVolumeInformationByHandleW(h.0, nul, 0, nul.cast(), nul.cast(), &mut flags, nul, 0) != 0
+    });
+    // wer ein Änderungsjournal kann (NTFS, ReFS), führt auch diese Zeit
+    if ok && flags & 0x0200_0000 != 0 { o[3] } else { 0 }
 }
 fn id_of(h: &Handle) -> Option<(u64, u64)> {
     let mut o = [0u64; 3]; // FILE_ID_INFO
@@ -741,7 +748,7 @@ mod tests {
     #[test]
     fn lange_pfade_auch_im_netz() {
         let is = |p: &str| String::from_utf16(&long(p)).unwrap();
-        for (p, want) in [(r"C:\a", "\\\\?\\C:\\a\0"), (r"\\server\frei\a", "\\\\?\\UNC\\server\\frei\\a\0"), (r"\\?\C:\a", "\\\\?\\C:\\a\0"), (r"\\.\C:", "\\\\.\\C:\0")] {
+        for (p, want) in [(r"C:\a", "\\\\?\\C:\\a\0"), (r"\\server\frei\a", "\\\\?\\UNC\\server\\frei\\a\0"), (r"\\?\C:\a", "\\\\?\\C:\\a\0"), (r"\\.\C:", "\\\\.\\C:\0"), (r"C:\a/b", "\\\\?\\C:\\a\\b\0")] {
             assert_eq!(is(p), want);
         }
     }
