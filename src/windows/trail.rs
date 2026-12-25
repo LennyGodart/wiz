@@ -40,6 +40,8 @@ pub struct Trail {
     /// Offene Dateien und ihr Ordner: Weiteres Wachsen meldet Windows erst beim Schließen. None =
     /// noch nicht nachgesehen.
     open: Option<HashMap<u64, u64>>,
+    /// frei gewordene Knoten für das nächste Mal
+    free: Vec<u32>,
 }
 
 /// Eine Meldung: Datei, ihr Ordner, Position im Journal, ist die Datei danach geschlossen?
@@ -124,7 +126,7 @@ impl Trail {
             return None; // hinter einer Verknüpfung auf ein anderes Laufwerk
         }
         let [journal, _, next] = query(&open(&disk).ok()?).ok()?;
-        Some(Trail { disk, journal, next, top: id, again: vec![], shut: HashSet::new(), dirs: vec![(id, 0)], open: None })
+        Some(Trail { disk, journal, next, top: id, again: vec![], shut: HashSet::new(), dirs: vec![(id, 0)], open: None, free: vec![] })
     }
 
     /// Die übrigen gelesenen Ordner: (Kennung, Knoten), und welche davon sich nicht lesen ließen
@@ -243,7 +245,7 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, shut,
     let root = t.root;
     let (nodes, arena, kids) = t.raw();
     let mut count = 0u64;
-    let mut free: Vec<u32> = Vec::new();
+    let mut free = std::mem::take(&mut trail.free);
     // ein Bit je Knoten: Ordner, die es nicht mehr gibt
     let mut lost = vec![0u64; nodes.len() / 64 + 1];
     holes.iter().for_each(|&i| lost[i as usize / 64] |= 1 << (i % 64));
@@ -363,8 +365,8 @@ pub fn apply(t: &mut Tree, News { read, items, names: aside, fresh, holes, shut,
         known.sort();
         known.dedup(); // eine frei gewordene Nummer, die wieder ein Ordner ist
     }
-    (trail.next, trail.open) = (next, Some(open));
-    drop((kids, items, aside));
+    (trail.next, trail.open, trail.free) = (next, Some(open), free);
+    drop((names, kids, items, aside));
     prof("  eingearbeitet", t0.elapsed());
 
     t.known = known;
@@ -399,6 +401,28 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    /// Etwas baut ständig neu, und wiz ist die ganze Zeit offen: Die Liste darf davon nicht wachsen.
+    #[test]
+    fn waechst_nicht_mit_jeder_runde() {
+        let top = std::env::temp_dir().join(format!("wiz-runden-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(&top).unwrap();
+        fs::write(top.join("bleibt"), "x").unwrap();
+        let prog = Progress::default();
+        let mut t = crate::scan(top.to_str().unwrap(), &prog).unwrap();
+        for i in 0..20 {
+            fs::create_dir_all(top.join("bau/tief")).unwrap();
+            (0..50).for_each(|k| fs::write(top.join(format!("bau/tief/{i} {k}.o")), "x").unwrap());
+            rescan(&mut t, &prog);
+            assert_eq!(t.dir(t.root).unwrap().files, 51);
+            fs::remove_dir_all(top.join("bau")).unwrap();
+            rescan(&mut t, &prog);
+            assert_eq!(t.dir(t.root).unwrap().files, 1);
+        }
+        assert!(t.nodes.len() < 70, "{} Einträge", t.nodes.len());
+        fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]

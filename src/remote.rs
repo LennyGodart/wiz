@@ -346,6 +346,7 @@ fn build(text: &str, root: &str) -> Option<Tree> {
         counts.push((l[2] as u32, 0));
         nodes.push(Node { size: l[1].max(0) as u64, alloc: l[0].max(0) as u64, parent: i as u32, name: st.at, ..Default::default() });
     }
+    drop(w);
     let mut t = Tree::new(nodes, arena, table, 0, root.into());
     t.counts = Some(counts);
     t.finish();

@@ -41,6 +41,9 @@ pub(crate) mod space {
 pub struct Arena {
     base: *mut u8,
     next: AtomicUsize,
+    /// angefangene Blöcke (Anfang, Ende) von Schreibern, die fertig sind: Dort geht es weiter, sonst kostet
+    /// jedes F5 einen ganzen Block für vielleicht einen neuen Namen
+    spare: Mutex<Vec<(usize, usize)>>,
     /// für jede Arena eine andere; die Adresse taugt dafür nicht, die nächste kann dieselbe haben
     pub id: u64,
 }
@@ -62,7 +65,7 @@ impl Arena {
         let base = space::reserve(CAP);
         assert!(!base.is_null(), "kein Adressraum für Namen");
         static COUNT: AtomicU64 = AtomicU64::new(1);
-        Arena { base, next: AtomicUsize::new(0), id: COUNT.fetch_add(1, Relaxed) }
+        Arena { base, next: AtomicUsize::new(0), spare: Mutex::default(), id: COUNT.fetch_add(1, Relaxed) }
     }
 
     /// `len` Bytes (auf volle Blöcke gerundet) belegen; liefert die Position.
@@ -148,6 +151,14 @@ impl Seen {
     }
 }
 
+impl Drop for NameWriter<'_> {
+    fn drop(&mut self) {
+        if self.pos + Self::ROOM <= self.end {
+            self.arena.spare.lock().unwrap().push((self.pos, self.end));
+        }
+    }
+}
+
 /// Schreibkopf eines Threads in der Arena.
 pub struct NameWriter<'a> {
     arena: &'a Arena,
@@ -164,24 +175,29 @@ impl<'a> NameWriter<'a> {
     }
 
     /// Gleiche Namen nur einmal ablegen.
-    pub fn sharing(self, seen: &'a Seen) -> Self {
-        NameWriter { seen: Some(seen), ..self }
+    pub fn sharing(mut self, seen: &'a Seen) -> Self {
+        self.seen = Some(seen);
+        self
     }
 
-    /// An einer Stelle weiterschreiben, die vorher `position` geliefert hat.
+    /// An einer Stelle weiterschreiben, die vorher `pause` geliefert hat.
     pub fn resume(arena: &'a Arena, pos: usize, end: usize) -> Self {
         NameWriter { arena, seen: None, pos, end }
     }
-    pub fn position(&self) -> (usize, usize) {
-        (self.pos, self.end)
+    pub fn pause(self) -> (usize, usize) {
+        let at = (self.pos, self.end);
+        std::mem::forget(self); // sonst schriebe dort bald noch jemand
+        at
     }
 
     #[inline]
     fn room(&mut self) -> &'a mut [u8] {
         if self.pos + Self::ROOM > self.end {
-            let at = self.arena.grab(BLOCK);
-            self.pos = at.max(2); // Position 0 heißt „kein Name“
-            self.end = at + BLOCK;
+            let begun = self.arena.spare.lock().unwrap().pop();
+            (self.pos, self.end) = begun.unwrap_or_else(|| {
+                let at = self.arena.grab(BLOCK);
+                (at.max(2), at + BLOCK) // Position 0 heißt „kein Name“
+            });
         }
         unsafe { self.arena.slice_mut(self.pos, Self::ROOM) }
     }
@@ -341,6 +357,15 @@ impl<'a> ExtCache<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// wiz bleibt tagelang offen: Ein neuer Name darf nicht jedes Mal einen ganzen Block kosten.
+    #[test]
+    fn angefangene_bloecke_weiterschreiben() {
+        let a = Arena::new();
+        let all: Vec<u32> = (0..3000).map(|i| NameWriter::new(&a).push_str(&format!("datei {i}.txt")).at).collect();
+        assert!(all.iter().enumerate().all(|(i, &at)| a.get(at) == format!("datei {i}.txt")));
+        assert!(a.next.load(Relaxed) <= 2 * BLOCK, "{} Blöcke", a.next.load(Relaxed) / BLOCK);
+    }
 
     #[test]
     fn namen_und_endungen() {

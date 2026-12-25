@@ -189,7 +189,7 @@ fn list(path: &str, parent: u32, all: &Shared, known: Option<&dyn Fn(u64, &str) 
         });
         (Block { first: all.store.add(items), len: items.len() as u32, ok, when }, items.iter().map(|n| n.alloc).sum())
     });
-    let (p, e) = w.position();
+    let (p, e) = w.pause();
     SPOT.set((key, p, e));
     all.prog.done.fetch_add(block.len as u64, Relaxed);
     all.prog.room.fetch_add(room, Relaxed);
