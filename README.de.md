@@ -85,7 +85,7 @@ wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt 
 - **Listen:** Ordnerbaum, alle Dateien, Endungen. Zeigt die Karte einen Ordner, lassen sich Dateien und Endungen mit einem Haken auf ihn begrenzen. „Größte Dateien darin“ im Menü der rechten Maustaste macht beides auf einmal. Ein Klick auf einen Spaltenkopf sortiert, ein zweiter dreht um. Strg und Umschalt wählen mehrere Einträge aus, auch auf der Karte, zum Löschen oder Kopieren der Pfade auf einmal.
 - **Zeile unten:** voller Pfad, Größe und Datum. Bei Bekanntem steht dabei, was es ist, zum Beispiel bei `pagefile.sys`, `WinSxS` oder allem, was der Reiter „Aufräumen“ kennt.
 - **Suche:** Teile des Namens oder `*.mp4`, Groß und Klein ist egal. `*.mp4 | *.mkv` findet beides, `!steamapps` lässt alles aus, was so heißt oder in einem solchen Ordner liegt. Dazu Größe und Alter: `*.mp4 >1 GB`, `<10 MB`, `>1 Jahr` (seitdem nicht geändert), `<7 Tage` (in dieser Zeit geändert). Der Pfeil im Suchfeld zeigt Beispiele zum Anklicken.
-- **Aufräumen:** was meistens weg kann, nach Gruppen: Papierkorb mit altem Namen und Ort, temporäre Dateien, Zwischenspeicher von Browsern und Programmen (Spotify, WhatsApp, Teams, FiveM-Server und viele mehr), Bauergebnisse von Projekten, alte Installationsdateien. Ankreuzen, einmal bestätigen, weg. Auf Wunsch sucht wiz auch doppelte Dateien ab 1 MB und vergleicht sie Byte für Byte. Von jeder bleibt immer eine übrig.
+- **Aufräumen:** was meistens weg kann, nach Gruppen: Papierkorb mit altem Namen und Ort (Rechtsklick stellt einzelnes wieder her), temporäre Dateien, Zwischenspeicher von Browsern und Programmen (Spotify, WhatsApp, Teams, FiveM-Server und viele mehr), Bauergebnisse von Projekten, alte Installationsdateien. Ankreuzen, einmal bestätigen, weg. Auf Wunsch sucht wiz auch doppelte Dateien ab 1 MB und vergleicht sie Byte für Byte. Von jeder bleibt immer eine übrig.
 - **Lange Scans:** Liest wiz Ordner für Ordner, zeigt es schon dabei, welche Ordner am größten sind. „Bisheriges zeigen“ hört vorzeitig auf und zeigt, was schon gelesen ist. Was fehlt, ist gekennzeichnet, und F5 liest danach alles. Der Fortschritt steht auch in der Taskleiste, und wiz blinkt dort, wenn der Scan fertig ist.
 - **Belegt oder Dateigröße:** Komprimierte Dateien und solche, die nur in der Cloud liegen, belegen weniger, als sie groß sind.
 
@@ -103,6 +103,7 @@ wiz liest die Dateiliste am Zwischenspeicher von Windows vorbei, deshalb bleibt 
 | Alt+Links, Alt+Rechts | Karte zurück und vor |
 | Entf | Auswahl in den Papierkorb, mit Rückfrage |
 | Umschalt+Entf | Auswahl endgültig löschen, mit Rückfrage |
+| Strg+Z | was wiz zuletzt in den Papierkorb gelegt hat, wieder an den alten Ort |
 | Strg+X | ausschneiden. Im Explorer eingefügt, verschiebt Windows die Dateien |
 | F1 | alle Tasten und Beispiele für die Suche im Programm |
 | Esc | laufenden Scan stoppen, sonst Suche oder Filter aufheben |

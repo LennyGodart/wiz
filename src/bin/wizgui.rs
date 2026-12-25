@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use theme::{age_of, bytes, font, kind_of, num, percent, secs, strong, Theme, AGES, FINAL, KINDS, OTHER};
 use wiz::remove::{self, Job, Trouble};
 use wiz::clean;
@@ -271,6 +271,10 @@ enum Act {
     Cut(Vec<u32>),
     Ask(Ask),
     Delete(Ask),
+    /// was zuletzt in den Papierkorb kam, wieder zurück
+    Undo,
+    /// Stücke aus dem Papierkorb an ihren alten Ort
+    Restore(Vec<u32>),
     /// gescheitertes Löschen wiederholen; `true` beendet vorher die genannten Programme
     Again(bool),
     Halt,
@@ -387,9 +391,20 @@ struct Report {
 
 struct Deleting {
     wish: Wish,
+    since: SystemTime,
     job: Arc<Job>,
     rx: Receiver<Report>,
 }
+
+/// Einmal gelöscht, in den Papierkorb: alles, was Strg+Z zum Zurückholen braucht.
+struct Gone {
+    paths: Vec<String>,
+    since: SystemTime,
+    name: String,
+}
+
+/// Wie viele Stücke wieder an ihrem Platz liegen, und was beim ersten anderen im Weg war.
+type Back = (usize, Option<String>);
 
 struct Stuck {
     wish: Wish,
@@ -453,7 +468,12 @@ struct App {
     stuck: Option<Stuck>,
     /// Ordner des Plugins, das in Shellport noch fehlt
     plugin: Option<String>,
-    note: Option<(String, bool, Instant)>,
+    /// Meldung unten, ob es ein Fehler ist, seit wann, und ob „Rückgängig“ danebensteht
+    note: Option<(String, bool, Instant, bool)>,
+    /// gelöscht, seit wiz offen ist, das Neueste zuletzt
+    gone: Vec<Gone>,
+    /// wird gerade zurückgelegt
+    back: Option<(String, Receiver<Back>)>,
     updates: updates::Updater,
     /// so heißt das Fenster gerade
     title: String,
@@ -495,7 +515,11 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
     if cfg!(windows) {
         item(ui, (Sign::Cut, th.soft), "Ausschneiden", "Strg+X", movable(t, id), Act::Cut(vec![id]));
     }
-    item(ui, (Sign::Trash, th.soft), "In den Papierkorb …", "Entf", can, Ask::one(id, false));
+    if clean::note(t, id).is_some() {
+        item(ui, (Sign::Up, th.accent), "Wiederherstellen", "", true, Act::Restore(vec![id]));
+    } else {
+        item(ui, (Sign::Trash, th.soft), "In den Papierkorb …", "Entf", can, Ask::one(id, false));
+    }
     item(ui, (Sign::Close, th.danger), "Endgültig löschen …", "Umschalt+Entf", can, Ask::one(id, true));
 }
 
@@ -522,8 +546,12 @@ fn menu_all(ui: &mut Ui, th: &Theme, t: &Tree, ids: &[u32], acts: &mut Vec<Act>)
         acts.push(Act::Cut(ids.to_vec()));
     }
     let can = ids.iter().any(|&i| removable(t, i));
+    let binned = ids.iter().all(|&i| clean::note(t, i).is_some());
+    if binned && entry(ui, th, (Sign::Up, th.accent), "Alle wiederherstellen", "", true) {
+        acts.push(Act::Restore(ids.to_vec()));
+    }
     for (icon, label, key, forever) in [((Sign::Trash, th.soft), "Alle in den Papierkorb …", "Entf", false), ((Sign::Close, th.danger), "Alle endgültig löschen …", "Umschalt+Entf", true)] {
-        if entry(ui, th, icon, label, key, can) {
+        if (forever || !binned) && entry(ui, th, icon, label, key, can) {
             acts.push(Act::Ask(Ask { ids: ids.to_vec(), forever, tidy: false }));
         }
     }
@@ -654,6 +682,8 @@ impl App {
             stuck: None,
             plugin: None,
             note: None,
+            gone: Vec::new(),
+            back: None,
             updates: updates::Updater::idle(),
             title: String::new(),
             busy: None,
@@ -665,7 +695,12 @@ impl App {
     }
 
     fn say(&mut self, text: impl Into<String>, bad: bool) {
-        self.note = Some((text.into(), bad, Instant::now()));
+        self.note = Some((text.into(), bad, Instant::now(), false));
+    }
+
+    /// Gerade wird etwas gelöscht oder zurückgelegt.
+    fn moving(&self) -> bool {
+        self.bin.is_some() || self.back.is_some()
     }
 
     /// Taskleiste: wie weit ein langer Scan ist, und Bescheid geben, wenn etwas Langes fertig ist.
@@ -682,7 +717,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
-        if self.run.is_some() || self.bin.is_some() || self.tidy.busy() {
+        if self.run.is_some() || self.moving() || self.tidy.busy() {
             self.busy.get_or_insert_with(Instant::now);
             ctx.request_repaint_after(Duration::from_millis(500));
         } else if self.busy.take().is_some_and(|t| t.elapsed() > Duration::from_secs(5)) && ctx.input(|i| i.viewport().focused) != Some(true) {
@@ -696,7 +731,7 @@ impl App {
         let front = ctx.input(|i| i.viewport().focused) == Some(true);
         let away = if front { self.away.take() } else { Some(*self.away.get_or_insert_with(Instant::now)) };
         let open = self.ask.is_some() || self.stuck.is_some() || self.plugin.is_some() || egui::Popup::is_any_open(ctx);
-        let busy = open || self.run.is_some() || self.bin.is_some() || self.tidy.busy();
+        let busy = open || self.run.is_some() || self.moving() || self.tidy.busy();
         if let Some(res) = self.quiet.as_ref().and_then(|q| sent(&q.1)) {
             self.quiet = None;
             match res.flatten() {
@@ -743,12 +778,33 @@ impl App {
         if let Some(res) = self.bin.as_ref().and_then(|b| sent(&b.rx)) {
             let b = self.bin.take().unwrap();
             match res {
-                Some(res) => self.removed(b.wish, res, b.job.done.load(Relaxed)),
+                Some(res) => {
+                    let gone = Gone { paths: b.wish.list.iter().map(|x| x.path.clone()).collect(), since: b.since, name: b.wish.name.clone() };
+                    let done = b.job.done.load(Relaxed);
+                    let undo = !b.wish.forever && (res.res.is_ok() || done > 0);
+                    self.removed(b.wish, res, done);
+                    if undo {
+                        self.gone.push(gone);
+                        if let Some(n) = &mut self.note {
+                            (n.2, n.3) = (Instant::now(), true);
+                        }
+                    }
+                }
                 None => {
                     // was wirklich weg ist, weiß nur die Platte
                     self.reload();
                     self.say("Beim Löschen ist etwas schiefgegangen", true);
                 }
+            }
+        }
+        if let Some(res) = self.back.as_ref().and_then(|b| sent(&b.1)) {
+            let (name, _) = self.back.take().unwrap();
+            self.reload();
+            match res {
+                Some((_, None)) => self.say(format!("{name} wieder am alten Ort"), false),
+                Some((0, Some(why))) => self.say(format!("Nicht zurückgelegt: {why}"), true),
+                Some((n, Some(why))) => self.say(format!("Nur {} zurückgelegt, beim Rest: {why}", num(n as u64)), true),
+                None => self.say("Beim Zurücklegen ist etwas schiefgegangen", true),
             }
         }
         if let Some(e) = self.tidy.poll(self.data.as_ref().map(|d| &d.tree)) {
@@ -867,7 +923,7 @@ impl App {
     }
 
     fn scan(&mut self, path: String, full: bool) {
-        if self.run.is_some() || self.bin.is_some() || path.trim().is_empty() {
+        if self.run.is_some() || self.moving() || path.trim().is_empty() {
             return;
         }
         self.hush();
@@ -1142,6 +1198,34 @@ impl App {
                     tidy,
                 };
                 self.remove(ctx, w, None);
+            }
+            Act::Undo => {
+                if self.moving() || self.run.is_some() {
+                    return;
+                }
+                let Some(g) = self.gone.pop() else { return self.say("In diesem Fenster kam noch nichts in den Papierkorb", false) };
+                self.put_back(ctx, g.name, move || remove::undo(&g.paths, g.since));
+            }
+            Act::Restore(ids) => {
+                let Some(d) = self.data.clone().filter(|_| !self.moving() && self.run.is_none()) else { return };
+                let t = &d.tree;
+                let list: Vec<(String, String)> = ids.iter().filter(|&&i| t.exists(i)).filter_map(|&i| Some((clean::note(t, i)?, self.origin(t, i)?.0))).collect();
+                let name = match &list[..] {
+                    [] => return self.say("Der alte Ort ist nicht vermerkt", true),
+                    [one] => one.1.clone(),
+                    _ => format!("{} Einträge", num(list.len() as u64)),
+                };
+                self.put_back(ctx, name, move || {
+                    let (mut n, mut bad) = (0, None);
+                    for (note, to) in list {
+                        match remove::restore(note.as_ref(), &to) {
+                            Ok(()) => n += 1,
+                            Err(why) => _ = bad.get_or_insert(why),
+                        }
+                    }
+                    sys::refresh_bin();
+                    (n, bad)
+                });
             }
             Act::Again(close) => {
                 if self.run.is_none() {
@@ -2066,7 +2150,7 @@ impl App {
 
     fn foot(&mut self, ui: &mut Ui, d: Option<&Data>, acts: &mut Vec<Act>) {
         let th = self.th;
-        if self.note.as_ref().is_some_and(|n| n.2.elapsed().as_secs() >= if n.1 { 12 } else { 4 }) {
+        if self.note.as_ref().is_some_and(|n| n.2.elapsed().as_secs() >= if n.1 || n.3 { 12 } else { 4 }) {
             self.note = None;
         }
         let r = ui.available_rect_before_wrap();
@@ -2100,6 +2184,14 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
             return;
         }
+        if self.note.as_ref().is_some_and(|n| n.3) {
+            let place = Rect::from_min_max(pos2(end - 110.0, r.min.y), r.max);
+            let mut c = ui.new_child(egui::UiBuilder::new().id_salt("rueckgaengig").max_rect(place));
+            if (Button { text: "Rückgängig", hint: "Wieder an den alten Ort legen (Strg+Z)", min: 110.0, ..Default::default() }).show(&mut c, &th).clicked() {
+                acts.push(Act::Undo);
+            }
+            end = place.min.x - 4.0;
+        }
         let t = d.map(|d| &d.tree);
         // rechts, was sich seit dem vorigen Scan getan hat
         let now = t.filter(|_| self.run.is_none()).map(|t| t.alloc(t.root));
@@ -2111,7 +2203,7 @@ impl App {
             ui.painter().galley(at, g, th.soft);
             end = x0.round() - 2.0;
         }
-        if let Some((text, bad, _)) = &self.note {
+        if let Some((text, bad, ..)) = &self.note {
             let (x, y, w) = cell(ui, r.min.x, end);
             left(ui, x, y, text, font(13.0), if *bad { th.danger } else { th.text }, w);
             ui.ctx().request_repaint_after(Duration::from_millis(500));
@@ -2368,13 +2460,13 @@ impl App {
     /// Löschen im Hintergrund starten. `close` nennt Programme, die vorher beendet werden sollen.
     fn remove(&mut self, ctx: &egui::Context, w: Wish, close: Option<Trouble>) {
         (self.ask, self.stuck) = (None, None);
-        if self.bin.is_some() || self.run.is_some() {
+        if self.moving() || self.run.is_some() {
             return self.say("Erst fertig werden lassen, dann löschen", false);
         }
         self.hush();
         self.note = None;
         let job = Arc::new(Job::default());
-        let ((tx, rx), c, j, forever) = (channel(), ctx.clone(), job.clone(), w.forever);
+        let ((tx, rx), c, j, forever, since) = (channel(), ctx.clone(), job.clone(), w.forever, SystemTime::now());
         if w.several() {
             let list = w.list.clone();
             std::thread::spawn(move || {
@@ -2382,7 +2474,7 @@ impl App {
                 sys::refresh_bin();
                 c.request_repaint();
             });
-            self.bin = Some(Deleting { wish: w, job, rx });
+            self.bin = Some(Deleting { wish: w, since, job, rx });
             return;
         }
         let path = w.list[0].path.clone();
@@ -2394,7 +2486,18 @@ impl App {
             let _ = tx.send(Report { res, kept: 0 });
             c.request_repaint();
         });
-        self.bin = Some(Deleting { wish: w, job, rx });
+        self.bin = Some(Deleting { wish: w, since, job, rx });
+    }
+
+    fn put_back(&mut self, ctx: &egui::Context, name: String, work: impl FnOnce() -> Back + Send + 'static) {
+        self.hush();
+        self.note = None;
+        let ((tx, rx), c) = (channel(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+            c.request_repaint();
+        });
+        self.back = Some((name, rx));
     }
 
     /// `done`: so viele Dateien sind weg.
@@ -2506,6 +2609,9 @@ impl App {
             return ctx.memory_mut(|m| m.request_focus(find));
         }
         let hit = |k| ctx.input(|i| i.key_pressed(k));
+        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(K::Z)) {
+            return acts.push(Act::Undo);
+        }
         if hit(K::Backspace) && self.root != t.root {
             acts.push(Act::Zoom(t.nodes[self.root as usize].parent));
         }
@@ -2535,7 +2641,7 @@ impl App {
         let Some(s) = sel else { return };
         // Umschalt+Entf kommt unter Windows als „Ausschneiden“ an, Strg+X aber auch
         let (cut, shift) = ctx.input(|i| (i.events.contains(&egui::Event::Cut), i.modifiers.shift && !i.modifiers.command));
-        if (hit(K::Delete) || cut && shift) && self.bin.is_none() {
+        if (hit(K::Delete) || cut && shift) && !self.moving() {
             let ids = self.picked(t);
             if ids.iter().any(|&i| removable(t, i)) {
                 acts.push(Act::Ask(Ask { ids, forever: shift, tidy: false }));
@@ -2660,7 +2766,7 @@ impl App {
             egui::CentralPanel::default().frame(frame(0, 0, 0, 0)).show(ui, |ui| self.waiting(ui, &mut acts));
         }
         self.set_up(&ctx, &mut acts);
-        let free = self.run.is_none() && self.ask.is_none() && self.stuck.is_none() && self.plugin.is_none() && self.bin.is_none() && !self.help;
+        let free = self.run.is_none() && self.ask.is_none() && self.stuck.is_none() && self.plugin.is_none() && !self.moving() && !self.help;
         self.updates.show(&ctx, &th, free);
         if self.help && help::show(&ctx, &th) {
             self.help = false;
@@ -3474,6 +3580,72 @@ mod tests {
         assert!(names(&s).len() > 2);
     }
 
+    /// Eine Notiz im Papierkorb, wie Windows sie schreibt.
+    #[cfg(windows)]
+    fn note(path: &str) -> Vec<u8> {
+        let wide: Vec<u8> = path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        [2u64.to_le_bytes().to_vec(), vec![0; 16], (path.encode_utf16().count() as u32 + 1).to_le_bytes().to_vec(), wide].concat()
+    }
+
+    /// Mit nachgebautem Papierkorb neben den Testdateien.
+    #[test]
+    #[cfg(windows)]
+    fn rueckgaengig_und_wiederherstellen() {
+        let mut s = Stage::set("strgz", |_| ());
+        let since = SystemTime::now();
+        let bin = s.dir.join("$Recycle.Bin").join("S-1-5-21");
+        std::fs::create_dir_all(&bin).unwrap();
+        let at = |s: &Stage, p: &str| s.dir.join(p).display().to_string().replace('/', "\\");
+        let wait = |s: &mut Stage| {
+            while s.app.moving() {
+                s.step(vec![]);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            s.settle();
+        };
+        let undo = |s: &mut Stage| {
+            s.step(vec![Event::ModifiersChanged(Modifiers::CTRL | Modifiers::COMMAND)]);
+            s.key(K::Z);
+            s.step(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        };
+        undo(&mut s);
+        assert!(!s.app.moving() && s.app.note.as_ref().unwrap().0.contains("noch nichts"));
+        // so, als hätte wiz die beiden gerade in den Papierkorb gelegt
+        for (id, p) in [("TON.mp3", "gross/ton.mp3"), ("TEXT.txt", "klein/text.txt")] {
+            std::fs::rename(s.dir.join(p), bin.join(format!("$R{id}"))).unwrap();
+            std::fs::write(bin.join(format!("$I{id}")), note(&at(&s, p))).unwrap();
+            let paths = vec![at(&s, p)];
+            s.app.gone.push(Gone { paths, since, name: id.into() });
+        }
+        s.app.reload();
+        s.settle();
+        let t = &s.app.data.as_ref().unwrap().tree;
+        assert!(!(0..t.nodes.len() as u32).any(|i| t.exists(i) && t.name(i) == "ton.mp3"));
+        // Strg+Z holt das zuletzt Gelöschte
+        undo(&mut s);
+        wait(&mut s);
+        assert_eq!(s.app.note.as_ref().unwrap().0, "TEXT.txt wieder am alten Ort");
+        assert!(s.dir.join("klein/text.txt").exists() && !s.dir.join("gross/ton.mp3").exists() && s.app.gone.len() == 1);
+        s.id("text.txt");
+        // der Knopf neben der Meldung das andere
+        s.app.say("ton.mp3 liegt im Papierkorb", false);
+        s.app.note.as_mut().unwrap().3 = true;
+        s.step(vec![]);
+        s.click(pos2(1440.0 - 8.0 - 50.0, 900.0 - 16.0), 1);
+        wait(&mut s);
+        assert!(s.dir.join("gross/ton.mp3").exists() && s.app.gone.is_empty());
+        // aus dem Menü, für alles im Papierkorb
+        std::fs::rename(s.dir.join("gross"), bin.join("$RGROSS")).unwrap();
+        std::fs::write(bin.join("$IGROSS"), note(&at(&s, "gross"))).unwrap();
+        s.app.reload();
+        s.settle();
+        let ids = vec![s.id("$RGROSS")];
+        s.app.act(&s.ctx.clone(), Act::Restore(ids));
+        wait(&mut s);
+        assert!(s.dir.join("gross/innen/film.mp4").exists() && s.app.note.as_ref().unwrap().0.ends_with("gross wieder am alten Ort"));
+        assert!(std::fs::read_dir(&bin).unwrap().next().is_none());
+    }
+
     /// Gelöschtes heißt überall so wie früher.
     #[test]
     #[cfg(windows)]
@@ -3481,10 +3653,6 @@ mod tests {
         let s = Stage::set("altename", |d| {
             let bin = d.join("$Recycle.Bin/S-1-5-21");
             std::fs::create_dir_all(bin.join("$RORDNER")).unwrap();
-            let note = |path: &str| {
-                let wide: Vec<u8> = path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-                [2u64.to_le_bytes().to_vec(), vec![0; 16], (path.len() as u32 + 1).to_le_bytes().to_vec(), wide].concat()
-            };
             for (name, was) in [("FILM.mp4", "D:\\Urlaub\\Strand.mp4"), ("ORDNER", "D:\\Alte Bilder")] {
                 std::fs::write(bin.join(format!("$I{name}")), note(was)).unwrap();
             }

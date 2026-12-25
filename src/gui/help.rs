@@ -19,6 +19,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Alt+Links, Alt+Rechts", "Karte zurück und vor"),
     ("Entf", "in den Papierkorb"),
     ("Umschalt+Entf", "endgültig löschen"),
+    ("Strg+Z", "zuletzt Gelöschtes aus dem Papierkorb holen"),
     ("Esc", "Scan stoppen, sonst Suche leeren"),
     ("F1", "diese Hilfe"),
 ];

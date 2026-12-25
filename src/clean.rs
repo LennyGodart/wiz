@@ -357,11 +357,16 @@ pub fn origin(t: &Tree, i: u32) -> Option<(String, u32)> {
         below.push(t.name(top));
         top = t.nodes[top as usize].parent;
     };
-    let (mut path, when) = parse(&std::fs::read(note).ok()?)?;
+    let (mut path, when) = noted(note.as_ref())?;
     for name in below.iter().rev() {
         path = path + "\\" + name;
     }
     Some((path, when))
+}
+
+/// Was in so einer Notiz steht.
+pub fn noted(note: &std::path::Path) -> Option<(String, u32)> {
+    parse(&std::fs::read(note).ok()?)
 }
 
 /// Der Name, wie ihn Menschen kennen: Im Papierkorb heißt alles `$R…`, gemeint ist der alte Name.

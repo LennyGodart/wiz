@@ -25,6 +25,7 @@ extern "system" {
     fn CloseHandle(h: isize) -> i32;
     fn GetFileInformationByHandleEx(h: isize, class: u32, out: *mut c_void, len: u32) -> i32;
     fn GetLastError() -> u32;
+    fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     fn GlobalAlloc(flags: u32, len: usize) -> isize;
     fn GlobalLock(h: isize) -> *mut c_void;
     fn GlobalUnlock(h: isize) -> i32;
@@ -135,6 +136,13 @@ pub fn cut(paths: &[String]) -> bool {
     let ok = put(how, &MOVE.to_le_bytes()) && put(FILES, &drop_list(paths));
     unsafe { CloseClipboard() };
     ok
+}
+
+/// Verschieben auf demselben Laufwerk, ohne etwas zu überschreiben. `fs::rename` würde es tun.
+pub fn shift(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let w = |p: &std::path::Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    if unsafe { MoveFileExW(w(from).as_ptr(), w(to).as_ptr(), 0) } != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// Das Bild des Papierkorbs an seinen Inhalt anpassen.

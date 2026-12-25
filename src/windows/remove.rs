@@ -188,6 +188,41 @@ pub fn to_bin(path: &str) -> Result<(), Trouble> {
     sys::recycle(path).map_err(|why| Trouble { path: path.into(), stopped: why.is_empty(), why, left: 1, users: vec![] })
 }
 
+// ---------- Zurückholen ----------
+
+/// Der Papierkorb, in dem landet, was an diesem Ort gelöscht wird, und der Ort als Schlüssel.
+pub fn bin_of(path: &str) -> Result<(PathBuf, String), String> {
+    let bin = Path::new(path).ancestors().skip(1).map(|d| d.join("$Recycle.Bin")).find(|b| b.is_dir());
+    Ok((bin.ok_or("auf diesem Laufwerk gibt es keinen Papierkorb")?, path.to_lowercase()))
+}
+
+/// Alle Notizen, je Benutzer ein Ordner. Fremde lassen sich nicht öffnen.
+pub fn notes(bin: &Path) -> Vec<PathBuf> {
+    let list = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    list(bin).iter().flat_map(|user| list(user)).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("$I"))).collect()
+}
+
+pub fn key(note: &Path) -> Option<String> {
+    Some(crate::clean::noted(note)?.0.to_lowercase())
+}
+
+/// Ein Stück aus dem Papierkorb nach `to` zurücklegen. Was dort schon liegt, bleibt unangetastet.
+pub fn restore(note: &Path, to: &str) -> Result<(), String> {
+    let name = note.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("$I")).ok_or("liegt nicht mehr im Papierkorb")?;
+    let (from, to) = (raw(&note.with_file_name(format!("$R{name}")).display().to_string()), raw(to));
+    if let Some(up) = to.parent() {
+        fs::create_dir_all(up).map_err(|e| words(&e))?;
+    }
+    sys::shift(&from, &to).map_err(|e| match e.raw_os_error() {
+        Some(80 | 183) => "am alten Ort liegt schon etwas mit diesem Namen".into(),
+        Some(2 | 3) => "liegt nicht mehr im Papierkorb".into(),
+        Some(5) => "Windows erlaubt es nicht".into(),
+        _ => words(&e),
+    })?;
+    let _ = fs::remove_file(note);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +232,78 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Eine Notiz, wie Windows 10 und 11 sie schreiben.
+    fn note(at: &Path, was: &Path) {
+        let path: Vec<u16> = was.display().to_string().encode_utf16().chain([0]).collect();
+        let mut b = [2u64, 3, 133_000_000_000_000_000].map(u64::to_le_bytes).concat();
+        b.extend((path.len() as u32).to_le_bytes());
+        b.extend(path.iter().flat_map(|c| c.to_le_bytes()));
+        fs::write(at, b).unwrap();
+    }
+
+    /// Mit nachgebautem Papierkorb, der echte bleibt außen vor.
+    #[test]
+    fn rueckgaengig() {
+        let d = place("zurueck");
+        let bin = d.join("$Recycle.Bin").join("S-1-5-21-1");
+        fs::create_dir_all(bin.join("$ROrdner/unter")).unwrap();
+        fs::write(bin.join("$ROrdner/unter/a.txt"), "ordner").unwrap();
+        for (id, text) in [("Alt.txt", "alt"), ("Neu.txt", "neu"), ("Voll.txt", "zurück?"), ("Fremd.txt", "fremd")] {
+            fs::write(bin.join(format!("$R{id}")), text).unwrap();
+        }
+        let since = std::time::SystemTime::now();
+        // zweimal dieselbe Datei gelöscht: die neuere zählt. Ihr Ordner ist auch weg
+        note(&bin.join("$IAlt.txt"), &d.join("Mit/Datei.txt".replace('/', "\\")));
+        std::thread::sleep(Duration::from_millis(30));
+        note(&bin.join("$INeu.txt"), &d.join("mit\\datei.TXT"));
+        note(&bin.join("$IOrdner"), &d.join("ordner"));
+        note(&bin.join("$IVoll.txt"), &d.join("voll.txt"));
+        note(&bin.join("$IFremd.txt"), &d.join("fremd.txt"));
+        fs::write(d.join("voll.txt"), "bleibt").unwrap();
+        fs::write(d.join("da.txt"), "nie weg gewesen").unwrap();
+        let at = |p: &str| d.join(p).display().to_string();
+        let undo = |list: &[&str], since| super::super::undo(&list.iter().map(|p| at(p)).collect::<Vec<_>>(), since);
+        // vor langer Zeit gelöscht: das meint niemand mit „rückgängig“
+        assert_eq!(undo(&["ordner"], since + Duration::from_secs(60)), (0, Some("liegt nicht mehr im Papierkorb".into())));
+        assert_eq!(undo(&["Mit\\Datei.txt", "ordner", "da.txt"], since), (2, None));
+        assert_eq!(fs::read_to_string(d.join("Mit/Datei.txt")).unwrap(), "neu");
+        assert_eq!(fs::read_to_string(d.join("ordner/unter/a.txt")).unwrap(), "ordner");
+        assert!(!bin.join("$INeu.txt").exists() && !bin.join("$ROrdner").exists() && !bin.join("$IOrdner").exists());
+        // überschreibt nichts, und das Stück bleibt im Papierkorb
+        let (n, why) = undo(&["voll.txt"], since);
+        assert!(n == 0 && why.is_some_and(|w| w.contains("schon etwas")));
+        assert_eq!(fs::read_to_string(d.join("voll.txt")).unwrap(), "bleibt");
+        assert!(bin.join("$RVoll.txt").exists() && bin.join("$IVoll.txt").exists() && bin.join("$RFremd.txt").exists());
+        // aus dem Menü: genau dieses Stück
+        assert_eq!(restore(&bin.join("$IAlt.txt"), &at("alt.txt")), Ok(()));
+        assert_eq!(fs::read_to_string(d.join("alt.txt")).unwrap(), "alt");
+        assert_eq!(restore(&bin.join("$IWeg.txt"), &at("weg.txt")), Err("liegt nicht mehr im Papierkorb".into()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Legt eigene Dateien in den echten Papierkorb und holt sie wieder.
+    #[test]
+    #[ignore = "benutzt den echten Papierkorb"]
+    fn rueckgaengig_mit_windows() {
+        let d = place("echt");
+        let since = std::time::SystemTime::now();
+        fs::create_dir_all(d.join("Ordner mit ü/unter")).unwrap();
+        fs::write(d.join("Ordner mit ü/unter/a.txt"), "a").unwrap();
+        fs::write(d.join("datei ß.txt"), "b").unwrap();
+        fs::write(d.join("ohne"), "c").unwrap();
+        let paths: Vec<String> = ["Ordner mit ü", "datei ß.txt", "ohne"].iter().map(|p| d.join(p).display().to_string()).collect();
+        for p in &paths {
+            assert_eq!(to_bin(p), Ok(()));
+            assert!(!Path::new(p).exists());
+        }
+        let t = std::time::Instant::now();
+        assert_eq!(super::super::undo(&paths, since), (3, None));
+        println!("zurückgeholt in {:?}", t.elapsed());
+        assert_eq!(["Ordner mit ü/unter/a.txt", "datei ß.txt", "ohne"].map(|p| fs::read_to_string(d.join(p)).unwrap()), ["a", "b", "c"]);
+        assert!(super::super::undo(&paths[..1], since).1.is_none(), "nichts mehr zu tun");
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

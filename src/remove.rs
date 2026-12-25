@@ -1,7 +1,10 @@
 //! Löschen, mit und ohne Papierkorb. Verknüpfungen auf andere Ordner werden nur selbst entfernt,
 //! ihr Ziel bleibt unberührt. Ist etwas gesperrt, sagt wiz, welches Programm es offen hat.
 use crate::sys;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::time::{Duration, SystemTime};
 
 #[cfg(windows)]
 #[path = "windows/remove.rs"]
@@ -10,7 +13,7 @@ mod os;
 #[path = "linux/remove.rs"]
 mod os;
 use os::once;
-pub use os::{forever, to_bin};
+pub use os::{forever, restore, to_bin};
 
 #[derive(Default)]
 pub struct Job {
@@ -47,6 +50,38 @@ impl Trouble {
 pub fn sweep(path: &str, inside: bool, note: Option<&str>, job: &Job) -> Result<(), Trouble> {
     once(path, inside, job)?;
     note.map_or(Ok(()), |n| once(n, false, &Job::default()))
+}
+
+/// In diesem Papierkorb seit `since` dazugekommen: alter Ort und die Notiz dazu, je Ort die neueste.
+fn lately(bin: &Path, since: SystemTime) -> HashMap<String, PathBuf> {
+    // manche Dateisysteme runden Zeiten auf zwei Sekunden
+    let since = since - Duration::from_secs(2);
+    let mut notes: Vec<_> = os::notes(bin).into_iter().filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok().filter(|&t| t >= since)?, p))).collect();
+    notes.sort();
+    notes.into_iter().filter_map(|(_, p)| Some((os::key(&p)?, p))).collect()
+}
+
+/// Rückgängig: `paths` lagen bis eben an ihrem Platz und kamen seit `since` in den Papierkorb. Liefert,
+/// wie viele zurück sind und was beim ersten anderen im Weg war.
+pub fn undo(paths: &[String], since: SystemTime) -> (usize, Option<String>) {
+    let (mut seen, mut back, mut bad) = (HashMap::new(), 0, None);
+    for p in paths {
+        let res = os::bin_of(p).and_then(|(bin, key)| {
+            let notes = seen.entry(bin.clone()).or_insert_with(|| lately(&bin, since));
+            match notes.remove(&key) {
+                Some(note) => restore(&note, p).map(|()| 1),
+                // kam gar nicht erst weg
+                None if std::fs::symlink_metadata(p).is_ok() => Ok(0),
+                None => Err("liegt nicht mehr im Papierkorb".into()),
+            }
+        });
+        match res {
+            Ok(n) => back += n,
+            Err(why) => _ = bad.get_or_insert(why),
+        }
+    }
+    sys::refresh_bin();
+    (back, bad)
 }
 
 #[cfg(test)]

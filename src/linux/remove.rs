@@ -247,6 +247,40 @@ pub fn to_bin(path: &str) -> Result<(), Trouble> {
     bin(path).map_err(|why| trouble(path, why))
 }
 
+// ---------- Zurückholen ----------
+
+pub fn bin_of(path: &str) -> Result<(PathBuf, String), String> {
+    let (bin, note) = bin_for(Path::new(path))?;
+    Ok((bin, sys::percent(&note.to_string_lossy())))
+}
+
+pub fn notes(bin: &Path) -> Vec<PathBuf> {
+    fs::read_dir(bin.join("info")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "trashinfo")).collect()
+}
+
+pub fn key(note: &Path) -> Option<String> {
+    Some(fs::read_to_string(note).ok()?.lines().find_map(|l| l.strip_prefix("Path="))?.to_owned())
+}
+
+/// Ein Stück aus dem Papierkorb nach `to` zurücklegen. Was dort schon liegt, bleibt unangetastet.
+pub fn restore(note: &Path, to: &str) -> Result<(), String> {
+    let gone = || "liegt nicht mehr im Papierkorb".to_owned();
+    let from = note.parent().and_then(Path::parent).ok_or_else(gone)?.join("files").join(note.file_stem().ok_or_else(gone)?);
+    let taken = || "am alten Ort liegt schon etwas mit diesem Namen".to_owned();
+    let moved = match rfs::renameat_with(CWD, &from, CWD, to, RenameFlags::NOREPLACE) {
+        Err(Errno::INVAL | Errno::NOSYS) if fs::symlink_metadata(to).is_ok() => return Err(taken()),
+        Err(Errno::INVAL | Errno::NOSYS) => rfs::rename(&from, to),
+        r => r,
+    };
+    match moved {
+        Ok(()) => _ = fs::remove_file(note),
+        Err(Errno::EXIST | Errno::NOTEMPTY) => return Err(taken()),
+        Err(Errno::NOENT) => return Err(gone()),
+        Err(e) => return Err(words(e)),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,11 +374,19 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         let f = d.join("alt ü.txt");
         let (bin, note) = bin_for(&f).unwrap();
+        let since = std::time::SystemTime::now();
         for text in ["eins", "zwei"] {
             fs::write(&f, text).unwrap();
             assert_eq!(to_bin(f.to_str().unwrap()), Ok(()));
             assert!(!f.exists());
         }
+        // rückgängig holt das zuletzt Gelöschte und überschreibt nichts
+        let undo = || super::super::undo(&[f.to_str().unwrap().to_owned()], since);
+        assert_eq!(undo(), (1, None));
+        assert_eq!(fs::read_to_string(&f).unwrap(), "zwei");
+        let (n, why) = undo();
+        assert!(n == 0 && why.is_some_and(|w| w.contains("schon etwas")) && fs::read_to_string(&f).unwrap() == "zwei");
+        assert_eq!(to_bin(f.to_str().unwrap()), Ok(()));
         let mut found: Vec<String> = Vec::new();
         for e in fs::read_dir(bin.join("info")).unwrap().flatten() {
             let t = fs::read_to_string(e.path()).unwrap();
