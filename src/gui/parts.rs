@@ -247,6 +247,11 @@ pub fn chip(ui: &Ui, x: f32, y: f32, c: Color32) {
 
 /// Meldungsfenster mit Titelzeile. Wahr, wenn es zugehen soll.
 pub fn dialog(ctx: &egui::Context, th: &Theme, title: &str, body: impl FnOnce(&mut Ui), buttons: impl FnOnce(&mut Ui, &mut bool)) -> bool {
+    dialog_as(ctx, th, (Sign::Warn, th.notice), title, body, buttons)
+}
+
+/// Dasselbe mit einem anderen Bild links.
+pub fn dialog_as(ctx: &egui::Context, th: &Theme, sign: (Sign, Color32), title: &str, body: impl FnOnce(&mut Ui), buttons: impl FnOnce(&mut Ui, &mut bool)) -> bool {
     let mut close = false;
     let frame = egui::Frame::new().fill(th.panel).stroke(Stroke::new(1.0, th.edge));
     let m = egui::Modal::new(egui::Id::unique("loeschen")).frame(frame).show(ctx, |ui| {
@@ -257,7 +262,7 @@ pub fn dialog(ctx: &egui::Context, th: &Theme, title: &str, body: impl FnOnce(&m
         egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 16, top: 16, bottom: 16 }).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
-                Sign::Warn.paint(ui.painter(), r.center(), 30.0, th.notice);
+                sign.0.paint(ui.painter(), r.center(), 30.0, sign.1);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     body(ui);

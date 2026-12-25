@@ -13,6 +13,7 @@ pub mod names;
 pub mod nodes;
 #[cfg(windows)]
 pub mod ntfs;
+pub mod pack;
 #[cfg(windows)]
 pub mod relocate;
 pub mod remote;

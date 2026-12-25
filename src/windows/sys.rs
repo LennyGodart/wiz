@@ -27,6 +27,7 @@ extern "system" {
     fn GetLastError() -> u32;
     fn SetLastError(code: u32);
     fn GetCompressedFileSizeW(path: *const u16, high: *mut u32) -> u32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     fn GlobalAlloc(flags: u32, len: usize) -> isize;
     fn GlobalLock(h: isize) -> *mut c_void;
@@ -384,9 +385,16 @@ fn disk_space(root: &[u16]) -> Option<(u64, u64)> {
 
 /// Vorhandenes öffnen, ohne andere zu stören; auch Ordner.
 fn open_existing(path: &str, access: u32, flags: u32) -> Option<Handle> {
-    let full = wide(&if path.starts_with(r"\\") { path.to_owned() } else { format!(r"\\?\{path}") });
-    let h = unsafe { CreateFileW(full.as_ptr(), access, 7, null(), 3, 0x0200_0000 | flags, 0) };
+    open_shared(path, access, 7, flags)
+}
+/// `share`: was andere dabei dürfen, 1 = lesen, 2 = schreiben, 4 = löschen.
+fn open_shared(path: &str, access: u32, share: u32, flags: u32) -> Option<Handle> {
+    let h = unsafe { CreateFileW(long(path).as_ptr(), access, share, null(), 3, 0x0200_0000 | flags, 0) };
     (h != -1).then_some(Handle(h))
+}
+/// So darf der Pfad auch länger als 260 Zeichen sein.
+fn long(path: &str) -> Vec<u16> {
+    wide(&if path.starts_with(r"\\") { path.to_owned() } else { format!(r"\\?\{path}") })
 }
 
 /// FILE_STANDARD_INFO: belegt, Größe, Anzahl Hardlinks.
@@ -399,11 +407,10 @@ fn standard_info(path: &str) -> Option<(u64, u64, u32)> {
 }
 /// Was eine gepackte Datei wirklich belegt.
 fn packed_size(path: &str) -> u64 {
-    let full = wide(&if path.starts_with(r"\\") { path.to_owned() } else { format!(r"\\?\{path}") });
     let mut high = 0;
     let low = unsafe {
         SetLastError(0);
-        GetCompressedFileSizeW(full.as_ptr(), &mut high)
+        GetCompressedFileSizeW(long(path).as_ptr(), &mut high)
     };
     if low == u32::MAX && unsafe { GetLastError() } != 0 { 0 } else { (high as u64) << 32 | low as u64 }
 }
@@ -450,6 +457,62 @@ pub fn drive_info(root: &str) -> Option<DriveInfo> {
     let (total, free) = disk_space(&w)?;
     let text = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(0)]);
     Some(DriveInfo { root, name: format!("{letter}:"), label: text(&label), fs: text(&fs), total, free })
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn RtlGetCompressionWorkSpaceSize(kind: u16, whole: *mut u32, part: *mut u32) -> i32;
+    fn RtlCompressBuffer(kind: u16, from: *const u8, len: u32, to: *mut u8, room: u32, chunk: u32, got: *mut u32, work: *mut c_void) -> i32;
+}
+
+/// So groß wäre das Stück gepackt (XPRESS wie bei `pack`).
+pub fn squeeze(b: &[u8]) -> usize {
+    const HUFF: u16 = 4;
+    let (mut whole, mut part, mut got) = (0, 0, 0);
+    let mut out = vec![0u8; b.len()];
+    let ok = unsafe {
+        RtlGetCompressionWorkSpaceSize(HUFF, &mut whole, &mut part);
+        let mut work = vec![0u64; whole as usize / 8 + 1];
+        RtlCompressBuffer(HUFF, b.as_ptr(), b.len() as u32, out.as_mut_ptr(), out.len() as u32, 4096, &mut got, work.as_mut_ptr().cast())
+    };
+    // passt es nicht in denselben Platz, bringt es nichts
+    if ok == 0 { got as usize } else { b.len() }
+}
+
+/// Kann Windows Dateien dort gepackt speichern? Nur auf eigenen NTFS-Laufwerken; ein NAS nennt sich oft auch so.
+pub fn can_pack(path: &str) -> bool {
+    const REMOTE: u32 = 4;
+    let Some(root) = path.get(..3).filter(|p| p.ends_with(":\\")).map(wide) else { return false };
+    let (mut fs, nul) = ([0u16; 16], null_mut::<u16>());
+    let ok = unsafe { GetDriveTypeW(root.as_ptr()) != REMOTE && GetVolumeInformationW(root.as_ptr(), nul, 0, null_mut(), null_mut(), null_mut(), fs.as_mut_ptr(), 16) != 0 };
+    ok && fs.starts_with(&[78, 84, 70, 83, 0]) // „NTFS“
+}
+
+pub enum Packed {
+    /// belegt jetzt so viel
+    Done(u64),
+    /// bleibt, wie sie war: Es brächte nichts, oder sie ist schon so
+    Same,
+    /// gerade beschrieben oder gesperrt
+    Busy,
+    /// kein Platz mehr auf dem Laufwerk
+    Full,
+}
+
+/// Eine Datei gepackt ablegen lassen (FSCTL_SET_EXTERNAL_BACKING), mit `back` wieder normal. Kehrt erst
+/// zurück, wenn sie fertig ist, anhalten lässt sich Windows dabei nicht.
+pub fn pack(path: &str, back: bool) -> Packed {
+    // schreibt gerade jemand hinein, geht sie so nicht auf
+    let Some(h) = open_shared(path, 0x8000_0000, 1 | 4, 0) else { return Packed::Busy };
+    // Fassung 1, Anbieter 2 = einzelne Dateien; Fassung 1, Verfahren 3 = XPRESS in Stücken von 16 KB
+    let res = if back { ioctl(h.0, 0x0009_0314, &[], &mut []) } else { ioctl(h.0, 0x0009_030C, &[1 | 2 << 32, 1 | 3 << 32, 0], &mut []) };
+    drop(h); // erst danach gibt Windows den Rest der letzten Reservierung frei
+    match res.map_err(|e| e.raw_os_error()) {
+        Ok(_) => Packed::Done(if back { file_size(path).map_or(0, |x| x.1) } else { packed_size(path) }),
+        Err(Some(342 | 344)) => Packed::Same, // OBJECT_NOT_EXTERNALLY_BACKED, COMPRESSION_NOT_BENEFICIAL
+        Err(Some(112)) => Packed::Full,
+        Err(_) => Packed::Busy,
+    }
 }
 
 /// Liegt der Pfad auf einer Festplatte mit beweglichem Kopf? Dort kostet Springen viel Zeit.

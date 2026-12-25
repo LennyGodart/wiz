@@ -5,6 +5,8 @@
 mod help;
 #[path = "../gui/map.rs"]
 mod map;
+#[path = "../gui/pack.rs"]
+mod pack;
 #[path = "../gui/parts.rs"]
 mod parts;
 #[path = "../gui/signs.rs"]
@@ -269,6 +271,8 @@ enum Act {
     Copy(Vec<u32>),
     /// zum Verschieben: im Explorer am neuen Ort einfügen
     Cut(Vec<u32>),
+    /// fragen, ob Windows das gepackt speichern soll
+    Pack(u32),
     Ask(Ask),
     Delete(Ask),
     /// was zuletzt in den Papierkorb kam, wieder zurück
@@ -491,6 +495,7 @@ struct App {
     back: Option<Returning>,
     /// Pfad, der nach dem nächsten Scan ausgewählt sein soll
     seek: Option<String>,
+    pack: pack::Packer,
     updates: updates::Updater,
     /// so heißt das Fenster gerade
     title: String,
@@ -534,6 +539,9 @@ fn menu(ui: &mut Ui, th: &Theme, t: &Tree, id: u32, acts: &mut Vec<Act>) {
     let can = removable(t, id);
     if cfg!(windows) {
         item(ui, (Sign::Cut, th.soft), "Ausschneiden", "Strg+X", movable(t, id), Act::Cut(vec![id]));
+        if clean::note(t, id).is_none() {
+            item(ui, (Sign::Pack, th.soft), "Gepackt speichern …", "", wiz::pack::able(t, id), Act::Pack(id));
+        }
     }
     if clean::note(t, id).is_some() {
         item(ui, (Sign::Up, th.accent), "Wiederherstellen", "", true, Act::Restore(vec![id]));
@@ -726,6 +734,7 @@ impl App {
             gone: Vec::new(),
             back: None,
             seek: None,
+            pack: Default::default(),
             updates: updates::Updater::idle(),
             title: String::new(),
             busy: None,
@@ -742,9 +751,9 @@ impl App {
         self.note = Some((text.into(), bad, Instant::now(), false));
     }
 
-    /// Gerade wird etwas gelöscht oder zurückgelegt.
+    /// Gerade wird etwas gelöscht, zurückgelegt oder gepackt.
     fn moving(&self) -> bool {
-        self.bin.is_some() || self.back.is_some()
+        self.bin.is_some() || self.back.is_some() || self.pack.busy()
     }
 
     /// Taskleiste: wie weit ein langer Scan ist, und Bescheid geben, wenn etwas Langes fertig ist.
@@ -774,7 +783,7 @@ impl App {
     fn returned(&mut self, ctx: &egui::Context) {
         let front = ctx.input(|i| i.viewport().focused) == Some(true);
         let away = if front { self.away.take() } else { Some(*self.away.get_or_insert_with(Instant::now)) };
-        let open = self.ask.is_some() || self.stuck.is_some() || self.plugin.is_some() || egui::Popup::is_any_open(ctx);
+        let open = self.ask.is_some() || self.pack.asking() || self.stuck.is_some() || self.plugin.is_some() || egui::Popup::is_any_open(ctx);
         let busy = open || self.run.is_some() || self.moving() || self.tidy.busy();
         if let Some(res) = self.quiet.as_ref().and_then(|q| sent(&q.1)) {
             self.quiet = None;
@@ -856,6 +865,10 @@ impl App {
                 Some((n, Some(why))) => self.say(format!("Nur {} zurückgelegt, beim Rest: {why}", num(n as u64)), true),
                 None => self.say("Beim Zurücklegen ist etwas schiefgegangen", true),
             }
+        }
+        if let Some((text, bad)) = self.pack.poll() {
+            self.reload();
+            self.say(text, bad);
         }
         if let Some(e) = self.tidy.poll(self.data.as_ref().map(|d| &d.tree)) {
             self.say(e, true);
@@ -1234,6 +1247,11 @@ impl App {
                 self.cut = (d.path.clone(), paths);
                 self.say(format!("{what} ausgeschnitten, jetzt im Explorer am neuen Ort einfügen"), false);
             }
+            Act::Pack(id) => {
+                if let Some(d) = self.data.clone().filter(|d| !self.moving() && wiz::pack::able(&d.tree, id)) {
+                    self.pack.ask(ctx, d, id);
+                }
+            }
             Act::Ask(mut a) => {
                 // was schon im Papierkorb liegt, kann nur noch ganz weg
                 a.forever |= self.data.as_ref().is_some_and(|d| a.ids.iter().any(|&i| d.tree.exists(i) && clean::note(&d.tree, i).is_some()));
@@ -1309,6 +1327,7 @@ impl App {
                 if let Some(b) = &self.bin {
                     b.job.stop.store(true, Relaxed);
                 }
+                self.pack.halt();
             }
             Act::Stop => {
                 if let Some(run) = self.run.take() {
@@ -2234,6 +2253,7 @@ impl App {
             (c.min.x + 7.0, c.center().y, c.width() - 14.0)
         };
         let mut end = r.max.x;
+        let mut work = self.pack.state().map(|(s, part)| (s, Some(part)));
         if let Some(b) = &self.bin {
             let (w, done) = (&b.wish, b.job.done.load(Relaxed));
             let is = if w.ids.len() > 1 { "werden" } else { "wird" };
@@ -2243,14 +2263,17 @@ impl App {
                 (true, false) => format!("{} {is} gelöscht", w.name),
                 (true, true) => format!("{} {is} gelöscht: {} von {}", w.name, num(done), files(w.files)),
             };
-            if w.forever && w.dir || w.several() {
+            work = Some((s, (w.forever && w.dir || w.several()).then_some(done as f32 / w.files.max(1) as f32)));
+        }
+        if let Some((s, part)) = work {
+            if let Some(part) = part {
                 let place = Rect::from_min_max(pos2(end - 90.0, r.min.y), r.max);
                 let mut c = ui.new_child(egui::UiBuilder::new().id_salt("anhalten").max_rect(place));
                 if (Button { text: "Anhalten", min: 90.0, ..Default::default() }).show(&mut c, &th).clicked() {
                     acts.push(Act::Halt);
                 }
                 end = place.min.x - 4.0;
-                progress(ui, &th, Rect::from_min_max(pos2(end - 206.0, r.min.y + 4.0), pos2(end, r.max.y - 4.0)), Some(done as f32 / w.files.max(1) as f32));
+                progress(ui, &th, Rect::from_min_max(pos2(end - 206.0, r.min.y + 4.0), pos2(end, r.max.y - 4.0)), Some(part));
                 end -= 210.0;
             }
             let (x, y, w) = cell(ui, r.min.x, end);
@@ -2650,7 +2673,7 @@ impl App {
             let p = if p.is_dir() { p } else { p.parent().map(Into::into).unwrap_or(p) };
             acts.push(Act::Scan(p.display().to_string()));
         }
-        if self.ask.is_some() || self.stuck.is_some() || self.plugin.is_some() || self.updates.showing() {
+        if self.ask.is_some() || self.pack.asking() || self.stuck.is_some() || self.plugin.is_some() || self.updates.showing() {
             return;
         }
         self.help ^= ctx.input(|i| i.key_pressed(K::F1));
@@ -2803,7 +2826,7 @@ impl App {
         self.poll();
         // Wer ein anderes Laufwerk misst, will nicht das alte sehen. Geht es schnell, flackert auch nichts.
         // Eine offene Frage gehört aber noch zum alten Stand, die bleibt stehen.
-        let asked = self.ask.is_some() || self.stuck.is_some();
+        let asked = self.ask.is_some() || self.pack.asking() || self.stuck.is_some();
         let away = !asked && self.run.as_ref().is_some_and(|r| r.other && r.since.elapsed() > Duration::from_millis(400));
         let d = self.data.clone().filter(|_| !away);
         let mut acts = Vec::new();
@@ -2856,11 +2879,12 @@ impl App {
             egui::CentralPanel::default().frame(frame(3, 8, 2, 2)).show(ui, |ui| self.chart(ui, d, &mut acts));
             self.confirm(&ctx, d, &mut acts);
             self.explain(&ctx, &mut acts);
+            self.pack.show(&ctx, &th);
         } else {
             egui::CentralPanel::default().frame(frame(0, 0, 0, 0)).show(ui, |ui| self.waiting(ui, &mut acts));
         }
         self.set_up(&ctx, &mut acts);
-        let free = self.run.is_none() && self.ask.is_none() && self.stuck.is_none() && self.plugin.is_none() && !self.moving() && !self.help;
+        let free = self.run.is_none() && self.ask.is_none() && !self.pack.asking() && self.stuck.is_none() && self.plugin.is_none() && !self.moving() && !self.help;
         self.updates.show(&ctx, &th, free);
         if self.help && help::show(&ctx, &th) {
             self.help = false;
@@ -3048,8 +3072,8 @@ mod tests {
         const WORDS: [&str; 14] = ["*.mp4", ">1 MB", "a", "!", "\"", "<", ">", "|", " ", "ß", "*", "7 Tage", "!gross", "\\"];
         const NAMES: [&str; 10] = ["film.mp4", "Übung", "a", "a.txt", "node_modules", "package.json", "package-lock.json", "Cache", "x y.zip", "日本.iso"];
         let mut size = vec2(1440.0, 900.0);
-        // Scans, gelöscht, Rückfragen, Aufräumen, in Ordner hinein, Filter, Suche, von selbst aktuell
-        let mut did = [0; 8];
+        // Scans, gelöscht, Rückfragen, Aufräumen, in Ordner hinein, Filter, Suche, von selbst aktuell, gepackt
+        let mut did = [0; 9];
         for n in 0..steps {
             let mods = match any(6) {
                 0 => Modifiers::CTRL | Modifiers::COMMAND,
@@ -3093,6 +3117,23 @@ mod tests {
                 18 => size = [vec2(1440.0, 900.0), vec2(700.0, 420.0), vec2(2560.0, 1400.0), vec2(960.0, 600.0)][any(4)],
                 // in ein anderes Programm und länger als eine Sekunde später zurück
                 19 if any(2) == 0 => s.app.away = Instant::now().checked_sub(Duration::from_secs(2)),
+                19 if s.app.ask.is_none() => {
+                    let there = |i: &u32| s.app.data.as_ref().is_some_and(|d| d.tree.exists(*i));
+                    let id = s.app.sel.filter(there).unwrap_or(s.app.root);
+                    let ctx = s.ctx.clone();
+                    s.app.act(&ctx, Act::Pack(id));
+                    for _ in 0..200 {
+                        if !s.app.pack.asking() || s.app.pack.ready().is_some() {
+                            break;
+                        }
+                        s.step(vec![]);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    if any(4) > 0 && s.app.pack.ready().is_some() {
+                        s.app.pack.start(&ctx, any(3) == 0);
+                        did[8] += 1;
+                    }
+                }
                 _ => s.time += any(4) as f64,
             }
             if any(300) == 0 {
@@ -3122,7 +3163,7 @@ mod tests {
             assert!(s.app.sel.iter().chain(&s.app.more).all(|&i| there(i)), "Schritt {n}: ausgewählt ist etwas, das es nicht gibt");
         }
         eprintln!("Zufall {seed}: {did:?}");
-        assert!(steps < 4000 || did.iter().all(|&n| n > 0), "Das meiste kam nie dran: {did:?}");
+        assert!(steps < 4000 || did[..if cfg!(windows) { 9 } else { 8 }].iter().all(|&n| n > 0), "Das meiste kam nie dran: {did:?}");
         same_as_fresh(&mut s);
     }
 
@@ -3130,7 +3171,7 @@ mod tests {
     fn same_as_fresh(s: &mut Stage) {
         for _ in 0..500 {
             s.key(K::Escape);
-            if s.app.run.is_none() && !s.app.moving() && s.app.ask.is_none() && s.app.stuck.is_none() && !s.app.help {
+            if s.app.run.is_none() && !s.app.moving() && s.app.ask.is_none() && !s.app.pack.asking() && s.app.stuck.is_none() && !s.app.help {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -3150,6 +3191,58 @@ mod tests {
         let (old, new) = (list(&s.app.data.as_ref().unwrap().tree), list(&wiz::scan(&path, &Progress::default()).unwrap()));
         let wrong: Vec<_> = old.iter().filter(|x| !new.contains(x)).chain(new.iter().filter(|x| !old.contains(x))).collect();
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gepackt_speichern() {
+        let mut s = Stage::new("packen");
+        let act = |s: &mut Stage, a| {
+            let ctx = s.ctx.clone();
+            s.app.act(&ctx, a);
+        };
+        let wait = |s: &mut Stage, done: fn(&App) -> bool| {
+            for _ in 0..500 {
+                s.step(vec![]);
+                if done(&s.app) {
+                    return s.settle();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("wird nicht fertig");
+        };
+        let used = |s: &Stage| s.app.data.as_ref().unwrap().tree.alloc(s.app.root);
+        let (before, gross) = (used(&s), s.id("gross"));
+        act(&mut s, Act::Pack(gross));
+        assert!(s.app.pack.asking());
+        wait(&mut s, |a| a.pack.ready().is_some());
+        assert_eq!(s.app.pack.ready(), Some((true, false)));
+        // solange das Fenster offen ist, löscht Entf nichts. Escape schließt es
+        s.app.pick(Some(gross));
+        s.key(K::Delete);
+        assert!(s.app.ask.is_none());
+        s.key(K::Escape);
+        assert!(!s.app.pack.asking() && !s.app.moving());
+        act(&mut s, Act::Pack(gross));
+        wait(&mut s, |a| a.pack.ready().is_some());
+        let ctx = s.ctx.clone();
+        s.app.pack.start(&ctx, false);
+        assert!(s.app.moving());
+        wait(&mut s, |a| !a.moving());
+        let small = used(&s);
+        assert!(small * 3 < before, "{small} statt {before}");
+        assert!(s.app.note.as_ref().unwrap().0.starts_with("gross gepackt, das spart 1,"), "{:?}", s.app.note);
+        assert_eq!(std::fs::read(s.dir.join("gross/ton.mp3")).unwrap(), vec![1u8; 300_000]);
+        // und zurück
+        let gross = s.id("gross");
+        act(&mut s, Act::Pack(gross));
+        wait(&mut s, |a| a.pack.ready().is_some());
+        assert_eq!(s.app.pack.ready(), Some((false, true)));
+        s.app.pack.start(&ctx, true);
+        wait(&mut s, |a| !a.moving());
+        assert_eq!(used(&s), before);
+        // das ganze Laufwerk und Windows selbst nie
+        assert!(!wiz::pack::able(&wiz::scan("C:\\Windows\\Media", &Progress::default()).unwrap(), 0));
     }
 
     #[test]

@@ -260,6 +260,23 @@ pub fn list_dir(path: &str, _: bool, mut f: impl FnMut(Entry)) -> (bool, u32) {
     (ok, date(&me))
 }
 
+/// Gepackt speichern kann nur Windows.
+pub fn can_pack(_: &str) -> bool {
+    false
+}
+pub fn squeeze(b: &[u8]) -> usize {
+    b.len()
+}
+pub enum Packed {
+    Done(u64),
+    Same,
+    Busy,
+    Full,
+}
+pub fn pack(_: &str, _: bool) -> Packed {
+    Packed::Same
+}
+
 /// Was sich nie als Ganzes löschen lässt: die Grundordner des Systems, Benutzerordner, eingehängte Laufwerke.
 pub fn protected(path: &str) -> bool {
     const BASE: [&str; 22] = [

@@ -24,6 +24,7 @@ pub enum Sign {
     Stop,
     Download,
     Check,
+    Pack,
 }
 
 impl Sign {
@@ -108,6 +109,13 @@ impl Sign {
                 path(&[(2.0, 14.5), (14.0, 14.5)], false);
             }
             Sign::Check => path(&[(2.0, 8.0), (6.0, 12.5), (14.0, 3.0)], false),
+            // zwei Pfeile drücken einen Stapel zusammen
+            Sign::Pack => {
+                path(&[(1.5, 6.5), (14.5, 6.5)], false);
+                path(&[(1.5, 9.5), (14.5, 9.5)], false);
+                path(&[(5.0, 1.2), (8.0, 4.2), (11.0, 1.2)], false);
+                path(&[(5.0, 14.8), (8.0, 11.8), (11.0, 14.8)], false);
+            }
             Sign::Up => {
                 path(&[(8.0, 14.5), (8.0, 2.0)], false);
                 path(&[(2.5, 7.5), (8.0, 2.0), (13.5, 7.5)], false);
@@ -131,8 +139,8 @@ impl Sign {
 
 /// Alle nebeneinander, zum Ansehen.
 #[cfg(test)]
-pub const ALL: [Sign; 17] =
-    [Sign::Check, Sign::Folder, Sign::Open, Sign::Search, Sign::Copy, Sign::Cut, Sign::Trash, Sign::Close, Sign::Right, Sign::Down, Sign::Rescan, Sign::Warn, Sign::Up, Sign::Sun, Sign::Moon, Sign::Stop, Sign::Download];
+pub const ALL: [Sign; 18] =
+    [Sign::Pack, Sign::Check, Sign::Folder, Sign::Open, Sign::Search, Sign::Copy, Sign::Cut, Sign::Trash, Sign::Close, Sign::Right, Sign::Down, Sign::Rescan, Sign::Warn, Sign::Up, Sign::Sun, Sign::Moon, Sign::Stop, Sign::Download];
 
 #[cfg(test)]
 mod tests {
