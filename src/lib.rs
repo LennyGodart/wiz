@@ -283,7 +283,7 @@ fn print_tree(out: &mut String, t: &Tree, id: u32, level: usize, depth: usize, m
 pub fn report(t: &Tree, from: u32, depth: usize, k: usize, nfiles: usize) -> String {
     let r = t.dir(from).copied().unwrap_or_default();
     let mut out = format!("{}  {} belegt  {} Dateien  {} Ordner  {:.3} s  {}  ({} nicht lesbar)\n\n", t.label(from), human(r.alloc), r.files, r.folders, t.secs, t.method, t.errors);
-    print_tree(&mut out, t, from, 0, depth, k);
+    pooled(|| print_tree(&mut out, t, from, 0, depth, k));
     if nfiles > 0 {
         let _ = writeln!(out, "\nGrößte Dateien:");
         // `biggest` gilt für den ganzen Scan, in einem Unterordner liegen davon vielleicht nur ein paar

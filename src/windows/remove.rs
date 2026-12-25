@@ -434,7 +434,12 @@ mod tests {
         }));
         assert_eq!(tree.lock().unwrap().as_ref().unwrap().dir(0).unwrap().files, 1);
         // so viel macht die Karte im Fenster
-        small(Box::new(move || tree.lock().unwrap().as_ref().unwrap().sort_ahead(0, 0)));
+        small(Box::new(move || {
+            let t = tree.lock().unwrap();
+            let t = t.as_ref().unwrap();
+            t.sort_ahead(0, 0);
+            assert!(crate::report(t, 0, 5000, 5, 0).contains(" ende"));
+        }));
         small(Box::new(move || assert_eq!(forever(&top, &Job::default()), Ok(()))));
         assert!(!d.exists());
     }
